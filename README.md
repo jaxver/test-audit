@@ -1,4 +1,4 @@
-# test-smells
+# test-audit
 
 A local static checker for Python and C# tests. It points to tests worth reviewing:
 missing assertions, mock-only checks, assertions that restate the code, and other
@@ -11,12 +11,12 @@ Requires Python 3.11 or later and Git for tracked-file discovery. No Python
 runtime dependencies.
 
 ```sh
-python /path/to/test-smells/smellcheck.py --root /path/to/project
-python /path/to/test-smells/smellcheck.py --root /path/to/project --json
+python /path/to/test-audit/testaudit.py --root /path/to/project
+python /path/to/test-audit/testaudit.py --root /path/to/project --json
 ```
 
-Or install locally with `pip install /path/to/test-smells` and use the
-`test-smells` command. The default root is the current directory. Paths after
+Or install locally with `pip install /path/to/test-audit` and use the
+`test-audit` command. The default root is the current directory. Paths after
 the flags can limit a scan to specific files relative to the root.
 
 ## Optional baseline
@@ -25,12 +25,12 @@ Default mode only reports; findings don't change the exit status. To prevent
 existing findings from growing without requiring a cleanup first:
 
 ```sh
-test-smells --update-baseline --allow-new
-test-smells --check
+test-audit --update-baseline --allow-new
+test-audit --check
 ```
 
 Review and commit the baseline in the project being scanned. It defaults to
-`.test-smells-baseline.json`; `--baseline PATH` overrides it. The check fails
+`.test-audit-baseline.json`; `--baseline PATH` overrides it. The check fails
 when a per-file, per-rule count increases. It also asks you to record reductions
 with `--update-baseline`. Counts do not track individual tests: trading one
 finding for another in the same file and rule can pass. Advisory rules never

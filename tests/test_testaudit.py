@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from smellcheck import BASELINE, Scanner, main
+from testaudit import BASELINE, Scanner, main
 
 
 def write(root: Path, rel: str, body: str) -> str:
@@ -503,6 +503,62 @@ def test_report_mode_emits_json(tmp_path, capsys):
     rows = json.loads(capsys.readouterr().out)
     assert {(row["test"], row["rule"]) for row in rows} == {("test_one", "py-no-assert"), ("test_two", "py-no-assert")}
     assert all(row["hint"] for row in rows)
+
+
+def test_mock_payload_field_echoes_are_advisory(tmp_path):
+    found = py(tmp_path, """
+        from datetime import datetime
+        from unittest.mock import Mock
+
+        def test_echoes_fixture(client, store):
+            payload = [{"id": 3, "name": "title", "at": datetime.now()}]
+            store.list_items = Mock(return_value=payload)
+            response = client.get("/items")
+            rows = response.json()
+            assert response.status_code == 200
+            assert isinstance(rows, list)
+            assert len(rows) == 1
+            assert rows[0]["id"] == 3
+            assert rows[0]["name"] == "title"
+            store.list_items.assert_called_once()
+
+        def test_not_just_an_echo(client, store):
+            store.list_items = Mock(return_value=[{"id": 3, "secret": "hidden"}])
+            rows = client.get("/items").json()
+            assert rows[0]["id"] == 3
+            assert "secret" not in rows[0]
+    """)
+    assert found == {"test_echoes_fixture": {"py-mock-payload-echo"}}
+
+
+def test_csharp_exact_compute_count_with_a_state_assertion_is_advisory(tmp_path):
+    found = cs(tmp_path, """
+        public class TimetableTests
+        {
+            [Fact]
+            public void RendersRoutes()
+            {
+                var view = ReadView();
+                Assert.Equal(8, view.RouteCount);
+                planner.Verify(p => p.BuildRoutes(), Times.Exactly(1));
+            }
+
+            [Fact]
+            public void DoesNotRecomputeAfterCancellation()
+            {
+                Cancel();
+                planner.Verify(p => p.BuildRoutes(), Times.Never);
+            }
+
+            [Fact]
+            public void BudgetIsNotExceeded()
+            {
+                ReadView();
+                planner.Verify(p => p.BuildRoutes(), Times.Exactly(1));
+            }
+        }
+    """)
+    assert found == {"RendersRoutes": {"cs-compute-count-with-outcome"}}
 
 
 def test_report_scans_tracked_unicode_path_without_writing_baseline(tmp_path, capsys):

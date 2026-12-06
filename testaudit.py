@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-smell ratchet: per-test findings for tests that cannot fail or only restate the wiring.
+"""Audit Python and C# tests for weak checks and mock-only assertions.
 
 Python tests (AST) and C# test projects (lexer plus brace matching) are read one test at a time. An
 assertion is anything that can fail the test: ``assert``, ``pytest.raises``/``pytest.fail``, unittest
@@ -32,6 +32,8 @@ Rules:
 * ``py-name-claims-failure`` (report only, not ratcheted): the name says rejects/raises/fails, the body has no negative assertion.
 * ``cs-read-call-count``: Moq ``Verify`` of a call count (``Times.Never`` included) on a read method
   (``Get``/``List``/``Load``...).
+* ``cs-compute-count-with-outcome`` (report only): an exact Moq count on a build or refresh call
+  alongside a stronger outcome assertion; review whether the count is part of the behavior.
 * ``py-source-grep``: the test reads a ``.cs``/``.xaml``/``.axaml``/``.py`` file (or ``inspect.getsource``) and
   every assertion is a literal substring, regex, count or existence probe. Tests that scan a directory are lints.
 * ``py-no-production-call``: nothing the test reaches (same-file helpers and constants followed) names repository
@@ -39,6 +41,8 @@ Rules:
   built in the test or read from a fixture file. Reads of schemas or other repository files are contracts.
 * ``py-constant-restated``: an assertion compares a repository module constant with a literal.
 * ``py-mock-echo``: every assertion compares a literal that a mock was told to return (2xx status aside).
+* ``py-mock-payload-echo`` (report only): assertions check fields from a mock's configured collection,
+  with optional type, length, or success-status checks.
 * ``py-duplicate-body`` / ``cs-duplicate-body`` (report only, not ratcheted): the same body (and decorators or
   attributes) is already a test in the file.
 * ``cs-getter-tautology``: every assertion reads back a property the test set through the constructor or an
@@ -66,8 +70,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-CHECK = "test-smells"
-BASELINE = ".test-smells-baseline.json"
+CHECK = "test-audit"
+BASELINE = ".test-audit-baseline.json"
 HELPER_DEPTH = 4
 GIT_LOCATION_VARS = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
@@ -89,17 +93,21 @@ HINTS = {
     "cs-no-assert": "assert the outcome the name promises, or delete the test",
     "cs-null-only": "assert values or behaviour instead of NotNull/IsType on constructed objects, or delete the test",
     "cs-read-call-count": "drop the call count on the read method and assert the state the reload shows",
+    "cs-compute-count-with-outcome": "check whether the exact call count is required beyond the outcome assertion",
     "py-source-grep": "the test greps source text; test the behaviour, or move a real ban into a lint",
     "py-no-production-call": "the test calls no repository code; call the code under test or delete the test",
     "py-constant-restated": "the assertion restates a module constant; assert the behaviour the constant drives",
     "py-duplicate-body": "the same body is already a test in this file; delete it or parametrize the inputs",
     "py-mock-echo": "the assertions read back the canned value a mock returned; drive the real collaborator",
+    "py-mock-payload-echo": "check whether the test verifies a transformation or only repeats the mock payload",
     "cs-duplicate-body": "the same body is already a test in this file; delete it or make it a Theory",
     "cs-getter-tautology": "the test reads back the constructor arguments; assert behaviour the type computes",
 }
 
 REPORT_ONLY = frozenset({
     "py-spy-only", "py-injected-fake-echo", "py-name-claims-failure", "py-duplicate-body", "cs-duplicate-body",
+    "py-mock-payload-echo",
+    "cs-compute-count-with-outcome",
 })
 EXCLUDED_PREFIXES = (".agents/skills/",)
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "bin", "obj", "__pycache__", ".agents", "artifacts"})
@@ -275,6 +283,7 @@ class Summary:
     not_called: list[tuple[str, int]] = field(default_factory=list)
     xfail_loose: bool = False
     read_counts: list[int] = field(default_factory=list)
+    compute_count: bool = False
 
     def merge_helper(self, other: Summary) -> None:
         self.strong += other.strong
@@ -1232,7 +1241,7 @@ class Scanner:
                     return True
         return False
 
-    def mock_echo(self, fn: ast.AST) -> bool:
+    def mock_returns(self, fn: ast.AST) -> list[ast.expr]:
         locals_: dict[str, ast.expr] = {}
         canned: list[ast.expr] = []
         for sub in ast.walk(fn):
@@ -1244,10 +1253,11 @@ class Scanner:
                         canned.append(sub.value)
             elif isinstance(sub, ast.Call) and (call_name(sub) in MOCK_FACTORIES or call_name(sub) in PATCH_CALLS):
                 canned += [kw.value for kw in sub.keywords if kw.arg == "return_value"]
+        return [locals_.get(expr.id, expr) if isinstance(expr, ast.Name) else expr for expr in canned]
+
+    def mock_echo(self, fn: ast.AST, canned: list[ast.expr]) -> bool:
         values: set[object] = set()
         for expr in canned:
-            if isinstance(expr, ast.Name) and expr.id in locals_:
-                expr = locals_[expr.id]
             for leaf in ast.walk(expr):
                 if isinstance(leaf, ast.Constant) and type(leaf.value) in {str, int, float} and leaf.value not in {"", 0, 1}:
                     values.add(leaf.value)
@@ -1270,6 +1280,63 @@ class Scanner:
                     continue
             return False
         return echoes > 0
+
+    def mock_payload_echo(self, fn: ast.AST, canned: list[ast.expr], summary: Summary) -> bool:
+        if not any(isinstance(expr, (ast.Dict, ast.List, ast.Tuple)) for expr in canned):
+            return False
+        checks = [node.test for node in ast.walk(fn) if isinstance(node, ast.Assert)]
+        if len(checks) + summary.wiring != summary.asserts:
+            return False
+
+        def projects(expr: ast.expr, data: ast.expr) -> tuple[str, ast.expr] | None:
+            if isinstance(expr, ast.Name):
+                return expr.id, data
+            if not isinstance(expr, ast.Subscript) or not isinstance(expr.slice, ast.Constant):
+                return None
+            parent = projects(expr.value, data)
+            if parent is None:
+                return None
+            name, value = parent
+            key = expr.slice.value
+            if isinstance(value, (ast.List, ast.Tuple)) and type(key) is int and 0 <= key < len(value.elts):
+                return name, value.elts[key]
+            if isinstance(value, ast.Dict):
+                for k, v in zip(value.keys, value.values):
+                    if isinstance(k, ast.Constant) and k.value == key:
+                        return name, v
+            return None
+
+        for data in canned:
+            roots: set[str] = set()
+            fields = 0
+            for check in checks:
+                if isinstance(check, ast.Call) and call_name(check) == "isinstance" and check.args:
+                    if isinstance(check.args[0], ast.Name):
+                        roots.add(check.args[0].id)
+                        continue
+                if not (isinstance(check, ast.Compare) and len(check.ops) == 1 and isinstance(check.ops[0], ast.Eq)):
+                    break
+                left, right = check.left, check.comparators[0]
+                if not isinstance(right, ast.Constant):
+                    break
+                if isinstance(left, ast.Attribute) and left.attr == "status_code" and type(right.value) is int:
+                    if 200 <= right.value < 300:
+                        continue
+                if isinstance(left, ast.Call) and call_name(left) == "len" and len(left.args) == 1:
+                    arg = left.args[0]
+                    if isinstance(arg, ast.Name) and isinstance(data, (ast.Dict, ast.List, ast.Tuple)):
+                        if right.value == len(data.keys if isinstance(data, ast.Dict) else data.elts):
+                            roots.add(arg.id)
+                            continue
+                match = projects(left, data) if isinstance(left, ast.Subscript) else None
+                if match is None or not isinstance(match[1], ast.Constant) or match[1].value != right.value:
+                    break
+                roots.add(match[0])
+                fields += 1
+            else:
+                if fields and len(roots) == 1:
+                    return True
+        return False
 
     def injected_fake_finding(self, module: PythonModule, fn: ast.AST, summary: Summary) -> str | None:
         nodes = list(ast.walk(fn))
@@ -1401,8 +1468,11 @@ class Scanner:
                     rules.append("py-no-production-call")
                 if self.constant_restated(module, fn):
                     rules.append("py-constant-restated")
-                if self.mock_echo(fn):
+                canned = self.mock_returns(fn)
+                if self.mock_echo(fn, canned):
                     rules.append("py-mock-echo")
+                elif self.mock_payload_echo(fn, canned, summary):
+                    rules.append("py-mock-payload-echo")
             if summary.not_called:
                 if repo_tokens is None:
                     repo_tokens = self._code_tokens(module)
@@ -1462,6 +1532,11 @@ class Scanner:
                 rules.append("cs-null-only")
             if summary.read_counts:
                 rules.append("cs-read-call-count")
+            elif summary.compute_count and any(
+                m.group(1) not in CS_WEAK and not m.group(1).startswith("Throws")
+                for m in CS_ASSERT.finditer(body)
+            ):
+                rules.append("cs-compute-count-with-outcome")
             for rule in rules:
                 found.append(Finding(path, name, line, rule, HINTS[rule]))
         return found
@@ -1510,11 +1585,13 @@ class Scanner:
             summary.raise_targets |= set(CS_CALL.findall(call_span(body, body.find("(", match.end() - 1))))
         summary.wiring += len(CS_VERIFY.findall(body))
         summary.strong += len(CS_THROW.findall(body))
-        for match in re.finditer(r"\.Verify\(", body):
+        for match in re.finditer(r"\.Verify\s*\(", body):
             span = call_span(body, match.end() - 1)
             method = re.search(r"=>\s*\w+\s*\.\s*(\w+)", span)
             if method and CS_READ_VERB.match(method.group(1)) and CS_COUNT.search(span):
                 summary.read_counts.append(match.start())
+            elif method and re.match(r"(?:Build|Refresh)[A-Z]", method.group(1)):
+                summary.compute_count |= bool(re.search(r"\bTimes\.(?:Once\b|Exactly\s*\(\s*[1-9]\d*\s*\))", span))
         calls = set(CS_CALL.findall(body)) - CS_KEYWORDS
         summary.calls = calls
         if depth > 0:
