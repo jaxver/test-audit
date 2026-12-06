@@ -17,4 +17,4 @@ test = ["pytest>=8"]
 test-audit = "testaudit:main"
 
 [tool.setuptools]
-py-modules = ["testaudit"]
+py-modules = ["testaudit", "testaudit_evidence"]

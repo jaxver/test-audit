@@ -36,6 +36,35 @@ with `--update-baseline`. Counts do not track individual tests: trading one
 finding for another in the same file and rule can pass. Advisory rules never
 affect the baseline. Exit codes: 0 success, 1 baseline violation, 2 tool error.
 
+## Advisory review & offline evidence
+
+Report mode also emits non-blocking advisory findings (`category`, optional
+`related_test` for subsumed overlap, and assertion-level `line` numbers for
+weak assertions or spy checks):
+
+- `no-outcome`: echo, forwarding spy, fixture-only, constant loop, or UI
+  existence-only checks.
+- `weak-assertion`: weak/unpaired assertions or read-only call-count checks.
+- `overlap`: conservatively subsumed sibling tests (`related_test` names the
+  covering test).
+- `property-candidate`: example-based tests that map directly to invariants,
+  reference oracles, scalar grammars, or backend-toggle properties.
+- `mock-hygiene` / `timing`: broad internal patching or unbounded timing checks.
+
+Optionally attach offline mutation evidence without changing blocking exit
+behavior (`--evidence` supports `test-audit-evidence/1`, `fermut`, `Stryker.NET`,
+and `cargo-mutants` reports; `--run-mutations` runs a small allowlisted set of
+Python AST mutations in an isolated temp copy):
+
+```sh
+test-audit --root /path/to/project --evidence report.json --json
+test-audit --root /path/to/project --run-mutations --mutate-target pkg/core.py --json
+```
+
+Evidence distinguishes `unique-kill`, `kills`, `selected-no-kill`, `not-run`, and
+`unmapped`/`unknown` (`unique-kill` is only reported when the backend records all
+killing tests).
+
 ## Scope and limits
 
 - Python rules use an AST. C# rules use a lexer and a limited same-project
