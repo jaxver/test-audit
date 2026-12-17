@@ -30,8 +30,8 @@ Rules:
 * ``py-xfail-non-strict``: an xfail that passes whether or not the bug is fixed.
 * ``py-perf-unbounded``: a timing test that prints or records a duration and compares nothing.
 * ``py-name-claims-failure`` (report only, not ratcheted): the name says rejects/raises/fails, the body has no negative assertion.
-* ``cs-read-call-count``: Moq ``Verify`` of a call count (``Times.Never`` included) on a read method
-  (``Get``/``List``/``Load``...).
+* ``cs-read-call-count``: Moq ``Verify`` of a positive call count (excluding ``Times.Never``) on a read
+  method (``Get``/``List``/``Load``...).
 * ``cs-compute-count-with-outcome`` (report only): an exact Moq count on a build or refresh call
   alongside a stronger outcome assertion; review whether the count is part of the behavior.
 * ``py-source-grep``: the test reads a ``.cs``/``.xaml``/``.axaml``/``.py`` file (or ``inspect.getsource``) and
@@ -45,8 +45,8 @@ Rules:
   with optional type, length, or success-status checks.
 * ``py-duplicate-body`` / ``cs-duplicate-body`` (report only, not ratcheted): the same body (and decorators or
   attributes) is already a test in the file.
-* ``cs-getter-tautology``: every assertion reads back a property the test set through the constructor or an
-  object initializer of the same variable, and nothing else is called.
+* ``py-getter-tautology`` / ``cs-getter-tautology``: every assertion reads back an attribute/property the
+  test set through the constructor or object initializer of the same variable, and nothing else is called.
 
 The baseline maps ``path::rule`` to a count. ``--check`` fails a count
 above its baseline and a count below it until ``--update-baseline`` locks the gain in. The update never
@@ -105,6 +105,7 @@ HINTS = {
     "py-mock-payload-echo": "check whether the test verifies a transformation or only repeats the mock payload",
     "cs-duplicate-body": "the same body is already a test in this file; delete it or make it a Theory",
     "cs-getter-tautology": "the test reads back the constructor arguments; assert behaviour the type computes",
+    "py-getter-tautology": "the test reads back the constructor keyword arguments; assert behaviour the type computes",
     "py-weak-assertion-in-test": "weak assertion alongside stronger assertions; strip it or assert an exact value",
     "py-read-call-count": "drop the read-method call count and assert the observable outcome instead",
     "py-wrapper-spy": "drop the call-history assertion on the wrapper spy; keep the outcome assertions",
@@ -146,6 +147,7 @@ REPORT_ONLY = frozenset({
     "py-property-backend-toggle", "py-property-fuzz-seeds",
     "cs-null-only-advisory", "cs-render-frame-only", "cs-clear-without-seed",
     "cs-timing-unbounded", "cs-reflection-only", "cs-source-grep", "cs-ui-existence-only",
+    "py-getter-tautology",
 })
 
 CATEGORIES = {
@@ -158,6 +160,7 @@ CATEGORIES = {
     "py-fixture-content": "no-outcome", "py-constant-loop": "no-outcome",
     "py-argv-echo": "no-outcome", "py-zero-assert-claim": "no-outcome", "py-stdlib-json-roundtrip": "no-outcome",
     "cs-getter-tautology": "no-outcome", "cs-clear-without-seed": "no-outcome",
+    "py-getter-tautology": "no-outcome",
     "cs-render-frame-only": "no-outcome", "cs-reflection-only": "no-outcome", "cs-ui-existence-only": "no-outcome",
     "py-weak-only": "weak-assertion", "cs-null-only": "weak-assertion", "cs-null-only-advisory": "weak-assertion",
     "cs-read-call-count": "weak-assertion", "cs-compute-count-with-outcome": "weak-assertion",
@@ -204,6 +207,11 @@ TIMERS = frozenset({"perf_counter", "perf_counter_ns", "monotonic", "monotonic_n
 RECORDERS = frozenset({"print", "record_property", "emit_metric", "record_metric"})
 PERF_WORDS = re.compile(r"perf|latency|benchmark|throughput|load_cost|scaling|timing")
 FAILURE_NAME = re.compile(r"(?:^|_)(?:rejects?|rejected|raises|refuses?|refused|fails|denies|denied|forbids|forbidden)(?:_|$)")
+POSITIVE_OUTCOME_NAME = re.compile(
+    r"(?:^|_)(?:accepts?|allows?|permits?|succeeds?|keeps?|preserves?|recovers?|tolerates?|survives?)(?:_|$)"
+)
+CONDITIONAL_FAIL_CLAUSE = re.compile(r"(?:^|_)(?:when|if|after|while|on)_[a-z0-9_]*_fails?(?:_|$)")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 NEGATIVE_WORDS = re.compile(
     r"error|invalid|reject|refus|denied|deny|fail|forbid|block|conflict|violation|problem|exit|returncode|status|"
     r"code|warn|reason|stderr|detail|raise|exception|missing|unknown|skip|empty|none|false|not_|cannot|unavailable|"
@@ -251,8 +259,9 @@ IO_METHODS = frozenset(
 
 CS_READ_VERB = re.compile(r"^(?:Get|List|Load|Fetch|Read|Query|Find|Search|Lookup|Resolve|Peek|Try[A-Z]\w*Get)")
 CS_COUNT = re.compile(r"Times\.(?:Never|Exactly|Once|AtLeastOnce|AtLeast|AtMost|AtMostOnce|Between)\b")
+CS_POSITIVE_COUNT = re.compile(r"\bTimes\.(?:Once\b|AtLeastOnce\b|AtLeast\b|AtMost\b|AtMostOnce\b|Between\b|Exactly\s*\(\s*[1-9]\d*\s*\))")
 CS_ASSERT = re.compile(r"\bAssert\.(\w+)")
-CS_WEAK = frozenset({"NotNull", "IsType", "IsAssignableFrom", "NotEmpty", "Single"})
+CS_WEAK = frozenset({"NotNull", "IsType", "IsAssignableFrom", "NotEmpty"})
 CS_RAISES = re.compile(
     r"\bAssert\.(?:Throws|ThrowsAsync|ThrowsAny|ThrowsAnyAsync)\b|\.Should\(\)\.Throw|\bRecord\.Exception(?:Async)?\b|"
     r"\.ThrowAsync\b|\.Throw<"
@@ -869,6 +878,7 @@ class Scanner:
         self._wrapper_cache: dict[tuple[str, str], tuple[str, str, str, tuple[str, ...]] | None] = {}
         self._repo_num_consts: dict[str, dict[str, int | float]] = {}
         self._cs_narrowed_summaries: dict[tuple[str, str], Summary] = {}
+        self._mutable_globals: dict[str, frozenset[str]] = {}
 
     def module(self, path: str) -> PythonModule | None:
         if path not in self._modules:
@@ -1388,11 +1398,68 @@ class Scanner:
                         stack.append(target)
                     else:
                         return "production"
-        if artifact or (scans and not fixture):
+        if artifact or scans:
             return "lint"
         if source and reads:
             return "grep"
         return "data" if reads and not fixture else "none"
+
+    def _module_mutable_globals(self, path: str) -> frozenset[str]:
+        cached = self._mutable_globals.get(path)
+        if cached is not None:
+            return cached
+        mod = self.module(path)
+        if mod is None:
+            self._mutable_globals[path] = frozenset()
+            return frozenset()
+        mutable: set[str] = set()
+        mutating_methods = {"clear", "pop", "popitem", "update", "setdefault", "append", "extend", "insert", "remove", "add", "discard"}
+        for stmt in mod.tree.body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                is_mut_container = isinstance(stmt.value, (ast.Dict, ast.List, ast.Set)) or (
+                    isinstance(stmt.value, ast.Call) and call_name(stmt.value) in {"dict", "list", "set", "defaultdict", "deque"}
+                )
+                if is_mut_container:
+                    mutable |= names_assigned(stmt)
+        for node in ast.walk(mod.tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Global):
+                        mutable.update(sub.names)
+                    elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in mutating_methods:
+                        if isinstance(sub.func.value, ast.Name):
+                            mutable.add(sub.func.value.id)
+                    elif isinstance(sub, (ast.Assign, ast.AugAssign)):
+                        targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                        for t in targets:
+                            if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                                mutable.add(t.value.id)
+                    elif isinstance(sub, ast.Delete):
+                        for t in sub.targets:
+                            if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                                mutable.add(t.value.id)
+        result = frozenset(mutable)
+        self._mutable_globals[path] = result
+        return result
+
+    def _is_mutable_repo_attr(self, module: PythonModule, ref: ast.expr, aliases: dict[str, str]) -> bool:
+        target_mod_name: str | None = None
+        attr_name: str | None = None
+        if isinstance(ref, ast.Name) and ref.id in module.imports:
+            target_mod_name, attr_name = module.imports[ref.id]
+        elif isinstance(ref, ast.Attribute):
+            head = dotted(ref).split(".")[0]
+            head = aliases.get(head, head)
+            if head in module.imports:
+                mod_name, member = module.imports[head]
+                target_mod_name = f"{mod_name}.{member}" if member else mod_name
+                attr_name = ref.attr
+        if not target_mod_name or not attr_name:
+            return False
+        resolved = self.resolve_module(module.path, target_mod_name)
+        if not resolved:
+            return False
+        return attr_name in self._module_mutable_globals(resolved)
 
     def constant_restated(self, module: PythonModule, fn: ast.AST, fn_nodes: list[ast.AST] | None = None) -> bool:
         nodes = fn_nodes if fn_nodes is not None else _walk_nodes(fn)
@@ -1402,6 +1469,14 @@ class Scanner:
             for sub in nodes
         )
         if not has_eq:
+            return False
+        has_sha256_pin = any(
+            isinstance(sub, ast.Constant) and isinstance(sub.value, str) and (
+                bool(SHA256_HEX.match(sub.value)) or "[0-9a-f]{64}" in sub.value
+            )
+            for sub in nodes
+        )
+        if has_sha256_pin:
             return False
         aliases = {
             target.id: sub.value.id
@@ -1431,9 +1506,45 @@ class Scanner:
             if pair is None:
                 continue
             for ref, other in (pair, pair[::-1]):
-                if constant_ref(ref) and literal_value(other)[0]:
+                if constant_ref(ref) and literal_value(other)[0] and not self._is_mutable_repo_attr(module, ref, aliases):
                     return True
         return False
+
+    def python_getter_tautology(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, method: str, raise_targets: set[str]) -> bool:
+        if ACCEPT_NAME.search(method):
+            return False
+        stmts = list(fn.body)
+        if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
+            stmts = stmts[1:]
+        if not stmts:
+            return False
+        constructed: dict[str, dict[str, str]] = {}
+        assert_count = 0
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                var = stmt.targets[0].id
+                val = stmt.value
+                if isinstance(val, ast.Call) and val.keywords and not val.args:
+                    ctor = call_name(val)
+                    if ctor and ctor[0].isupper() and ctor not in raise_targets and all(kw.arg is not None for kw in val.keywords):
+                        constructed[var] = {kw.arg: ast.dump(kw.value) for kw in val.keywords if kw.arg is not None}
+                        continue
+                return False
+            if isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) == 1 and isinstance(stmt.test.ops[0], (ast.Eq, ast.Is)):
+                left, right = stmt.test.left, stmt.test.comparators[0]
+                matched = False
+                for attr_side, val_side in ((left, right), (right, left)):
+                    if isinstance(attr_side, ast.Attribute) and isinstance(attr_side.value, ast.Name):
+                        kwargs = constructed.get(attr_side.value.id)
+                        if kwargs is not None and kwargs.get(attr_side.attr) == ast.dump(val_side):
+                            matched = True
+                            break
+                if not matched:
+                    return False
+                assert_count += 1
+                continue
+            return False
+        return bool(constructed) and assert_count > 0
 
     def mock_returns(self, fn: ast.AST, fn_nodes: list[ast.AST] | None = None) -> list[ast.expr]:
         nodes = fn_nodes if fn_nodes is not None else _walk_nodes(fn)
@@ -1675,7 +1786,8 @@ class Scanner:
                     rules.append(fake_finding)
                 elif summary.patches and summary.spy >= summary.asserts and not self._is_cli_arg_forwarding_spy(fn, fn_nodes=fn_nodes):
                     rules.append("py-spy-only")
-                if FAILURE_NAME.search(method) and not summary.negative and not summary.raises:
+                cleaned_method = CONDITIONAL_FAIL_CLAUSE.sub("_", method)
+                if FAILURE_NAME.search(cleaned_method) and not POSITIVE_OUTCOME_NAME.search(method) and not summary.negative and not summary.raises:
                     rules.append("py-name-claims-failure")
             if len(set(summary.internal_targets)) >= 3:
                 rules.append("py-internal-mocks")
@@ -1695,6 +1807,8 @@ class Scanner:
                     rules.append("py-no-production-call")
                 if self.constant_restated(module, fn, fn_nodes=fn_nodes):
                     rules.append("py-constant-restated")
+                if self.python_getter_tautology(fn, method, raise_targets):
+                    rules.append("py-getter-tautology")
                 canned = self.mock_returns(fn, fn_nodes=fn_nodes)
                 if self.mock_echo(fn, canned, fn_nodes=fn_nodes):
                     rules.append("py-mock-echo")
@@ -1850,7 +1964,7 @@ class Scanner:
         for match in re.finditer(r"\.Verify\s*\(", body):
             span = call_span(body, match.end() - 1)
             method = re.search(r"=>\s*\w+\s*\.\s*(\w+)", span)
-            if method and CS_READ_VERB.match(method.group(1)) and CS_COUNT.search(span):
+            if method and CS_READ_VERB.match(method.group(1)) and CS_POSITIVE_COUNT.search(span):
                 summary.read_counts.append(match.start())
             elif method and re.match(r"(?:Build|Refresh)[A-Z]", method.group(1)):
                 summary.compute_count |= bool(re.search(r"\bTimes\.(?:Once\b|Exactly\s*\(\s*[1-9]\d*\s*\))", span))

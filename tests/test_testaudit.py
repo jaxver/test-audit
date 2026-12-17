@@ -1671,3 +1671,121 @@ def test_cli_evidence_and_run_mutations_preserve_blocking_check(tmp_path, capsys
     bad_ev.write_text('{"outcomes": [1]}', encoding="utf-8")
     assert main(["--root", str(tmp_path), "--evidence", str(bad_ev), "--json"]) == 2
     capsys.readouterr()
+
+
+def test_csharp_assert_single_is_not_flagged_as_null_only(tmp_path):
+    found = cs(tmp_path, CS_HEADER + """
+        [Fact]
+        public void OpeningAgainKeepsSingleTab()
+        {
+            var layout = Open();
+            layout.OpenRaceDashboardCommand.Execute(null);
+            Assert.Single(layout.WorkbookTabs, tab => tab.Name == "Race dashboard");
+        }
+
+        [Fact]
+        public void ClonePreservesSingleMarker()
+        {
+            var clone = model.Clone();
+            Assert.Single(clone.RefusedEvidence);
+        }
+    }
+    """)
+    assert found == {}
+
+
+def test_csharp_times_never_on_read_method_is_not_read_call_count(tmp_path):
+    found = cs(tmp_path, CS_HEADER + """
+        [Fact]
+        public async Task UnavailablePaneNeverReadsRunPlans()
+        {
+            var pane = await OpenAsync();
+            Assert.True(pane.IsUnavailable);
+            api.Verify(service => service.ListRunPlansAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+    }
+    """)
+    assert found == {}
+
+
+def test_python_mutable_globals_and_sha256_pins_are_not_constant_restated(tmp_path):
+    write(tmp_path, "pkg/grants.py", "_GRANTS = {}\ndef issue(k):\n    _GRANTS[k] = 1\n")
+    write(tmp_path, "pkg/runner.py", "CSV_PATH = \"\"\ndef run():\n    global CSV_PATH\n    CSV_PATH = \"\"\n")
+    write(tmp_path, "pkg/installer.py", "VERSION = \"0.30.1\"\nASSET_SHA256 = \"\" + \"a\" * 64 + \"\"\n")
+    found = py(tmp_path, """
+        import pkg.grants as grants
+        import pkg.runner as runner
+        import pkg.installer as installer
+
+        def test_invalid_request_leaves_grants_empty():
+            assert grants._GRANTS == {}
+
+        def test_runner_resets_csv_path():
+            runner.run()
+            assert runner.CSV_PATH == ""
+
+        def test_installer_pins_sha256():
+            assert installer.VERSION == "0.30.1"
+            assert installer.ASSET_SHA256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    """)
+    assert found == {}
+
+
+def test_python_fixture_directory_scans_are_not_no_production_call(tmp_path):
+    found = py(tmp_path, """
+        from pathlib import Path
+
+        FIXTURES_ROOT = Path(__file__).parent / "fixtures"
+
+        def test_every_provider_replay_manifest_is_found():
+            manifests = sorted(FIXTURES_ROOT.rglob("manifest.json"))
+            assert len(manifests) >= 3
+    """)
+    assert found == {}
+
+
+def test_python_name_claims_failure_skips_positive_outcomes_and_conditional_fail_clauses(tmp_path):
+    found = py(tmp_path, """
+        def test_refused_evidence_value_accepts_scalars():
+            value = make_refused_value(42)
+            assert value.payload == 42
+
+        def test_replace_atomically_succeeds_when_dir_open_fails():
+            out = replace_file("a", "b")
+            assert out.written == 2
+
+        def test_persist_keeps_database_when_file_replace_fails():
+            state = persist_record("x")
+            assert state.rows == 1
+    """)
+    assert found == {}
+
+
+def test_python_getter_tautology_flags_keyword_echo_and_allows_computed_and_accept_guards(tmp_path):
+    write(tmp_path, "pkg/models.py", "class Item:\n    def __init__(self, a, b): self.a, self.b = a, b\nclass Validated:\n    def __init__(self, x): self.x = x\n")
+    found = py(tmp_path, """
+        import pytest
+        from pkg.models import Item, Validated
+
+        def test_echoes_args():
+            item = Item(a=1, b="x")
+            assert item.a == 1
+            assert item.b == "x"
+
+        def test_checks_computed():
+            item = Item(a=1, b="x")
+            assert item.total == 2
+
+        def test_item_accepts_sparse_input():
+            item = Item(a=9, b="sparse")
+            assert item.a == 9
+
+        def test_validated_rejects_bad():
+            with pytest.raises(ValueError):
+                Validated(x=-1)
+
+        def test_validated_keeps_good():
+            v = Validated(x=1)
+            assert v.x == 1
+    """)
+    assert found == {"test_echoes_args": {"py-getter-tautology"}}
