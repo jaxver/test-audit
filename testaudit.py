@@ -2789,7 +2789,7 @@ class Scanner:
                 summary.weak += 1
             elif not match.group(1).startswith("Throw"):
                 summary.strong += 1
-        for match in CS_RAISES.finditer(body):
+        for _match in CS_RAISES.finditer(body):
             summary.raises += 1
         summary.wiring += len(CS_VERIFY.findall(body))
         summary.strong += len(CS_THROW.findall(body))
