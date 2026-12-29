@@ -13,6 +13,7 @@ from testaudit_evidence import (
     attach_evidence,
     classify_test,
     load_evidence,
+    merge_evidence,
     run_scratch_mutations,
 )
 
@@ -479,3 +480,96 @@ def test_malformed_outcomes_raises_value_error(tmp_path: Path) -> None:
     bad = _write_json(tmp_path / "bad.json", {"outcomes": [1]})
     with pytest.raises(ValueError, match="Malformed outcomes"):
         load_evidence([bad], root=tmp_path)
+
+
+def test_ambiguous_empty_outcomes_raises_value_error(tmp_path: Path) -> None:
+    import pytest
+
+    empty = _write_json(tmp_path / "empty.json", {"outcomes": []})
+    with pytest.raises(ValueError, match="Ambiguous empty outcomes"):
+        load_evidence([empty], root=tmp_path)
+
+    unknown = _write_json(tmp_path / "unknown.json", {"outcomes": [{"foo": "bar"}]})
+    with pytest.raises(ValueError, match="Unrecognized outcomes format"):
+        load_evidence([unknown], root=tmp_path)
+
+    fermut_empty = _write_json(tmp_path / "fermut-empty.json", {"config_hash": "abc", "outcomes": []})
+    ev = load_evidence([fermut_empty], root=tmp_path)
+    assert ev["producer"]["tool"] == "fermut"
+    assert ev["attribution"] == "first-kill"
+
+
+def test_merge_evidence_preserves_per_test_attribution_with_none_bundle() -> None:
+    stryker = {
+        "schema": SCHEMA_VERSION,
+        "producer": {"tool": "stryker"},
+        "source": {},
+        "attribution": "all-killers",
+        "scope": {
+            "language": "csharp",
+            "test_root": ".",
+            "targets": ["Src/Calc.cs"],
+            "selected_tests": ["Tests/CalcTests.cs::Adds"],
+        },
+        "mutants": [{"id": "m1", "status": "killed", "killers": ["Tests/CalcTests.cs::Adds"]}],
+        "tests": {
+            "Tests/CalcTests.cs::Adds": {
+                "selected": True,
+                "kills": 1,
+                "unique_kills": 1,
+                "params_seen": 0,
+            }
+        },
+    }
+    cargo = {
+        "schema": SCHEMA_VERSION,
+        "producer": {"tool": "cargo-mutants"},
+        "source": {},
+        "attribution": "none",
+        "scope": {
+            "language": "rust",
+            "test_root": ".",
+            "targets": ["src/lib.rs"],
+            "selected_tests": [],
+        },
+        "mutants": [{"id": "r1", "status": "killed", "killers": []}],
+        "tests": {},
+    }
+
+    merged = merge_evidence([stryker, cargo])
+    assert merged["attribution"] == "none"
+    entry = merged["tests"]["Tests/CalcTests.cs::Adds"]
+    assert entry["attribution"] == "all-killers"
+    assert entry["unique_kills"] == 1
+
+    attached = attach_evidence(
+        [
+            Finding("Tests/CalcTests.cs", "Adds", 10, "cs-weak", "hint"),
+            Finding("src/lib.rs", "rust_test", 5, "rs-weak", "hint"),
+        ],
+        merged,
+    )
+    assert attached["findings"][0]["evidence"]["state"] == "unique-kill"
+    assert attached["findings"][0]["evidence"]["unique_kills"] == 1
+    assert attached["findings"][0]["evidence"]["attribution"] == "all-killers"
+    assert attached["findings"][1]["evidence"]["state"] == "unknown"
+    assert attached["findings"][1]["evidence"]["attribution"] == "none"
+
+
+def test_run_scratch_mutations_tracks_parametrized_baseline_failures(tmp_path: Path) -> None:
+    repo = tmp_path / "mini_repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "app" / "calc.py").write_text("def f(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    (repo / "tests" / "test_calc.py").write_text(
+        "import pytest\n"
+        "from app.calc import f\n\n"
+        "@pytest.mark.parametrize('x,expected', [(0, 999), (1, 2)])\n"
+        "def test_param(x: int, expected: int) -> None:\n"
+        "    assert f(x) == expected\n",
+        encoding="utf-8",
+    )
+
+    ev = run_scratch_mutations(repo, ["app/calc.py"], max_mutants_per_file=5, timeout_s=10.0)
+    assert ev["tests"]["tests/test_calc.py::test_param"]["kills"] >= 1
+    assert any(m["status"] == "killed" for m in ev["mutants"])

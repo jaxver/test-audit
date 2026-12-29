@@ -444,12 +444,19 @@ def _load_single_evidence(path: Path, root: Path | None, evidence_root: str) -> 
         return _parse_normalized(data, root, evidence_root)
 
     if isinstance(data.get("outcomes"), list):
-        for outcome in data["outcomes"]:
+        outcomes = data["outcomes"]
+        for outcome in outcomes:
             if not isinstance(outcome, dict):
                 raise ValueError(f"Malformed outcomes entry in evidence: {path}")
             if "scenario" in outcome:
                 return _parse_cargo_mutants(data, evidence_root)
-        return _parse_fermut(path, data, root, evidence_root)
+        if not outcomes:
+            if "config_hash" in data or (path.parent / "fermut-selection.txt").is_file():
+                return _parse_fermut(path, data, root, evidence_root)
+            raise ValueError(f"Ambiguous empty outcomes in evidence: {path}")
+        if any("mutant" in outcome for outcome in outcomes):
+            return _parse_fermut(path, data, root, evidence_root)
+        raise ValueError(f"Unrecognized outcomes format in evidence: {path}")
 
     if isinstance(data.get("files"), dict):
         return _parse_stryker(data, root, evidence_root)
@@ -466,13 +473,9 @@ def _merge_evidence(bundles: list[dict[str, Any]]) -> dict[str, Any]:
     if len(bundles) == 1:
         return bundles[0]
 
+    attr_rank = {"none": 0, "first-kill": 1, "all-killers": 2}
     attributions = {b["attribution"] for b in bundles}
-    if len(attributions) == 1:
-        merged_attribution = next(iter(attributions))
-    elif "first-kill" in attributions:
-        merged_attribution = "first-kill"
-    else:
-        merged_attribution = "none"
+    merged_attribution = min(attributions, key=lambda a: attr_rank.get(a, 0))
 
     merged_tests: dict[str, dict[str, Any]] = {}
     merged_mutants: list[dict[str, Any]] = []
@@ -482,6 +485,7 @@ def _merge_evidence(bundles: list[dict[str, Any]]) -> dict[str, Any]:
     selected_seen: set[str] = set()
 
     for bundle in bundles:
+        bundle_attr = str(bundle.get("attribution", "none"))
         merged_mutants.extend(bundle.get("mutants", []))
         scope = bundle.get("scope", {})
         for t in scope.get("targets", []):
@@ -494,13 +498,21 @@ def _merge_evidence(bundles: list[dict[str, Any]]) -> dict[str, Any]:
                 merged_selected.append(s)
 
         for key, entry in bundle.get("tests", {}).items():
-            target = _ensure_test_entry(merged_tests, key)
+            entry_attr = str(entry.get("attribution") or bundle_attr)
+            if key not in merged_tests:
+                target = _ensure_test_entry(merged_tests, key)
+                target["attribution"] = entry_attr
+            else:
+                target = merged_tests[key]
+                prev_attr = str(target.get("attribution") or entry_attr)
+                if attr_rank.get(entry_attr, 0) < attr_rank.get(prev_attr, 0):
+                    target["attribution"] = entry_attr
             target["selected"] = target["selected"] or bool(entry.get("selected"))
             target["kills"] += int(entry.get("kills", 0))
             target["params_seen"] += int(entry.get("params_seen", 0))
             if entry.get("unmapped"):
                 target["unmapped"] = True
-            if merged_attribution == "all-killers":
+            if target["attribution"] == "all-killers":
                 uk = entry.get("unique_kills")
                 target["unique_kills"] = (target["unique_kills"] or 0) + (int(uk) if uk is not None else 0)
             else:
@@ -623,10 +635,11 @@ def attach_evidence(findings: Iterable[Any], evidence: dict[str, Any]) -> dict[s
         raw_key = f"{str(fdict.get('path', '')).replace(chr(92), '/')}::{fdict.get('test', '')}"
         resolved_key, entry = _resolve_test_entry(raw_key, tests)
         flagged_keys.add(resolved_key)
+        entry_attribution = str(entry.get("attribution") or attribution) if entry else attribution
 
-        state = classify_test(entry, attribution, all_skipped=all_skipped)
+        state = classify_test(entry, entry_attribution, all_skipped=all_skipped)
         kills = int(entry.get("kills", 0)) if entry else 0
-        unique_kills = entry.get("unique_kills") if (entry and attribution == "all-killers") else None
+        unique_kills = entry.get("unique_kills") if (entry and entry_attribution == "all-killers") else None
 
         if state in {"unique-kill", "kills", "selected-no-kill"}:
             flagged_with_evidence.add(resolved_key)
@@ -635,8 +648,8 @@ def attach_evidence(findings: Iterable[Any], evidence: dict[str, Any]) -> dict[s
             "state": state,
             "kills": kills,
             "unique_kills": unique_kills,
-            "attribution": attribution,
-            "note": _note_for_state(state, attribution),
+            "attribution": entry_attribution,
+            "note": _note_for_state(state, entry_attribution),
         }
         enriched_findings.append(fdict)
 
@@ -645,16 +658,17 @@ def attach_evidence(findings: Iterable[Any], evidence: dict[str, Any]) -> dict[s
         if key in flagged_keys:
             continue
         entry = tests[key]
-        state = classify_test(entry, attribution, all_skipped=all_skipped)
+        entry_attribution = str(entry.get("attribution") or attribution)
+        state = classify_test(entry, entry_attribution, all_skipped=all_skipped)
         if state in {"selected-no-kill", "unique-kill"}:
             evidence_only.append(
                 {
                     "test": key,
                     "state": state,
                     "kills": int(entry.get("kills", 0)),
-                    "unique_kills": entry.get("unique_kills") if attribution == "all-killers" else None,
-                    "attribution": attribution,
-                    "note": _note_for_state(state, attribution),
+                    "unique_kills": entry.get("unique_kills") if entry_attribution == "all-killers" else None,
+                    "attribution": entry_attribution,
+                    "note": _note_for_state(state, entry_attribution),
                 }
             )
 
@@ -797,16 +811,16 @@ def _generate_python_mutants(source: str, rel_path: str, max_mutants: int) -> li
 
 
 def _parse_pytest_failures(output: str) -> list[str]:
-    killers: list[str] = []
+    failures: list[str] = []
     seen: set[str] = set()
     for line in output.splitlines():
         match = _FAILED_NODEID_RE.match(line.strip())
         if match:
-            base_key, _ = _strip_param_suffix(match.group(1))
-            if base_key not in seen:
-                seen.add(base_key)
-                killers.append(base_key)
-    return killers
+            nodeid = match.group(1)
+            if nodeid not in seen:
+                seen.add(nodeid)
+                failures.append(nodeid)
+    return failures
 
 
 def _collect_pytest_tests(scratch_root: Path, timeout_s: float) -> list[str]:
@@ -898,11 +912,14 @@ def run_scratch_mutations(
                     if proc.returncode == 0:
                         status = "survived"
                     else:
-                        killers = [
-                            k
-                            for k in _parse_pytest_failures(proc.stdout + "\n" + proc.stderr)
-                            if k not in baseline_failures
-                        ]
+                        killers_seen: set[str] = set()
+                        for nodeid in _parse_pytest_failures(proc.stdout + "\n" + proc.stderr):
+                            if nodeid in baseline_failures:
+                                continue
+                            base_key, _ = _strip_param_suffix(nodeid)
+                            if base_key not in killers_seen:
+                                killers_seen.add(base_key)
+                                killers.append(base_key)
                         status = "killed" if killers else "errored"
                 except subprocess.TimeoutExpired:
                     status = "timeout"
