@@ -46,14 +46,11 @@ def test_fermut_adapter_first_kill_params_and_prefix(tmp_path: Path) -> None:
     art_dir = tmp_path / "artifacts"
     art_dir.mkdir()
     (art_dir / "fermut-selection.txt").write_text(
-        "\n".join(
-            [
-                "tests/test_calc.py::test_a[case1]",
-                "tests/test_calc.py::test_a[case2]",
-                "tests/test_calc.py::test_b",
-            ]
-        )
-        + "\n",
+        (
+            "tests/test_calc.py::test_a[case1]\n"
+            "tests/test_calc.py::test_a[case2]\n"
+            "tests/test_calc.py::test_b\n"
+        ),
         encoding="utf-8",
     )
     report = _write_json(

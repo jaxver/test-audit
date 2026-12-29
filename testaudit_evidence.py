@@ -827,6 +827,7 @@ def _collect_pytest_tests(scratch_root: Path, timeout_s: float) -> list[str]:
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q"],
         cwd=scratch_root,
+        check=False,
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -865,6 +866,7 @@ def run_scratch_mutations(
         base_proc = subprocess.run(
             cmd,
             cwd=scratch_root,
+            check=False,
             capture_output=True,
             text=True,
             timeout=max(timeout_s * 6, 60.0),
@@ -905,6 +907,7 @@ def run_scratch_mutations(
                     proc = subprocess.run(
                         cmd,
                         cwd=scratch_root,
+                        check=False,
                         capture_output=True,
                         text=True,
                         timeout=timeout_s,

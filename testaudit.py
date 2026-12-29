@@ -318,19 +318,19 @@ CS_LEXEME = re.compile(
 PY_TYPE_CONTRACT_NAME = re.compile(
     r"(?:^|_)(?:type|types|schema|schemas|contract|signature|interface|protocol|"
     r"isinstance|hasattr|callable|shape|fields|annotation|annotations)(?:_|$)",
-    re.I,
+    re.IGNORECASE,
 )
 PY_READ_MOCK_VERB = re.compile(
     r"(?:^|_)(?:get|list|load|fetch|read|find|query|lookup|resolve|check|probe|open|batch_get|peek|search)(?:_|$)",
-    re.I,
+    re.IGNORECASE,
 )
 PY_NEG_WRAPPER_NAME = re.compile(r"(?:^|_)(?:no|never|rejects?|reuses?|denied|denies)(?:_|$)")
-PY_WRAPPER_PROC_VAR = re.compile(r"proc|sock|thread|child", re.I)
-PY_CONST_PIN_WORDS = re.compile(r"timeout|interval|deadline|ttl|limit|budget|retries|window", re.I)
-PY_PORT_NAME = re.compile(r"store|repositor|repo\b|service|manager|ledger|outbox|registry", re.I)
+PY_WRAPPER_PROC_VAR = re.compile(r"proc|sock|thread|child", re.IGNORECASE)
+PY_CONST_PIN_WORDS = re.compile(r"timeout|interval|deadline|ttl|limit|budget|retries|window", re.IGNORECASE)
+PY_PORT_NAME = re.compile(r"store|repositor|repo\b|service|manager|ledger|outbox|registry", re.IGNORECASE)
 PY_NOT_PORT_NAME = re.compile(
     r"client|session|http|request|process|socket|driver|clock|sleep|popen|response|ws\b|websocket|logger",
-    re.I,
+    re.IGNORECASE,
 )
 PY_ZERO_CLAIM_NAME = re.compile(
     r"(?:^|_)(?:is_required|required_on|must_be_required|without_(?:exposing|leaking|revealing)|"
@@ -686,9 +686,10 @@ def bound_names(node: ast.AST) -> set[str]:
             found.add(sub.id)
         elif isinstance(sub, ast.arg):
             found.add(sub.arg)
-        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not node:
-            found.add(sub.name)
-        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+        elif (
+            (isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not node)
+            or (isinstance(sub, ast.ExceptHandler) and sub.name)
+        ):
             found.add(sub.name)
     return found
 
@@ -1945,9 +1946,7 @@ class Scanner:
             member = match.group(1)
             if member.startswith("Throws"):
                 continue
-            if member in CS_WEAK:
-                summary.weak += 1
-            elif member in {"True", "False"} and CS_TRUE_NULL.match(body, match.start()):
+            if member in CS_WEAK or (member in {"True", "False"} and CS_TRUE_NULL.match(body, match.start())):
                 summary.weak += 1
             else:
                 summary.strong += 1
@@ -3445,7 +3444,7 @@ def csharp_methods(text: str) -> Iterator[tuple[str, str, int, str]]:
 def discover(root: Path) -> list[str]:
     if (root / ".git").exists():
         result = subprocess.run(
-            ["git", "ls-files", "-z"], cwd=root, capture_output=True, timeout=120,
+            ["git", "ls-files", "-z"], cwd=root, capture_output=True, timeout=120, check=False,
             env={k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS},
         )
         if result.returncode:
