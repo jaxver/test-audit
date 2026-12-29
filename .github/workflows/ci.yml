@@ -5,26 +5,34 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -e ".[test]" ruff
+        run: pip install -e ".[test]" "ruff==0.17.8"
 
       - name: Run tests
         run: pytest
 
       - name: Lint
         run: ruff check testaudit.py testaudit_evidence.py tests
+
+      - name: Run REUSE lint
+        run: pipx run reuse lint

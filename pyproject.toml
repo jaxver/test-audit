@@ -11,7 +11,9 @@ requires-python = ">=3.11"
 license = "MIT"
 
 [project.urls]
+Homepage = "https://github.com/jaxver/agentic-dev-stack"
 Repository = "https://github.com/jaxver/test-audit"
+Issues = "https://github.com/jaxver/test-audit/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]

@@ -1,5 +1,9 @@
 # test-audit
 
+[![CI](https://github.com/jaxver/test-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/jaxver/test-audit/actions/workflows/ci.yml)
+
+Part of [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack).
+
 A local static checker for Python and C# tests. It points to tests worth reviewing:
 missing assertions, mock-only checks, assertions that restate the code, and other
 patterns that can hide regressions. Findings are review prompts, not instructions
@@ -52,8 +56,8 @@ weak assertions or spy checks):
 - `mock-hygiene` / `timing`: broad internal patching or unbounded timing checks.
 
 Optionally attach offline mutation evidence without changing blocking exit
-behavior (`--evidence` supports `test-audit-evidence/1`, `fermut`, `Stryker.NET`,
-and `cargo-mutants` reports; `--run-mutations` runs a small allowlisted set of
+behavior (`--evidence` supports `test-audit-evidence/1`, [fermut](https://pypi.org/project/fermut/), [Stryker.NET](https://github.com/stryker-mutator/stryker-net),
+and [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) reports; `--run-mutations` runs a small allowlisted set of
 Python AST mutations in an isolated temp copy):
 
 ```sh
@@ -75,5 +79,11 @@ killing tests).
   upload them. It does not modify tests.
 
 Run the scanner's synthetic regression tests with `python -m pytest`.
+
+## Related
+
+- [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack)
+- [spec-kit-evidence](https://github.com/jaxver/spec-kit-evidence)
+- [agent-guardrails](https://github.com/jaxver/agent-guardrails)
 
 MIT. See [LICENSE](LICENSE).
