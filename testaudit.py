@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flag tests that cannot catch a bug: a small set of high-precision static rules for Python tests.
+"""Fast structural sanity checks for Python tests; not a general detector of weak or wrong tests.
 
 Test names, comments and formatting are never read. Blocking under ``--check``:
 

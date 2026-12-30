@@ -45,7 +45,7 @@ fn parse_args() -> Args {
             for rest in raw.iter().skip(i + 1) { args.files.push(rest.clone()); }
             break;
         } else if a == "-h" || a == "--help" {
-            println!("Flags tests that cannot catch a bug");
+            println!("Fast structural sanity checks for tests");
             std::process::exit(0);
         } else if a == "--root" {
             args.root = PathBuf::from(take_val("--root"));
