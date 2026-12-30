@@ -33,6 +33,8 @@ from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/testaudit-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
 MAX_MUTANTS = 14
+MAX_SUT_SPAN_LINES = 200
+MAX_WHOLE_CLASS_SPAN_LINES = 80
 MUTANT_ENV_VAR = "TESTAUDIT_MUTANT_ID"
 COV_FILE_ENV_VAR = "TESTAUDIT_COV_FILE"
 COV_HELPER_CS = """
@@ -194,6 +196,97 @@ def classify_dotnet_outcome(
     return "C"
 
 
+def _replace_outside_strings(line: str, old: str, new: str, *, word_boundary: bool = False) -> str | None:
+    """Replace the first occurrence of `old` outside C# string/char literals and // comments."""
+    n = len(line)
+    m = len(old)
+    i = 0
+    in_str: str | None = None
+    verbatim = False
+    while i < n:
+        ch = line[i]
+        if in_str is not None:
+            if in_str == '"' and verbatim:
+                if ch == '"':
+                    if i + 1 < n and line[i + 1] == '"':
+                        i += 2
+                        continue
+                    in_str = None
+                    verbatim = False
+            else:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == "@" and i + 1 < n and line[i + 1] == '"':
+            in_str = '"'
+            verbatim = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            verbatim = False
+            i += 1
+            continue
+        if line.startswith(old, i):
+            if word_boundary:
+                prev_ok = i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")
+                next_ok = (i + m) >= n or not (line[i + m].isalnum() or line[i + m] == "_")
+                if not (prev_ok and next_ok):
+                    i += 1
+                    continue
+            return line[:i] + new + line[i + m :]
+        i += 1
+    return None
+
+
+def _select_cs_sut_span(rec: dict[str, Any]) -> tuple[list[int] | None, str | None]:
+    """Prefer resolved method spans (<=200 lines); only allow compact whole-class spans (<=80 lines)."""
+    sut_file = str(rec.get("sut_file_path") or "").replace("\\", "/")
+    method_spans: list[list[int]] = []
+    class_spans: list[list[int]] = []
+    for s in rec.get("resolved_sut") or []:
+        spath = str(s.get("path") or "").replace("\\", "/")
+        if sut_file and spath and spath != sut_file and not spath.endswith("/" + sut_file) and not sut_file.endswith("/" + spath):
+            continue
+        sp = s.get("line_span")
+        if not sp or len(sp) != 2 or int(sp[0]) <= 0 or int(sp[1]) < int(sp[0]):
+            continue
+        pair = [int(sp[0]), int(sp[1])]
+        if "." in str(s.get("symbol") or ""):
+            method_spans.append(pair)
+        else:
+            class_spans.append(pair)
+
+    if method_spans:
+        good = [p for p in method_spans if (p[1] - p[0]) <= MAX_SUT_SPAN_LINES]
+        if not good:
+            size = min(p[1] - p[0] for p in method_spans)
+            return None, f"span_too_large_{size}"
+        lo = min(p[0] for p in good)
+        hi = max(p[1] for p in good)
+        if (hi - lo) <= MAX_SUT_SPAN_LINES:
+            return [lo, hi], None
+        return good[0], None
+
+    fallback_sp = rec.get("sut_line_span")
+    if not class_spans and fallback_sp and len(fallback_sp) == 2 and int(fallback_sp[0]) > 0 and int(fallback_sp[1]) >= int(fallback_sp[0]):
+        class_spans.append([int(fallback_sp[0]), int(fallback_sp[1])])
+
+    if not class_spans:
+        return None, "missing_sut_span"
+    good_cls = [p for p in class_spans if (p[1] - p[0]) <= MAX_WHOLE_CLASS_SPAN_LINES]
+    if good_cls:
+        return good_cls[0], None
+    size = min(p[1] - p[0] for p in class_spans)
+    return None, f"span_too_large_{size}"
+
+
 def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]]:
     lines = src.splitlines(keepends=True)
     lo = max(1, int(span[0])) if span and len(span) == 2 and span[0] > 0 else 1
@@ -244,40 +337,46 @@ def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]
                 "after": line[: len(line) - len(line.lstrip())] + "return default!;",
                 "new_line": line[: len(line) - len(line.lstrip())] + "return default!;\n",
             })
-        # Relational / logical flips
+        # Relational / logical flips strictly outside string/char literals
         for old, new in _CS_REL_SWAPS:
             if old in stripped:
+                rep = _replace_outside_strings(line, old, new)
+                if rep is not None:
+                    mutants.append({
+                        "line": ln,
+                        "op": "relational-logical-flip",
+                        "is_vb": True,
+                        "is_ret": False,
+                        "before": stripped[:160],
+                        "after": rep.strip()[:160],
+                        "new_line": rep,
+                    })
+                    break
+        # Simple true/false literal flip outside return and strings
+        if "true" in stripped and not stripped.startswith("return "):
+            rep = _replace_outside_strings(line, "true", "false", word_boundary=True)
+            if rep is not None:
                 mutants.append({
                     "line": ln,
-                    "op": "relational-logical-flip",
+                    "op": "boolean-flip",
                     "is_vb": True,
                     "is_ret": False,
                     "before": stripped[:160],
-                    "after": line.replace(old, new, 1).strip()[:160],
-                    "new_line": line.replace(old, new, 1),
+                    "after": rep.strip()[:160],
+                    "new_line": rep,
                 })
-                break
-        # Simple true/false literal flip outside return
-        if "true" in stripped and not stripped.startswith("return "):
-            mutants.append({
-                "line": ln,
-                "op": "boolean-flip",
-                "is_vb": True,
-                "is_ret": False,
-                "before": stripped[:160],
-                "after": re.sub(r"\btrue\b", "false", line, count=1).strip()[:160],
-                "new_line": re.sub(r"\btrue\b", "false", line, count=1),
-            })
         elif "false" in stripped and not stripped.startswith("return "):
-            mutants.append({
-                "line": ln,
-                "op": "boolean-flip",
-                "is_vb": True,
-                "is_ret": False,
-                "before": stripped[:160],
-                "after": re.sub(r"\bfalse\b", "true", line, count=1).strip()[:160],
-                "new_line": re.sub(r"\bfalse\b", "true", line, count=1),
-            })
+            rep = _replace_outside_strings(line, "false", "true", word_boundary=True)
+            if rep is not None:
+                mutants.append({
+                    "line": ln,
+                    "op": "boolean-flip",
+                    "is_vb": True,
+                    "is_ret": False,
+                    "before": stripped[:160],
+                    "after": rep.strip()[:160],
+                    "new_line": rep,
+                })
         # Statement deletion for non-return simple statements
         if stripped.endswith(";") and not stripped.startswith(("return ", "var ", "if ", "else", "for ", "while ", "throw ")):
             indent = line[: len(line) - len(line.lstrip())]
@@ -532,7 +631,11 @@ def run_repo(
             continue
         orig_bytes = sut_path.read_bytes()
         orig_src = orig_bytes.decode("utf-8", errors="replace")
-        mutants = generate_cs_mutants(orig_src, rec.get("sut_line_span"))
+        scoped_span, span_skip = _select_cs_sut_span(rec)
+        if span_skip is not None:
+            _log_skip(rec, span_skip, slice_name=slice_name)
+            continue
+        mutants = generate_cs_mutants(orig_src, scoped_span)
         if not mutants:
             _log_skip(rec, "no_mutants", slice_name=slice_name)
             continue
