@@ -1,0 +1,26 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 1,
+   "stdout": [
+    "FAIL test-audit - . scanned zero items; the check cannot prove anything",
+    "Remedy: check the scan root",
+    "test-audit: scanned 0 tests in 1 files, violations 1"
+   ]
+  },
+  {
+   "args": [
+    "--update-baseline"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true,
+   "baseline": {
+    "version": 1,
+    "files": {}
+   }
+  }
+ ]
+}

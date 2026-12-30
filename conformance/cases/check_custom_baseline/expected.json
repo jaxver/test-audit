@@ -10,7 +10,7 @@
    "stdout": [
     "FAIL test-audit - pkg/tests/test_a.py:2 py-cannot-fail: 2 test(s), baseline allows 0; first: test_one",
     "Remedy: this assertion is true whatever the code does; assert the value the code should produce",
-    "test-audit: scanned 1, violations 1"
+    "test-audit: scanned 2 tests in 1 files, violations 1"
    ]
   }
  ]

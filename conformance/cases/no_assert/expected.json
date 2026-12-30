@@ -48,7 +48,7 @@
     "pkg/tests/test_a.py:11 test_print_only [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
     "pkg/tests/test_a.py:45 Unit::test_nothing [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
     "pkg/tests/test_a.py:48 TestGroup::test_method_without_assert [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
-    "test-audit: scanned 1 files, 4 findings {\"py-no-assert\": 4}"
+    "test-audit: scanned 20 tests in 1 files, 4 findings {\"py-no-assert\": 4}"
    ]
   }
  ]

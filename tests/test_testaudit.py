@@ -708,3 +708,44 @@ def test_issubclass_is_a_complete_check(tmp_path):
         def test_error_is_an_import_error():
             assert issubclass(MissingDependency, ImportError)
     """) == {}
+
+
+def test_csharp_only_repository_passes_check_and_counts_its_tests(tmp_path, capsys):
+    write(tmp_path, "App.Tests/SampleTests.cs", """
+        public class SampleTests
+        {
+            [Fact]
+            public void One() { Assert.Equal(1, Build()); }
+
+            [Theory]
+            [InlineData(1)]
+            public void Two(int x) => Assert.Equal(x, Build());
+
+            [Test]
+            public async Task Three() { await Run(); }
+
+            [TestMethod]
+            public void Four() { }
+
+            public void NotATest() { }
+        }
+    """)
+    write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
+    assert main(["--root", str(tmp_path), "--check"]) == 0
+    assert "scanned 4 tests in 1 files, violations 0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("rel", "body"),
+    [
+        ("pkg/tests/test_empty.py", "import os\n"),
+        ("App.Tests/HelperTests.cs", "public class HelperTests { public void Build() { } }\n"),
+        ("src/app.py", "def run():\n    pass\n"),
+    ],
+)
+def test_check_fails_when_no_test_function_is_found(tmp_path, capsys, rel, body):
+    write(tmp_path, rel, body)
+    write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
+    assert main(["--root", str(tmp_path), "--check"]) == 1
+    assert "scanned zero items" in capsys.readouterr().out
+    assert main(["--root", str(tmp_path), "--update-baseline"]) == 2

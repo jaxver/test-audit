@@ -120,7 +120,7 @@
     "pkg/tests/test_a.py:21 Unit::test_is_not_none [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
     "pkg/tests/test_a.py:22 Unit::test_instance [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
     "pkg/tests/test_a.py:23 Unit::test_true_type [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
-    "test-audit: scanned 1 files, 12 findings {\"py-weak-only\": 12}"
+    "test-audit: scanned 16 tests in 1 files, 12 findings {\"py-weak-only\": 12}"
    ]
   }
  ]

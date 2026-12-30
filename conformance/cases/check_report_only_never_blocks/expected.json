@@ -6,7 +6,7 @@
    ],
    "exit": 0,
    "stdout": [
-    "test-audit: scanned 1, violations 0"
+    "test-audit: scanned 1 tests in 1 files, violations 0"
    ]
   },
   {

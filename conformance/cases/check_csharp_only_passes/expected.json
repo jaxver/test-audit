@@ -1,0 +1,27 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 0,
+   "stdout": [
+    "test-audit: scanned 3 tests in 1 files, violations 0"
+   ]
+  },
+  {
+   "args": [],
+   "exit": 0,
+   "stdout": [
+    "test-audit: scanned 3 tests in 1 files, 0 findings {}"
+   ]
+  },
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": []
+  }
+ ]
+}

@@ -33,7 +33,7 @@
    ],
    "exit": 0,
    "stdout": [
-    "test-audit: scanned 2, violations 0"
+    "test-audit: scanned 3 tests in 2 files, violations 0"
    ]
   }
  ]

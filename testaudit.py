@@ -208,6 +208,110 @@ class Summary:
         return self.strong + self.weak + self.wiring + self.raises
 
 
+CS_TEST_ATTR = re.compile(r"\[\s*(?:[\w.]*\.)?(?:\w*Fact|\w*Theory|Test|TestMethod|TestCase)\b")
+CS_METHOD = re.compile(
+    r"^[ \t]*((?:\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]\s*)*)"
+    r"((?:(?:public|private|protected|internal|static|async|override|virtual|sealed|unsafe|new|extern|partial)\s+)*)"
+    r"(?!(?:return|await|new|throw|else|var|using|yield|case|goto)\b)"
+    r"[\w.?\[\],]+(?:<[^;{}()=]*>)?[?\[\]]*\s+"
+    r"(\w+)\s*(?:<[^;{}()=]*>)?\s*\(",
+    re.MULTILINE,
+)
+CS_LEXEME = re.compile(
+    r'//[^\n]*|/\*.*?\*/|[$@]*("{3,}).*?\1|\$?@\$?"(?:[^"]|"")*"|\$?"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.){1,6}\'',
+    re.DOTALL,
+)
+
+
+def is_csharp_test_file(path: str) -> bool:
+    if not path.endswith(".cs") or path.startswith(EXCLUDED_PREFIXES):
+        return False
+    parts = path.split("/")[:-1]
+    if any(part in {"bin", "obj"} for part in parts):
+        return False
+    return any(part in {"tests", "Tests"} or part.endswith("Tests") for part in parts)
+
+
+def call_span(text: str, open_at: int) -> str:
+    if open_at < 0:
+        return ""
+    depth = 0
+    for i in range(open_at, len(text)):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_at : i + 1]
+    return text[open_at:]
+
+
+def blank_csharp(text: str) -> str:
+    def wipe(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith(("//", "/*")):
+            return re.sub(r"[^\n]", " ", token)
+        quote = token.index(token.lstrip("$@")[0])
+        head = token[: quote + 1]
+        if token.lstrip("$@").startswith('"""'):
+            width = len(match.group(1))
+            head = token[: quote + width]
+            return head + re.sub(r"[^\n]", " ", token[len(head) : -width]) + token[-width:]
+        return head + re.sub(r"[^\n]", " ", token[len(head) : -1]) + token[-1]
+
+    return CS_LEXEME.sub(wipe, text)
+
+
+def statement_end(text: str, start: int) -> int:
+    depth = 0
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == ";" and depth <= 0:
+            return i
+    return len(text)
+
+
+def csharp_methods(text: str) -> Iterator[tuple[str, str, int, str]]:
+    pos = 0
+    while True:
+        match = CS_METHOD.search(text, pos)
+        if not match:
+            return
+        params = call_span(text, match.end() - 1)
+        after = match.end() - 1 + len(params)
+        rest = text[after : after + 400]
+        stripped = rest.lstrip()
+        offset = after + len(rest) - len(stripped)
+        name = match.group(3)
+        if stripped.startswith("=>"):
+            end = statement_end(text, offset)
+            yield name, match.group(1), match.start(), text[offset:end]
+            pos = end
+        elif stripped.startswith("{") or re.match(r"where\b|:\s*(?:base|this)\s*\(", stripped):
+            brace = text.find("{", offset)
+            if brace < 0:
+                return
+            depth = 0
+            end = len(text)
+            for k in range(brace, len(text)):
+                if text[k] == "{":
+                    depth += 1
+                elif text[k] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = k + 1
+                        break
+            yield name, match.group(1), match.start(), text[brace:end]
+            pos = brace + 1
+        else:
+            pos = match.end()
+
+
 def is_python_test_file(path: str) -> bool:
     if not path.endswith(".py") or path.startswith(EXCLUDED_PREFIXES):
         return False
@@ -219,7 +323,9 @@ def is_python_test_file(path: str) -> bool:
 
 
 def in_scope(path: str) -> bool:
-    return is_python_test_file(path) and not path.startswith(EXCLUDED_PREFIXES)
+    if path.startswith(EXCLUDED_PREFIXES):
+        return False
+    return is_python_test_file(path) or is_csharp_test_file(path)
 
 
 def _walk_nodes(node: ast.AST) -> list[ast.AST]:
@@ -537,6 +643,7 @@ class PythonModule:
 class Scanner:
     def __init__(self, root: Path) -> None:
         self.root = root
+        self.tests = 0  # test functions and methods discovered, whatever rules apply to them
         self._modules: dict[str, PythonModule | None] = {}
         self._summaries: dict[ast.AST, Summary] = {}  # keyed by node: id() is reused once a tree is dropped
         self._tokens: dict[str, frozenset[str]] = {}
@@ -950,6 +1057,7 @@ class Scanner:
         if module is None:
             return []
         raw_tests = list(self.python_tests(module))
+        self.tests += len(raw_tests)
         test_nodes = [_walk_nodes(fn) for _, fn in raw_tests]
         tests = [
             (name, fn, self.summarize(module, fn, HELPER_DEPTH, fn_nodes=fn_nodes))
@@ -987,7 +1095,15 @@ class Scanner:
 
 
     def scan_file(self, path: str) -> list[Finding]:
-        return self.python_findings(path) if is_python_test_file(path) else []
+        if is_python_test_file(path):
+            return self.python_findings(path)
+        if is_csharp_test_file(path):
+            self.tests += self.csharp_test_count(path)
+        return []
+
+    def csharp_test_count(self, path: str) -> int:
+        text = blank_csharp((self.root / path).read_text(encoding="utf-8-sig", errors="replace"))
+        return sum(1 for _, attrs, _, _ in csharp_methods(text) if CS_TEST_ATTR.search(attrs))
 
     def scan(self, paths: Iterable[str]) -> list[Finding]:
         found: list[Finding] = []
@@ -1034,10 +1150,11 @@ def load_baseline(path: Path) -> dict[str, int]:
     return json.loads(path.read_text(encoding="utf-8"))["files"]
 
 
-def check(root: Path, paths: list[str] | None, baseline_path: Path) -> tuple[int, list[Failure]]:
+def check(root: Path, paths: list[str] | None, baseline_path: Path) -> tuple[int, int, list[Failure]]:
     scoped = paths is not None
     candidates = [p for p in (paths if scoped else discover(root)) if in_scope(p) and (root / p).is_file()]
-    counts, first = tally(Scanner(root).scan(candidates))
+    scanner = Scanner(root)
+    counts, first = tally(scanner.scan(candidates))
     baseline = load_baseline(baseline_path)
     failures: list[Failure] = []
     for key in sorted(counts):
@@ -1064,14 +1181,14 @@ def check(root: Path, paths: list[str] | None, baseline_path: Path) -> tuple[int
                         "lock the gain in: rerun with --update-baseline",
                     )
                 )
-    return len(candidates), failures
+    return len(candidates), scanner.tests, failures
 
 
 def update_baseline(root: Path, allow_new: bool, baseline_path: Path) -> int:
-    candidates = discover(root)
-    if not candidates:
-        raise ToolError("no test files were scanned; refusing to write the baseline")
-    counts, _ = tally(Scanner(root).scan(candidates))
+    scanner = Scanner(root)
+    counts, _ = tally(scanner.scan(discover(root)))
+    if not scanner.tests:
+        raise ToolError("no test functions were found; refusing to write the baseline")
     current = load_baseline(baseline_path) if baseline_path.is_file() else {}
     raised = sorted(key for key, n in counts.items() if n > current.get(key, 0))
     if raised and not allow_new:
@@ -1091,7 +1208,8 @@ def update_baseline(root: Path, allow_new: bool, baseline_path: Path) -> int:
 
 def report(root: Path, paths: list[str] | None, as_json: bool) -> int:
     candidates = [p for p in (paths or discover(root)) if in_scope(p)]
-    found = Scanner(root).scan(candidates)
+    scanner = Scanner(root)
+    found = scanner.scan(candidates)
     if as_json:
         print(json.dumps([_finding_dict(f) for f in found], indent=1))
         return 0
@@ -1099,7 +1217,7 @@ def report(root: Path, paths: list[str] | None, as_json: bool) -> int:
     for f in found:
         print(f"{f.path}:{f.line} {f.test} [{f.rule}] {f.hint}")
         by_rule[f.rule] = by_rule.get(f.rule, 0) + 1
-    print(f"{CHECK}: scanned {len(candidates)} files, {len(found)} findings " + json.dumps(dict(sorted(by_rule.items()))))
+    print(f"{CHECK}: scanned {scanner.tests} tests in {len(candidates)} files, {len(found)} findings " + json.dumps(dict(sorted(by_rule.items()))))
     return 0
 
 
@@ -1126,16 +1244,16 @@ def main(argv: list[str] | None = None) -> int:
             return update_baseline(root, args.allow_new, baseline_path)
         if not args.check:
             return report(root, args.files or None, args.json)
-        scanned, failures = check(root, args.files or None, baseline_path)
+        scanned, tests, failures = check(root, args.files or None, baseline_path)
     except (ToolError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, SyntaxError, AttributeError, TypeError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 2
-    if scanned == 0 and not args.files:
+    if tests == 0 and not args.files:
         failures = [Failure(".", "scanned zero items; the check cannot prove anything", "check the scan root")]
     for failure in failures:
         location = f"{failure.path}:{failure.line}" if failure.line is not None else failure.path
         print(f"FAIL {CHECK} - {location} {failure.message}\nRemedy: {failure.remedy}")
-    print(f"{CHECK}: scanned {scanned}, violations {len(failures)}")
+    print(f"{CHECK}: scanned {tests} tests in {scanned} files, violations {len(failures)}")
     return int(bool(failures))
 
 
