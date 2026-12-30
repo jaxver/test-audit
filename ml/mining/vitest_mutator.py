@@ -32,6 +32,7 @@ from holdout_guard import HoldoutGuard  # noqa: E402
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/ta-scratch-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
+DEFAULT_DOCKER_IMAGE = os.environ.get("TEST_AUDIT_DOCKER_IMAGE", "postgres:17")
 PERMISSIVE_LICENSES = {
     "MIT",
     "Apache-2.0",
@@ -43,7 +44,16 @@ PERMISSIVE_LICENSES = {
 }
 MIN_MUTANTS = 5
 MIN_VB_MUTANTS = 3
+MIN_ZERO_KILL_MUTANTS = 2
+MIN_BOUNDARY_EQ_VB = 6
 DELETION_MUTATORS = frozenset({"BlockStatement"})
+RETURN_REPLACE_MUTATORS = frozenset({
+    "BooleanLiteral",
+    "StringLiteral",
+    "ArrayDeclaration",
+    "ObjectLiteral",
+    "ArrowFunction",
+})
 TS_MOCK_RE = re.compile(r"\b(vi\.mock|jest\.mock|vi\.fn|jest\.fn|spyOn)\b")
 
 
@@ -173,6 +183,7 @@ def _run_stryker(
     tmp_dir: Path,
     *,
     sandbox_docker: bool = False,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
     timeout_sec: int = 900,
 ) -> subprocess.CompletedProcess[str]:
     if not sandbox_docker:
@@ -224,7 +235,7 @@ def _run_stryker(
         "HOME=/tmp",
         "-e",
         "PATH=/opt/node/bin:/usr/bin:/bin",
-        "postgres:17",
+        docker_image,
         "-k",
         "5",
         str(timeout_sec),
@@ -250,6 +261,8 @@ def parse_stryker_report(
             "unique_kills": 0,
             "vb_covered": 0,
             "vb_killed": 0,
+            "ret_covered": 0,
+            "ret_survived": 0,
         }
 
     for test_file, finfo in (report.get("testFiles") or {}).items():
@@ -268,6 +281,7 @@ def parse_stryker_report(
                 continue
             mutator_name = str(m.get("mutatorName") or "")
             is_vb = mutator_name not in DELETION_MUTATORS
+            is_ret = mutator_name in RETURN_REPLACE_MUTATORS
             covered_ids = list(dict.fromkeys(str(x) for x in (m.get("coveredBy") or [])))
             killed_ids = list(dict.fromkeys(str(x) for x in (m.get("killedBy") or [])))
 
@@ -279,8 +293,12 @@ def parse_stryker_report(
                 stats_by_test[key]["covered"] += 1
                 if is_vb:
                     stats_by_test[key]["vb_covered"] += 1
+                if is_ret:
+                    stats_by_test[key]["ret_covered"] += 1
                 if cid not in killed_ids:
                     stats_by_test[key]["survived"] += 1
+                    if is_ret:
+                        stats_by_test[key]["ret_survived"] += 1
 
             for kid in killed_ids:
                 meta = test_id_to_meta.get(kid)
@@ -294,6 +312,8 @@ def parse_stryker_report(
                     stats_by_test[key]["covered"] += 1
                     if is_vb:
                         stats_by_test[key]["vb_covered"] += 1
+                    if is_ret:
+                        stats_by_test[key]["ret_covered"] += 1
                 if len(killed_ids) == 1:
                     stats_by_test[key]["unique_kills"] += 1
 
@@ -304,6 +324,8 @@ def parse_stryker_report(
         killed = st["killed"]
         vb_cov = st["vb_covered"]
         vb_killed = st["vb_killed"]
+        ret_cov = st["ret_covered"]
+        ret_survived = st["ret_survived"]
         label: str | None = None
         reason: str
 
@@ -313,12 +335,15 @@ def parse_stryker_report(
                 reason = "MOCK_BYPASS_DEFECT"
             else:
                 reason = "sut_unreached_no_mocks"
-        elif cov >= MIN_MUTANTS and killed == 0:
+        elif killed == 0 and (cov >= MIN_ZERO_KILL_MUTANTS or ret_cov >= 1):
             label = "DEFECT"
-            reason = f"0_of_{cov}_mutants_killed"
+            reason = "VACUOUS_ZERO_KILL"
         elif vb_cov >= MIN_VB_MUTANTS and vb_killed == 0:
-            label = "DEFECT"
-            reason = f"0_of_{vb_cov}_value_branch_killed"
+            if killed == 0 or ret_survived >= 1 or vb_cov >= MIN_BOUNDARY_EQ_VB:
+                label = "DEFECT"
+                reason = f"0_of_{vb_cov}_value_branch_killed"
+            else:
+                reason = f"ambiguous_boundary_equivalence_vb=0/{vb_cov}_del_kills={killed}"
         elif vb_cov >= 1 and (
             (vb_cov <= 2 and vb_killed == vb_cov)
             or (vb_cov >= MIN_VB_MUTANTS and vb_killed >= 2 and (vb_killed / vb_cov) >= 0.5)
@@ -347,6 +372,12 @@ def parse_stryker_report(
     return out
 
 
+def _load_aidev_holdout(path: Path | None) -> set[str]:
+    if not path or not path.is_file():
+        return set()
+    return {l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")}
+
+
 def run_repo(
     repo_dir: Path,
     repo_id: str,
@@ -356,8 +387,12 @@ def run_repo(
     concurrency: int = 1,
     limit: int = 20,
     sandbox_docker: bool = False,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
+    aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
 ) -> dict[str, Any]:
+    if repo_id in _load_aidev_holdout(aidev_holdout):
+        return {"repo_id": repo_id, "skipped": "aidev_holdout_repo", "emitted": 0}
     ok, reason = detect_vitest_repo(repo_dir)
     if not ok:
         return {"repo_id": repo_id, "skipped": reason, "emitted": 0}
@@ -422,7 +457,7 @@ def run_repo(
             )
             span = [start, end] if start > 0 and end >= start else None
             cmd = build_stryker_cmd(cfg_arg, sut_file, span, concurrency=concurrency)
-            p = _run_stryker(cmd, repo_dir, tmp_dir, sandbox_docker=sandbox_docker, timeout_sec=900)
+            p = _run_stryker(cmd, repo_dir, tmp_dir, sandbox_docker=sandbox_docker, docker_image=docker_image, timeout_sec=900)
             if not report_path.is_file():
                 errors.append((p.stdout + p.stderr)[-300:])
                 continue
@@ -452,6 +487,8 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=0, help="0=auto (1 if training active else 4)")
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--sandbox-docker", action="store_true")
+    parser.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE)
+    parser.add_argument("--aidev-holdout", type=Path, default=None)
     parser.add_argument("--skip-holdout-check", action="store_true")
     args = parser.parse_args()
 
@@ -471,6 +508,8 @@ def main() -> None:
         concurrency=conc,
         limit=args.limit,
         sandbox_docker=args.sandbox_docker,
+        docker_image=args.docker_image,
+        aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,
     )
     print(json.dumps(summary, indent=2), flush=True)

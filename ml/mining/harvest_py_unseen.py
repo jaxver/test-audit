@@ -383,6 +383,7 @@ def _process_one(
     repo_subdirs: dict[str, str],
     extra_ro_mounts: dict[str, list[str]],
     worker_id: int = 0,
+    docker_image: str = py_mutator.DEFAULT_DOCKER_IMAGE,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     summary = py_mutator.run_case(
         item["record"],
@@ -392,6 +393,7 @@ def _process_one(
         repo_subdirs=repo_subdirs,
         extra_ro_mounts=extra_ro_mounts,
         worker_id=worker_id,
+        docker_image=docker_image,
     )
     return item, summary
 
@@ -408,6 +410,7 @@ def main() -> None:
     parser.add_argument("--skip-repos", default="", help="Comma-separated repo ids to exclude")
     parser.add_argument("--repo-subdir", action="append", default=[], help="REPO=SUBDIR relative working directory")
     parser.add_argument("--extra-ro-mount", action="append", default=[], help="REPO=PATH extra read-only mount")
+    parser.add_argument("--docker-image", default=py_mutator.DEFAULT_DOCKER_IMAGE)
     parser.add_argument("--rebuild-queue", action="store_true")
     parser.add_argument("--export-only", action="store_true")
     args = parser.parse_args()
@@ -534,7 +537,7 @@ def main() -> None:
 
         if workers == 1:
             for item in pending:
-                it, summ = _process_one(item, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts, 0)
+                it, summ = _process_one(item, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts, 0, args.docker_image)
                 record_result(it, summ)
         else:
             work_q: py_queue.Queue[dict[str, Any]] = py_queue.Queue()
@@ -550,7 +553,7 @@ def main() -> None:
                     if py_mutator.mem_available_gib() < 20.0:
                         print(f"[warn] worker {wid}: MemAvailable < 20 GiB, pausing", flush=True)
                         return
-                    it, summ = _process_one(it, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts, wid)
+                    it, summ = _process_one(it, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts, wid, args.docker_image)
                     record_result(it, summ)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool_exec:

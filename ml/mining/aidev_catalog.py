@@ -11,6 +11,7 @@ Streams joins via DuckDB with memory_limit='512MB' and threads=2.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import resource
 import sys
@@ -159,18 +160,45 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     rust_path = args.out_dir / "rust_repos.jsonl"
     ts_path = args.out_dir / "ts_repos.jsonl"
+    train_rust_path = args.out_dir / "aidev_train_rust_repos.jsonl"
+    train_ts_path = args.out_dir / "aidev_train_ts_repos.jsonl"
+    holdout_txt_path = args.out_dir / "aidev_holdout_repos.txt"
+
     rust_n = ts_n = 0
+    holdout_rust_n = holdout_ts_n = train_rust_n = train_ts_n = 0
     rust_with_prs = ts_with_prs = 0
+    holdout_names: list[str] = []
+    train_names: set[str] = set()
     sample_rust: list[dict[str, Any]] = []
     sample_ts: list[dict[str, Any]] = []
 
-    with open(rust_path, "w", encoding="utf-8") as rf, open(ts_path, "w", encoding="utf-8") as tf:
+    def is_holdout_repo(full_name: str) -> bool:
+        return int(hashlib.sha256(full_name.encode("utf-8")).hexdigest(), 16) % 5 == 0
+
+    with (
+        open(rust_path, "w", encoding="utf-8") as rf,
+        open(ts_path, "w", encoding="utf-8") as tf,
+        open(train_rust_path, "w", encoding="utf-8") as trf,
+        open(train_ts_path, "w", encoding="utf-8") as ttf,
+    ):
         for row in rows:
             rec = dict(zip(cols, row))
             lang = str(rec["language"]).lower()
+            fname = str(rec["full_name"] or rec["repo_id"])
+            held = is_holdout_repo(fname)
+            rec["split"] = "holdout" if held else "train"
+            if held:
+                holdout_names.append(fname)
+            else:
+                train_names.add(fname)
             if lang == "rust":
                 rf.write(json.dumps(rec) + "\n")
                 rust_n += 1
+                if held:
+                    holdout_rust_n += 1
+                else:
+                    trf.write(json.dumps(rec) + "\n")
+                    train_rust_n += 1
                 if rec["pr_count"] > 0:
                     rust_with_prs += 1
                 if len(sample_rust) < 5:
@@ -178,10 +206,19 @@ def main() -> None:
             elif lang == "typescript":
                 tf.write(json.dumps(rec) + "\n")
                 ts_n += 1
+                if held:
+                    holdout_ts_n += 1
+                else:
+                    ttf.write(json.dumps(rec) + "\n")
+                    train_ts_n += 1
                 if rec["pr_count"] > 0:
                     ts_with_prs += 1
                 if len(sample_ts) < 5:
                     sample_ts.append(rec)
+
+    holdout_set = set(holdout_names)
+    assert not (holdout_set & train_names), "AIDev holdout/train overlap!"
+    holdout_txt_path.write_text("\n".join(sorted(holdout_set)) + "\n", encoding="utf-8")
 
     rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     summary = {
@@ -191,6 +228,12 @@ def main() -> None:
         "rust_repos_with_prs": rust_with_prs,
         "ts_repos": ts_n,
         "ts_repos_with_prs": ts_with_prs,
+        "holdout_rule": "sha256(full_name) % 5 == 0",
+        "holdout_total": len(holdout_set),
+        "holdout_rust": holdout_rust_n,
+        "holdout_ts": holdout_ts_n,
+        "train_rust": train_rust_n,
+        "train_ts": train_ts_n,
         "top_rust": sample_rust,
         "top_ts": sample_ts,
         "peak_rss_mib": round(rss_mib, 1),
@@ -199,7 +242,8 @@ def main() -> None:
     summary_path = args.out_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(
-        f"[aidev] rust={rust_n} (with_prs={rust_with_prs}) ts={ts_n} (with_prs={ts_with_prs}) "
+        f"[aidev] rust={rust_n} (train={train_rust_n} holdout={holdout_rust_n}) "
+        f"ts={ts_n} (train={train_ts_n} holdout={holdout_ts_n}) "
         f"peak_rss={rss_mib:.0f}MiB elapsed={summary['elapsed_s']}s",
         flush=True,
     )
