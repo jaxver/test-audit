@@ -19,7 +19,7 @@ NEG_ASSERT_RE = re.compile(
     r"|assertEqual\([^,]+,\s*None\)"
 )
 NEG_SEL_RE = re.compile(
-    r"(returns_none|no_data|empty|absent|missing|garbage|without|false|no-op|does nothing|prints nothing|no_link)",
+    r"(returns?_none|returns?_null|returns?_empty|no_data|empty|absent|missing|garbage|without|false|no-op|does nothing|prints nothing|no_link)",
     re.IGNORECASE,
 )
 
@@ -40,6 +40,8 @@ def is_negative_guard_only(
     if vb_valid <= 2 and (has_neg_assert or has_neg_sel):
         return True
     if vb_valid <= 5 and ret_valid <= 1 and (asserts <= 1 or has_neg_sel) and has_neg_assert:
+        return True
+    if vb_valid <= 10 and has_neg_assert and has_neg_sel:
         return True
     return False
 
