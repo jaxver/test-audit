@@ -55,6 +55,7 @@ def classify_sac(
     valid_behavioral: int | None = None,
     ret_valid: int = 0,
     ret_survived: int = 0,
+    del_assert_kills: int = 0,
     surviving_diffs: list[dict[str, Any]] | None = None,
     rec: dict[str, Any] | None = None,
     test_selector: str = "",
@@ -75,22 +76,23 @@ def classify_sac(
         "vb_survived": s,
         "ret_valid": ret_valid,
         "ret_survived": ret_survived,
+        "del_assert_kills": del_assert_kills,
         "assert_kill_rate": assert_kill_rate,
         "surviving_diffs": diffs,
     }
 
     total_valid = vb + max(0, c - max(0, vb - denom))
-    if a == 0 and c == 0 and (invalid >= 5 or invalid > max(total_valid, s)):
+    if a == 0 and c == 0 and del_assert_kills == 0 and (invalid >= 5 or invalid > max(total_valid, s)):
         return None, f"high_invalid_mutant_rate_inv={invalid}_valid={total_valid}", stats
 
-    # 1. VACUOUS_ZERO_KILL: A == 0 and C == 0 and (S >= 2 or ret_survived >= 1 with vb >= 1)
-    if a == 0 and c == 0 and (s >= 2 or (ret_survived >= 1 and vb >= 1)):
+    # 1. VACUOUS_ZERO_KILL: A == 0 and C == 0 and del_assert_kills == 0 and (S >= 2 or ret_survived >= 1 with vb >= 1)
+    if a == 0 and c == 0 and del_assert_kills == 0 and (s >= 2 or (ret_survived >= 1 and vb >= 1)):
         if is_negative_guard_only(rec, test_selector, vb, ret_valid):
             return None, "ambiguous_negative_guard_only", stats
         return "DEFECT", "VACUOUS_ZERO_KILL", stats
 
-    # 2. WEAK_ORACLE_CRASH_ONLY: A == 0 and C >= 1 and S >= 2 (with >= 2 surviving behavioral diffs)
-    if a == 0 and c >= 1 and s >= 2:
+    # 2. WEAK_ORACLE_CRASH_ONLY: A == 0 and del_assert_kills == 0 and C >= 1 and S >= 2
+    if a == 0 and del_assert_kills == 0 and c >= 1 and s >= 2:
         if is_negative_guard_only(rec, test_selector, vb, ret_valid):
             return None, "ambiguous_negative_guard_only", stats
         if surviving_diffs is not None and len(diffs) < 2:
@@ -104,6 +106,8 @@ def classify_sac(
         return "OK", "VERIFIED_STRONG_NEGATIVE", stats
 
     # 4. SKIP intermediate / indeterminate cases
+    if del_assert_kills >= 1:
+        return None, f"ambiguous_partial_kill_S={s}_A={a}_C={c}_delA={del_assert_kills}", stats
     if a >= 1 or c >= 1:
         return None, f"ambiguous_partial_kill_S={s}_A={a}_C={c}", stats
     return None, f"indeterminate_S={s}_A={a}_C={c}_vb={vb}", stats
@@ -124,8 +128,9 @@ def attach_sac_metadata(
         "S": int(stats.get("S", 0) or 0),
         "A": int(stats.get("A", 0) or 0),
         "C": int(stats.get("C", 0) or 0),
-        "vb_valid": int(stats.get("vb_valid", stats.get("valid_behavioral", 0)) or 0),
-        "ret_valid": int(stats.get("ret_valid", 0) or 0),
+        "vb_valid": int(stats.get("vb_valid", stats.get("valid_behavioral", stats.get("vb_covered", 0))) or 0),
+        "ret_valid": int(stats.get("ret_valid", stats.get("ret_covered", 0)) or 0),
+        "del_assert_kills": int(stats.get("del_assert_kills", 0) or 0),
         "assert_kill_rate": stats.get("assert_kill_rate"),
     }
     if label == "DEFECT":

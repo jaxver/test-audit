@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,33 @@ DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/ta-scratch-mining/targ
 DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
 MAX_MUTANTS = 14
 MUTANT_ENV_VAR = "TESTAUDIT_MUTANT_ID"
+COV_FILE_ENV_VAR = "TESTAUDIT_COV_FILE"
+COV_HELPER_CS = """
+#pragma warning disable
+#nullable disable
+internal static class __TestAuditCov
+{
+    public static readonly int Slot = int.TryParse(System.Environment.GetEnvironmentVariable("TESTAUDIT_MUTANT_ID"), out var v) ? v : 0;
+    private static readonly string CovFile = System.Environment.GetEnvironmentVariable("TESTAUDIT_COV_FILE");
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> Seen = new System.Collections.Concurrent.ConcurrentDictionary<int, byte>();
+    private static readonly object Gate = new object();
+    public static void Hit(int line)
+    {
+        if (Slot == -1 && !string.IsNullOrEmpty(CovFile) && Seen.TryAdd(line, 0))
+        {
+            lock (Gate) { System.IO.File.AppendAllText(CovFile, line + "\\n"); }
+        }
+    }
+    public static bool HitBool(int line) { Hit(line); return true; }
+    public static T HitVal<T>(int line, T value) { Hit(line); return value; }
+}
+"""
+CS_MOCK_RE = re.compile(r"\b(Mock<|Substitute\.For|FakeItEasy|A\.Fake)\b")
+CS_NO_TEST_RE = re.compile(r"(No test matches|Total tests:\s*0\b)", re.IGNORECASE)
+CS_PASSED_RE = re.compile(r"\bPassed\b", re.IGNORECASE)
+CS_TFM_BLOCK_RE = re.compile(r"<TargetFrameworks?>(.*?)</TargetFrameworks?>", re.IGNORECASE | re.DOTALL)
+CS_LINUX_TFM_RE = re.compile(r"^net(6|7|8|9|10|11)\.0$", re.IGNORECASE)
+_TFM_PREF_ORDER = {"net10.0": 0, "net9.0": 1, "net8.0": 2, "net7.0": 3, "net6.0": 4, "net11.0": 5}
 
 MSBUILD_NO_ZOMBIE_ENV = {
     "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
@@ -48,6 +76,7 @@ MSBUILD_NO_ZOMBIE_ENV = {
 MSBUILD_FAST_FLAGS = [
     "-p:RunAnalyzersDuringBuild=false",
     "-p:UseSharedCompilation=false",
+    "-p:TreatWarningsAsErrors=false",
     "/nr:false",
     "-m:2",
 ]
@@ -68,12 +97,89 @@ _CS_REL_SWAPS: list[tuple[str, str]] = [
     ("!=", "=="),
     ("<=", "<"),
     (">=", ">"),
+    (" < ", " <= "),
+    (" > ", " >= "),
     (" && ", " || "),
     (" || ", " && "),
 ]
+_CS_IF_RE = re.compile(r"^(\s*(?:else\s+)?if\s*\()(.+)(\)\s*(?:\{)?\s*)$")
+_CS_VAR_RE = re.compile(r"^(\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.+)(;\s*)$")
+_CS_IF_UNSAFE_RE = re.compile(r"\bout\s+|\bis\s+(?!null\b|not\s+null\b|true\b|false\b)\w+\s+[A-Za-z_]")
+_CS_VAR_UNSAFE_RE = re.compile(r"(Span|stackalloc|\bref\s+|=>|new\s*\()")
 
 
-def classify_dotnet_outcome(returncode: int, output: str) -> str:
+def _parens_balanced(expr: str) -> bool:
+    depth = 0
+    for ch in expr:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def has_cs_mocks(rec: dict[str, Any] | None) -> bool:
+    if not rec:
+        return False
+    if int((rec.get("static_signals") or {}).get("mock_setups", 0)) >= 1:
+        return True
+    blob = rec.get("test_code_normalized", "") + "\n" + "\n".join(rec.get("inlined_helpers") or [])
+    return CS_MOCK_RE.search(blob) is not None
+
+
+def pick_linux_tfm(proj: Path) -> str | None:
+    """Return a preferred Linux TFM when proj is multi-targeted, else None."""
+    try:
+        txt = proj.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    tfms: list[str] = []
+    is_multi = False
+    for m in CS_TFM_BLOCK_RE.finditer(txt):
+        raw = m.group(1)
+        if ";" in raw or "TargetFrameworks" in m.group(0):
+            is_multi = True
+        for part in raw.split(";"):
+            t = part.strip()
+            if t:
+                tfms.append(t)
+    if not is_multi:
+        return None
+    linux_tfms = [t for t in tfms if CS_LINUX_TFM_RE.match(t)]
+    if not linux_tfms:
+        return None
+    linux_tfms.sort(key=lambda t: _TFM_PREF_ORDER.get(t.lower(), 99))
+    return linux_tfms[0]
+
+
+def _dotnet_test_passed(output: str, returncode: int) -> bool:
+    if returncode != 0:
+        return False
+    if CS_NO_TEST_RE.search(output):
+        return False
+    return CS_PASSED_RE.search(output) is not None
+
+
+def _cs_frame_in_test_span(frame_line: str, test_file: str = "", test_span: list[int] | None = None) -> bool:
+    if test_file:
+        t_name = Path(test_file.replace("\\", "/")).name
+        m = re.search(r"in\s+[^\n]*[/\\]?([^/\\:\n]+\.cs):line\s+(\d+)", frame_line, re.IGNORECASE)
+        if m and m.group(1).lower() == t_name.lower():
+            if test_span and len(test_span) == 2 and test_span[0] > 0 and test_span[1] >= test_span[0]:
+                return int(test_span[0]) <= int(m.group(2)) <= int(test_span[1])
+            return True
+    return CS_TEST_FRAME_RE.search(frame_line) is not None
+
+
+def classify_dotnet_outcome(
+    returncode: int,
+    output: str,
+    *,
+    test_file: str = "",
+    test_span: list[int] | None = None,
+) -> str:
     if returncode == 0:
         return "S"
     if CS_COMPILE_ERR_RE.search(output):
@@ -81,7 +187,7 @@ def classify_dotnet_outcome(returncode: int, output: str) -> str:
     if CS_ASSERT_RE.search(output):
         return "A"
     first_frame = re.search(r"^\s*at\s+[^\n]+", output, re.MULTILINE)
-    if first_frame and CS_TEST_FRAME_RE.search(first_frame.group(0)):
+    if first_frame and _cs_frame_in_test_span(first_frame.group(0), test_file, test_span):
         return "A"
     if CS_CRASH_RE.search(output):
         return "C"
@@ -184,10 +290,11 @@ def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]
                 "after": "/* deleted */",
                 "new_line": f"{indent}/* deleted */\n",
             })
-    # Prioritize value/branch mutants first
-    vb = [m for m in mutants if m["is_vb"]]
+    # Prioritize non-crashing relational/logical/boolean/literal mutants before return-default and deletions
+    vb_strong = [m for m in mutants if m["is_vb"] and m["op"] != "return-default"]
+    vb_ret_def = [m for m in mutants if m["is_vb"] and m["op"] == "return-default"]
     dl = [m for m in mutants if not m["is_vb"]]
-    return (vb + dl)[:MAX_MUTANTS]
+    return (vb_strong + vb_ret_def + dl)[:MAX_MUTANTS]
 
 
 def _is_wrappable_stmt(stripped: str) -> bool:
@@ -203,7 +310,7 @@ def _is_wrappable_stmt(stripped: str) -> bool:
 
 
 def generate_cs_schemata(src: str, mutants: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
-    """Wrap eligible single-line mutants with TESTAUDIT_MUTANT_ID gates for a single build.
+    """Wrap eligible single-line mutants with __TestAuditCov slot gates and coverage probe.
 
     Returns (instrumented_src, schemata_entries_with_slot).
     """
@@ -220,23 +327,66 @@ def generate_cs_schemata(src: str, mutants: list[dict[str, Any]]) -> tuple[str, 
     for ln, line_muts in sorted(by_line.items()):
         orig = lines[ln - 1]
         stripped = orig.strip()
+        nl = "\n" if orig.endswith("\n") else ""
+
+        # Branch A: single-line if (...) / else if (...) with ternary condition gate
+        m_if = _CS_IF_RE.match(orig.rstrip("\r\n"))
+        if m_if and _parens_balanced(m_if.group(2)) and not any(ch in m_if.group(2) for ch in ";{}") and not _CS_IF_UNSAFE_RE.search(m_if.group(2)):
+            prefix, orig_cond, suffix = m_if.group(1), m_if.group(2), m_if.group(3)
+            cond_entries: list[tuple[int, str, dict[str, Any]]] = []
+            for m in line_muts:
+                mm = _CS_IF_RE.match(m["new_line"].rstrip("\r\n"))
+                if mm and mm.group(1) == prefix and mm.group(3) == suffix:
+                    cond_entries.append((next_slot, mm.group(2), m))
+                    next_slot += 1
+            if cond_entries:
+                expr = f"(__TestAuditCov.HitBool({ln}) && ({orig_cond}))"
+                for slot, mut_cond, m in reversed(cond_entries):
+                    expr = f"__TestAuditCov.Slot == {slot} ? ({mut_cond}) : ({expr})"
+                    entries.append({**m, "slot": slot})
+                out_lines[ln - 1] = f"{prefix}{expr}{suffix}{nl}"
+                continue
+
+        # Branch B: single-line var x = <rhs>; with ternary value gate
+        m_var = _CS_VAR_RE.match(orig.rstrip("\r\n"))
+        if m_var and _parens_balanced(m_var.group(2)) and not _CS_VAR_UNSAFE_RE.search(m_var.group(2)):
+            prefix, orig_rhs, suffix = m_var.group(1), m_var.group(2), m_var.group(3)
+            rhs_entries: list[tuple[int, str, dict[str, Any]]] = []
+            for m in line_muts:
+                mm = _CS_VAR_RE.match(m["new_line"].rstrip("\r\n"))
+                if mm and mm.group(1) == prefix and mm.group(3) == suffix:
+                    rhs_entries.append((next_slot, mm.group(2), m))
+                    next_slot += 1
+            if rhs_entries:
+                expr = f"__TestAuditCov.HitVal({ln}, ({orig_rhs}))"
+                for slot, mut_rhs, m in reversed(rhs_entries):
+                    expr = f"__TestAuditCov.Slot == {slot} ? ({mut_rhs}) : ({expr})"
+                    entries.append({**m, "slot": slot})
+                out_lines[ln - 1] = f"{prefix}{expr}{suffix}{nl}"
+                continue
+
+        # Branch C: existing wrappable statements
         if not _is_wrappable_stmt(stripped):
             continue
         indent = orig[: len(orig) - len(orig.lstrip())]
-        nl = "\n" if orig.endswith("\n") else ""
-        # Chain if/else-if gates for all mutants on this line
+        # Chain if/else-if gates for all mutants on this line + slot -1 coverage probe
         chain: list[str] = []
         for m in line_muts:
             slot = next_slot
             next_slot += 1
             mut_stmt = m["new_line"].strip()
-            guard = f'int.TryParse(System.Environment.GetEnvironmentVariable("{MUTANT_ENV_VAR}"), out var __m_{slot}) && __m_{slot} == {slot}'
             kw = "if" if not chain else "else if"
-            chain.append(f"{indent}{kw} ({guard}) {{ {mut_stmt} }}{nl}")
+            chain.append(f"{indent}{kw} (__TestAuditCov.Slot == {slot}) {{ {mut_stmt} }}{nl}")
             entries.append({**m, "slot": slot})
+        chain.append(f"{indent}else if (__TestAuditCov.Slot == -1) {{ __TestAuditCov.Hit({ln}); {stripped} }}{nl}")
         chain.append(f"{indent}else {{ {stripped} }}{nl}")
         out_lines[ln - 1] = "".join(chain)
-    return "".join(out_lines), entries
+    if not entries:
+        return src, []
+    instrumented = "".join(out_lines)
+    if "class __TestAuditCov" not in instrumented:
+        instrumented = instrumented + COV_HELPER_CS
+    return instrumented, entries
 
 
 def _run_dotnet(
@@ -328,8 +478,10 @@ def run_repo(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
+    defects_cnt = 0
     skipped_cnt = 0
     built_projects: set[Path] = set()
+    proj_tfms: dict[Path, str | None] = {}
 
     def _log_skip(rec: dict[str, Any], reason: str, stats: dict[str, Any] | None = None, *, slice_name: str = "suspicious") -> None:
         nonlocal skipped_cnt
@@ -350,133 +502,150 @@ def run_repo(
     for slice_name, rec in chosen:
         proj = _find_project_for_test(repo_dir, rec["file_path"])
         if proj is None:
-            _log_skip(rec, "missing_csproj")
+            _log_skip(rec, "missing_csproj", slice_name=slice_name)
             continue
+        if proj not in proj_tfms:
+            proj_tfms[proj] = pick_linux_tfm(proj)
+        tfm = proj_tfms[proj]
+        tfm_args = ["-f", tfm] if tfm else []
         if proj not in built_projects:
-            bp = _run_dotnet(["dotnet", "build", str(proj), "--nologo", "-v", "q", *MSBUILD_FAST_FLAGS], cwd=repo_dir, timeout_sec=180)
+            bp = _run_dotnet(["dotnet", "build", str(proj), *tfm_args, "--nologo", "-v", "q", *MSBUILD_FAST_FLAGS], cwd=repo_dir, timeout_sec=180)
             if bp.returncode != 0:
-                _log_skip(rec, "build_failed")
+                _log_skip(rec, "build_failed", slice_name=slice_name)
                 continue
             built_projects.add(proj)
 
         flt = f"FullyQualifiedName~{rec['test_selector']}"
         base_p = _run_dotnet(
-            ["dotnet", "test", str(proj), "--no-build", "--nologo", "-v", "q", "--filter", flt],
+            ["dotnet", "test", str(proj), *tfm_args, "--no-build", "--nologo", "-v", "n", "--filter", flt],
             cwd=repo_dir,
             timeout_sec=timeout_sec,
             extra_env={MUTANT_ENV_VAR: "0"},
         )
-        if base_p.returncode != 0:
-            _log_skip(rec, "not_runnable")
+        if not _dotnet_test_passed(base_p.stdout + base_p.stderr, base_p.returncode):
+            _log_skip(rec, "not_runnable", slice_name=slice_name)
             continue
 
         sut_path = repo_dir / rec["sut_file_path"]
         if not sut_path.is_file():
-            _log_skip(rec, "missing_sut_file")
+            _log_skip(rec, "missing_sut_file", slice_name=slice_name)
             continue
         orig_bytes = sut_path.read_bytes()
         orig_src = orig_bytes.decode("utf-8", errors="replace")
         mutants = generate_cs_mutants(orig_src, rec.get("sut_line_span"))
         if not mutants:
-            _log_skip(rec, "no_mutants")
+            _log_skip(rec, "no_mutants", slice_name=slice_name)
             continue
 
-        s_cnt = a_cnt = c_cnt = inv_cnt = vb_valid = ret_valid = ret_survived = 0
-        surviving_diffs: list[dict[str, Any]] = []
-        used_schemata = False
-
-        # Try single-build env-var schemata first
         schemata_src, schemata_entries = generate_cs_schemata(orig_src, mutants)
-        if schemata_entries:
-            try:
-                sut_path.write_text(schemata_src, encoding="utf-8")
-                sbp = _run_dotnet(
-                    ["dotnet", "build", str(proj), "--nologo", "-v", "q", *MSBUILD_FAST_FLAGS],
-                    cwd=repo_dir,
-                    timeout_sec=180,
-                )
-                if sbp.returncode == 0:
-                    used_schemata = True
-                    for m in schemata_entries:
-                        try:
-                            mp = _run_dotnet(
-                                ["dotnet", "test", str(proj), "--no-build", "--nologo", "-v", "q", "--filter", flt],
-                                cwd=repo_dir,
-                                timeout_sec=timeout_sec,
-                                extra_env={MUTANT_ENV_VAR: str(m["slot"])},
-                            )
-                            outcome = classify_dotnet_outcome(mp.returncode, mp.stdout + mp.stderr)
-                        except subprocess.TimeoutExpired:
-                            outcome = "C"
-                        if outcome == "invalid":
-                            inv_cnt += 1
-                            continue
-                        if m["is_vb"]:
-                            vb_valid += 1
-                            if m["is_ret"]:
-                                ret_valid += 1
-                            if outcome == "S":
-                                s_cnt += 1
-                                if m["is_ret"]:
-                                    ret_survived += 1
-                                surviving_diffs.append({
-                                    "file": rec["sut_file_path"],
-                                    "line": m["line"],
-                                    "op": m["op"],
-                                    "before": m["before"],
-                                    "after": m["after"],
-                                })
-                            elif outcome == "A":
-                                a_cnt += 1
-                            else:
-                                c_cnt += 1
-                        elif outcome in ("A", "C"):
-                            c_cnt += 1
-            finally:
-                sut_path.write_bytes(orig_bytes)
+        if not schemata_entries:
+            _log_skip(rec, "no_schemata_mutants", slice_name=slice_name)
+            continue
 
-        if not used_schemata:
-            lines = orig_src.splitlines(keepends=True)
-            for m in mutants:
-                mutated = list(lines)
-                mutated[m["line"] - 1] = m["new_line"]
-                try:
-                    sut_path.write_text("".join(mutated), encoding="utf-8")
-                    mp = _run_dotnet(
-                        ["dotnet", "test", str(proj), "--nologo", "-v", "q", *MSBUILD_FAST_FLAGS, "--filter", flt],
+        s_cnt = a_cnt = c_cnt = inv_cnt = vb_valid = ret_valid = ret_survived = del_assert_kills = 0
+        surviving_diffs: list[dict[str, Any]] = []
+        covered_lines: set[int] = set()
+        test_file = str(rec.get("file_path") or "")
+        test_span = rec.get("span")
+        skip_reason: str | None = None
+
+        try:
+            sut_path.write_text(schemata_src, encoding="utf-8")
+            sbp = _run_dotnet(
+                ["dotnet", "build", str(proj), *tfm_args, "--nologo", "-v", "q", *MSBUILD_FAST_FLAGS],
+                cwd=repo_dir,
+                timeout_sec=180,
+            )
+            if sbp.returncode != 0:
+                skip_reason = "schemata_build_failed"
+            else:
+                # Mandatory single-pass line coverage probe (slot -1)
+                with tempfile.TemporaryDirectory(prefix="cscov_") as tmp:
+                    cov_file = Path(tmp) / "cov.txt"
+                    cov_p = _run_dotnet(
+                        ["dotnet", "test", str(proj), *tfm_args, "--no-build", "--nologo", "-v", "n", "--filter", flt],
                         cwd=repo_dir,
                         timeout_sec=timeout_sec,
+                        extra_env={MUTANT_ENV_VAR: "-1", COV_FILE_ENV_VAR: str(cov_file)},
                     )
-                    outcome = classify_dotnet_outcome(mp.returncode, mp.stdout + mp.stderr)
-                except subprocess.TimeoutExpired:
-                    outcome = "C"
-                finally:
-                    sut_path.write_bytes(orig_bytes)
-
-                if outcome == "invalid":
-                    inv_cnt += 1
-                    continue
-                if m["is_vb"]:
-                    vb_valid += 1
-                    if m["is_ret"]:
-                        ret_valid += 1
-                    if outcome == "S":
-                        s_cnt += 1
-                        if m["is_ret"]:
-                            ret_survived += 1
-                        surviving_diffs.append({
-                            "file": rec["sut_file_path"],
-                            "line": m["line"],
-                            "op": m["op"],
-                            "before": m["before"],
-                            "after": m["after"],
-                        })
-                    elif outcome == "A":
-                        a_cnt += 1
+                    if not _dotnet_test_passed(cov_p.stdout + cov_p.stderr, cov_p.returncode):
+                        skip_reason = "coverage_probe_failed"
                     else:
-                        c_cnt += 1
-                elif outcome in ("A", "C"):
-                    c_cnt += 1
+                        if cov_file.is_file():
+                            for ln_txt in cov_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                                ln_txt = ln_txt.strip()
+                                if ln_txt.isdigit():
+                                    covered_lines.add(int(ln_txt))
+                        covered_entries = [m for m in schemata_entries if int(m["line"]) in covered_lines]
+                        if not covered_entries:
+                            if has_cs_mocks(rec):
+                                row = {
+                                    "repo_id": repo_id,
+                                    "test_selector": rec["test_selector"],
+                                    "language": "csharp",
+                                    "label": "DEFECT",
+                                    "verdict_reason": "MOCK_BYPASS_DEFECT",
+                                    "selection_slice": slice_name,
+                                    "stats": {"covered_mutant_lines": 0, "S": 0, "A": 0, "C": 0},
+                                    "record": rec,
+                                }
+                                attach_sac_metadata(row, label="DEFECT", reason="MOCK_BYPASS_DEFECT", stats=row["stats"], sampling_slice=slice_name, rec=rec)
+                                with open(out_path, "a", encoding="utf-8") as fh:
+                                    fh.write(json.dumps(row) + "\n")
+                                    fh.flush()
+                                emitted += 1
+                                defects_cnt += 1
+                                continue
+                            skip_reason = "sut_unreached_no_mocks"
+                        else:
+                            for m in covered_entries:
+                                try:
+                                    mp = _run_dotnet(
+                                        ["dotnet", "test", str(proj), *tfm_args, "--no-build", "--nologo", "-v", "n", "--filter", flt],
+                                        cwd=repo_dir,
+                                        timeout_sec=timeout_sec,
+                                        extra_env={MUTANT_ENV_VAR: str(m["slot"])},
+                                    )
+                                    outcome = classify_dotnet_outcome(
+                                        mp.returncode,
+                                        mp.stdout + mp.stderr,
+                                        test_file=test_file,
+                                        test_span=test_span,
+                                    )
+                                except subprocess.TimeoutExpired:
+                                    outcome = "C"
+                                if outcome == "invalid":
+                                    inv_cnt += 1
+                                    continue
+                                if m["is_vb"]:
+                                    vb_valid += 1
+                                    if m["is_ret"]:
+                                        ret_valid += 1
+                                    if outcome == "S":
+                                        s_cnt += 1
+                                        if m["is_ret"]:
+                                            ret_survived += 1
+                                        surviving_diffs.append({
+                                            "file": rec["sut_file_path"],
+                                            "line": m["line"],
+                                            "op": m["op"],
+                                            "before": m["before"],
+                                            "after": m["after"],
+                                        })
+                                    elif outcome == "A":
+                                        a_cnt += 1
+                                    else:
+                                        c_cnt += 1
+                                elif outcome == "A":
+                                    del_assert_kills += 1
+                                elif outcome == "C":
+                                    c_cnt += 1
+        finally:
+            sut_path.write_bytes(orig_bytes)
+
+        if skip_reason is not None:
+            _log_skip(rec, skip_reason, {"covered_mutant_lines": len(covered_lines)}, slice_name=slice_name)
+            continue
 
         label, reason, stats = classify_sac(
             s=s_cnt,
@@ -486,10 +655,12 @@ def run_repo(
             valid_behavioral=vb_valid,
             ret_valid=ret_valid,
             ret_survived=ret_survived,
+            del_assert_kills=del_assert_kills,
             surviving_diffs=surviving_diffs,
             rec=rec,
             test_selector=rec["test_selector"],
         )
+        stats["covered_mutant_lines"] = len(covered_lines)
         if label is not None:
             row = {
                 "repo_id": repo_id,
@@ -506,6 +677,8 @@ def run_repo(
                 fh.write(json.dumps(row) + "\n")
                 fh.flush()
             emitted += 1
+            if label == "DEFECT":
+                defects_cnt += 1
         else:
             _log_skip(rec, reason, stats, slice_name=slice_name)
 
@@ -514,6 +687,7 @@ def run_repo(
         "cs_records_total": len(cs_records),
         "selected": len(chosen),
         "emitted": emitted,
+        "defects": defects_cnt,
         "skipped": skipped_cnt,
     }
 

@@ -44,8 +44,9 @@ import rust_mutator  # noqa: E402
 from sac_verdict import attach_sac_metadata, taint_suspicion_score  # noqa: E402
 import vitest_mutator  # noqa: E402
 
-CS_BAD_TFM_RE = re.compile(r"(net4\d|windows|wpf|winforms|maui|android|ios|unity|UseWPF|UseWindowsForms)", re.IGNORECASE)
-CS_GOOD_TFM_RE = re.compile(r"\bnet(?:6|7|8|9|10|11)\.0\b", re.IGNORECASE)
+CS_UI_TAG_RE = re.compile(r"<(?:UseWPF|UseWindowsForms|UseMaui)>\s*true\s*</(?:UseWPF|UseWindowsForms|UseMaui)>|\bUnityEngine\b", re.IGNORECASE)
+CS_TFM_TAG_RE = re.compile(r"<TargetFrameworks?>(.*?)</TargetFrameworks?>", re.IGNORECASE | re.DOTALL)
+CS_LINUX_TFM_RE = re.compile(r"^net(?:6|7|8|9|10|11)\.0$", re.IGNORECASE)
 CS_TEST_PKG_RE = re.compile(r"(xunit|nunit|mstest|Microsoft\.NET\.Test\.Sdk)", re.IGNORECASE)
 IMAGE_PY_VENV = Path("/opt/pyminer-venv")
 
@@ -278,21 +279,61 @@ def _count_labels_since(path: Path, start_offset: int) -> tuple[int, int]:
     return emitted, defects
 
 
-def _check_cs_repo_linux(repo_dir: Path) -> bool:
+def _count_out_file(path: Path) -> tuple[int, int, int]:
+    total = defects = 0
+    repos: set[str] = set()
+    if not path.is_file():
+        return 0, 0, 0
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            total += 1
+            try:
+                obj = json.loads(line)
+                if obj.get("label") == "DEFECT":
+                    defects += 1
+                rid = obj.get("repo_id")
+                if rid:
+                    repos.add(str(rid))
+            except json.JSONDecodeError:
+                continue
+    return total, defects, len(repos)
+
+
+def _csproj_tfms(txt: str) -> list[str]:
+    tfms: list[str] = []
+    for m in CS_TFM_TAG_RE.finditer(txt):
+        for part in m.group(1).split(";"):
+            t = part.strip()
+            if t:
+                tfms.append(t)
+    return tfms
+
+
+def _linux_test_csprojs(repo_dir: Path) -> list[tuple[Path, str | None]]:
     csprojs = [p for p in repo_dir.rglob("*.csproj") if ".git" not in p.parts]
-    if not csprojs or len(csprojs) > 12:
-        return False
-    has_good_tfm = False
-    has_test_pkg = False
-    for p in csprojs:
+    if not csprojs or len(csprojs) > 40:
+        return []
+    good: list[tuple[Path, str | None]] = []
+    for p in sorted(csprojs):
         txt = p.read_text(encoding="utf-8", errors="replace")
-        if CS_BAD_TFM_RE.search(txt):
-            return False
-        if CS_GOOD_TFM_RE.search(txt):
-            has_good_tfm = True
-        if CS_TEST_PKG_RE.search(txt):
-            has_test_pkg = True
-    return has_good_tfm and has_test_pkg
+        if CS_UI_TAG_RE.search(txt):
+            continue
+        if not CS_TEST_PKG_RE.search(txt):
+            continue
+        tfms = _csproj_tfms(txt)
+        if tfms:
+            linux_tfms = [t for t in tfms if CS_LINUX_TFM_RE.match(t)]
+            if not linux_tfms:
+                continue
+            tfm = csharp_mutator.pick_linux_tfm(p)
+            good.append((p, tfm))
+    return good
+
+
+def _check_cs_repo_linux(repo_dir: Path) -> bool:
+    return bool(_linux_test_csprojs(repo_dir))
 
 
 def harvest_one_csharp(
@@ -319,7 +360,8 @@ def harvest_one_csharp(
             check=True,
             timeout=120,
         )
-        if not _check_cs_repo_linux(dest):
+        linux_tests = _linux_test_csprojs(dest)
+        if not linux_tests:
             return {"repo_id": full_name, "status": "skip_cs_filter", "emitted": 0, "defects": 0}
         env = {**os.environ, **csharp_mutator.MSBUILD_NO_ZOMBIE_ENV}
         rp = subprocess.run(
@@ -332,14 +374,16 @@ def harvest_one_csharp(
             timeout=180,
         )
         if rp.returncode != 0:
-            # Try restoring individual csprojs if no root .sln
-            if not list(dest.glob("*.sln")):
-                csprojs = sorted(p for p in dest.rglob("*.csproj") if ".git" not in p.parts)
-                for cp in csprojs[:6]:
-                    subprocess.run(["dotnet", "restore", str(cp), "--nologo", "-v", "q"], cwd=dest, env=env, capture_output=True, text=True, check=False, timeout=120)
-            else:
+            restored_any = False
+            for cp, tfm in linux_tests[:6]:
+                rcmd = ["dotnet", "restore", str(cp), "--nologo", "-v", "q"]
+                if tfm:
+                    rcmd += [f"-p:TargetFramework={tfm}"]
+                r2 = subprocess.run(rcmd, cwd=dest, env=env, capture_output=True, text=True, check=False, timeout=120)
+                if r2.returncode == 0:
+                    restored_any = True
+            if not restored_any:
                 return {"repo_id": full_name, "status": "skip_dotnet_restore", "emitted": 0, "defects": 0}
-        start_off = out_path.stat().st_size if out_path.is_file() else 0
         sel_mode = "random" if mode == "holdout" else "suspicious"
         res = csharp_mutator.run_repo(
             dest,
@@ -353,8 +397,13 @@ def harvest_one_csharp(
             skip_aidev_holdout_check=(mode == "holdout"),
             selection_mode=sel_mode,
         )
-        em, df = _count_labels_since(out_path, start_off)
-        return {"repo_id": full_name, "status": "ok", "emitted": em, "defects": df, "selected": res.get("selected", 0)}
+        return {
+            "repo_id": full_name,
+            "status": "ok",
+            "emitted": int(res.get("emitted", 0)),
+            "defects": int(res.get("defects", 0)),
+            "selected": res.get("selected", 0),
+        }
     except Exception as exc:
         return {"repo_id": full_name, "status": f"err:{type(exc).__name__}", "emitted": 0, "defects": 0}
     finally:
@@ -400,7 +449,6 @@ def harvest_one_ts(
             p = subprocess.run(install_cmd, cwd=dest, capture_output=True, text=True, check=False, timeout=180)
             if p.returncode != 0:
                 return {"repo_id": full_name, "status": "skip_npm_install", "emitted": 0, "defects": 0}
-        start_off = out_path.stat().st_size if out_path.is_file() else 0
         sel_mode = "random" if mode == "holdout" else "suspicious"
         res = vitest_mutator.run_repo(
             dest,
@@ -416,8 +464,13 @@ def harvest_one_ts(
             skipped_out=skipped_path,
             selection_mode=sel_mode,
         )
-        em, df = _count_labels_since(out_path, start_off)
-        return {"repo_id": full_name, "status": "ok", "emitted": em, "defects": df, "targets": res.get("targets", 0)}
+        return {
+            "repo_id": full_name,
+            "status": "ok",
+            "emitted": int(res.get("emitted", 0)),
+            "defects": int(res.get("defects", 0)),
+            "targets": res.get("targets", 0),
+        }
     except Exception as exc:
         return {"repo_id": full_name, "status": f"err:{type(exc).__name__}", "emitted": 0, "defects": 0}
     finally:
@@ -456,7 +509,6 @@ def harvest_one_rust(
         fp = subprocess.run(["cargo", "fetch", "--quiet"], cwd=dest, env=env, capture_output=True, text=True, check=False, timeout=180)
         if fp.returncode != 0:
             return {"repo_id": full_name, "status": "skip_cargo_fetch", "emitted": 0, "defects": 0}
-        start_off = out_path.stat().st_size if out_path.is_file() else 0
         sel_mode = "random" if mode == "holdout" else "suspicious"
         res = rust_mutator.run_repo(
             dest,
@@ -476,12 +528,11 @@ def harvest_one_rust(
             skipped_out=skipped_path,
             selection_mode=sel_mode,
         )
-        em, df = _count_labels_since(out_path, start_off)
         return {
             "repo_id": full_name,
             "status": "ok",
-            "emitted": em,
-            "defects": df,
+            "emitted": int(res.get("emitted", 0)),
+            "defects": int(res.get("defects", 0)),
             "selected": res.get("rust_records_selected", 0),
         }
     except Exception as exc:
@@ -718,7 +769,7 @@ def main() -> None:
 
     lock = threading.Lock()
     ok_repos = 0
-    total_emitted, total_defects = _count_labels_since(args.out, 0)
+    total_emitted, total_defects, repos_with_pairs = _count_out_file(args.out)
     t0 = time.time()
 
     def _should_stop() -> bool:
@@ -727,13 +778,16 @@ def main() -> None:
         if args.max_rows > 0 and total_emitted >= args.max_rows:
             return True
         if args.target_defects > 0 and total_defects >= args.target_defects:
-            min_repos = 15 if args.mode == "holdout" else 1
-            if ok_repos >= min_repos:
-                return True
+            if args.mode == "holdout":
+                if repos_with_pairs >= 15:
+                    return True
+            else:
+                if ok_repos >= 1:
+                    return True
         return False
 
     def worker(wid: int) -> None:
-        nonlocal ok_repos, total_emitted, total_defects
+        nonlocal ok_repos, total_emitted, total_defects, repos_with_pairs
         while True:
             with lock:
                 if _should_stop():
@@ -778,12 +832,12 @@ def main() -> None:
                     df.write(fn + "\n")
                 if res["status"] == "ok":
                     ok_repos += 1
-                    total_emitted += int(res.get("emitted", 0))
-                    total_defects += int(res.get("defects", 0))
+                total_emitted, total_defects, repos_with_pairs = _count_out_file(args.out)
                 print(
                     f"[{time.time() - t0:6.1f}s] w{wid} {args.lang}:{args.mode} {fn} -> {res['status']} "
                     f"emitted={res.get('emitted', 0)} defects={res.get('defects', 0)} "
-                    f"[ok_repos={ok_repos}/{args.max_repos} total={total_emitted} defects={total_defects} "
+                    f"[ok_repos={ok_repos}/{args.max_repos} repos_with_pairs={repos_with_pairs} "
+                    f"total={total_emitted} defects={total_defects} "
                     f"disk_free={disk_free_gib(args.work_dir):.1f}GiB]",
                     flush=True,
                 )
@@ -793,7 +847,7 @@ def main() -> None:
         for f in concurrent.futures.as_completed(futs):
             f.result()
 
-    print(f"[bulk:{args.lang}:{args.mode}] DONE ok_repos={ok_repos} total_emitted={total_emitted} total_defects={total_defects}", flush=True)
+    print(f"[bulk:{args.lang}:{args.mode}] DONE ok_repos={ok_repos} repos_with_pairs={repos_with_pairs} total_emitted={total_emitted} total_defects={total_defects}", flush=True)
 
 
 if __name__ == "__main__":

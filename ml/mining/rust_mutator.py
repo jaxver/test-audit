@@ -29,13 +29,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from holdout_guard import HoldoutGuard  # noqa: E402
-from rust_schemata import SchemataOutcome, build_rust_env, run_schemata_for_test  # noqa: E402
+from rust_schemata import SchemataOutcome, build_rust_env, panic_in_test_span, run_schemata_for_test  # noqa: E402
 from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score  # noqa: E402
 
 RUST_ASSERT_LOG_RE = re.compile(
     r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches|should\s+panic|did\s+not\s+panic|expected\s+panic|panicked\s+at.*tests?/)",
     re.IGNORECASE,
 )
+RUST_1_PASSED_RE = re.compile(r"\b1 passed;\s*0 failed\b")
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/ta-scratch-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
@@ -210,6 +211,18 @@ def _run_cmd(
     return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec + 30)
 
 
+def _clean_prof_files(repo_dir: Path) -> None:
+    target_dir = repo_dir / "target"
+    if not target_dir.is_dir():
+        return
+    for pat in ("*.profraw", "*.profdata"):
+        for p in target_dir.rglob(pat):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+
 def collect_llvm_cov_lines(
     repo_dir: Path,
     test_selector: str,
@@ -226,6 +239,7 @@ def collect_llvm_cov_lines(
         )
     with tempfile.TemporaryDirectory(prefix="rscov_") as tmp:
         cov_out = Path(tmp) / "cov.json"
+        _clean_prof_files(repo_dir)
         # Use --output-path so cargo compiler output never pollutes JSON stdout
         cmd = [
             "cargo",
@@ -248,7 +262,14 @@ def collect_llvm_cov_lines(
             docker_image=docker_image,
             extra_mounts=mounts,
         )
-        if proc.returncode != 0 or not cov_out.is_file():
+        ok_first = (
+            proc.returncode == 0
+            and cov_out.is_file()
+            and RUST_1_PASSED_RE.search(proc.stdout + proc.stderr) is not None
+        )
+        if not ok_first:
+            cov_out.unlink(missing_ok=True)
+            _clean_prof_files(repo_dir)
             # Retry scoped to --lib for unit tests inside src/
             cmd_lib = [
                 "cargo",
@@ -271,7 +292,12 @@ def collect_llvm_cov_lines(
                 docker_image=docker_image,
                 extra_mounts=mounts,
             )
-            if proc2.returncode != 0 or not cov_out.is_file():
+            ok_second = (
+                proc2.returncode == 0
+                and cov_out.is_file()
+                and RUST_1_PASSED_RE.search(proc2.stdout + proc2.stderr) is not None
+            )
+            if not ok_second:
                 return None
         try:
             data = json.loads(cov_out.read_text(encoding="utf-8"))
@@ -331,8 +357,15 @@ def build_cargo_mutants_cmd(
     return cmd
 
 
-def _classify_rust_kill(item: dict[str, Any], outcomes_dir: Path, is_del: bool) -> str:
-    if is_del or item.get("summary") == "Timeout":
+def _classify_rust_kill(
+    item: dict[str, Any],
+    outcomes_dir: Path,
+    is_del: bool,
+    *,
+    test_file: str = "",
+    test_span: list[int] | None = None,
+) -> str:
+    if item.get("summary") == "Timeout":
         return "C"
     log_rel = item.get("log_path")
     if isinstance(log_rel, str) and log_rel:
@@ -343,11 +376,11 @@ def _classify_rust_kill(item: dict[str, Any], outcomes_dir: Path, is_del: bool) 
                     txt = lp.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     break
-                if RUST_ASSERT_LOG_RE.search(txt):
+                if RUST_ASSERT_LOG_RE.search(txt) or panic_in_test_span(txt, test_file, test_span):
                     return "A"
                 return "C"
     # Fallback if log_path absent
-    return "A"
+    return "C" if is_del else "A"
 
 
 def parse_outcomes(
@@ -362,10 +395,12 @@ def parse_outcomes(
     data = json.loads(outcomes_path.read_text(encoding="utf-8"))
     outcomes = data.get("outcomes") or []
     caught = missed = timeout = unviable = filtered_out = 0
-    vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = 0
+    vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = del_assert_kills = 0
     s_cnt = a_cnt = c_cnt = 0
     surviving_diffs: list[dict[str, Any]] = []
     outcomes_dir = outcomes_path.parent
+    test_file = str((rec or {}).get("file_path") or "")
+    test_span = (rec or {}).get("span")
     for item in outcomes:
         scenario = item.get("scenario")
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
@@ -398,12 +433,15 @@ def parse_outcomes(
             del_valid += 1
             if killed:
                 del_kills += 1
-                c_cnt += 1
+                if _classify_rust_kill(item, outcomes_dir, True, test_file=test_file, test_span=test_span) == "A":
+                    del_assert_kills += 1
+                else:
+                    c_cnt += 1
         else:
             vb_valid += 1
             if killed:
                 vb_kills += 1
-                if _classify_rust_kill(item, outcomes_dir, False) == "A":
+                if _classify_rust_kill(item, outcomes_dir, False, test_file=test_file, test_span=test_span) == "A":
                     a_cnt += 1
                 else:
                     c_cnt += 1
@@ -430,6 +468,7 @@ def parse_outcomes(
         "ret_survived": ret_survived,
         "del_valid": del_valid,
         "del_kills": del_kills,
+        "del_assert_kills": del_assert_kills,
         "unviable": unviable,
         "filtered_uncovered": filtered_out,
         "kill_rate": round(total_kills / valid, 4) if valid else None,
@@ -450,6 +489,7 @@ def parse_outcomes(
         valid_behavioral=vb_valid,
         ret_valid=ret_valid,
         ret_survived=ret_survived,
+        del_assert_kills=del_assert_kills,
         surviving_diffs=surviving_diffs,
         rec=rec,
         test_selector=str((rec or {}).get("test_selector") or ""),
@@ -466,7 +506,7 @@ def parse_schemata_outcomes(
 ) -> tuple[str | None, str, dict[str, Any]]:
     """Classify single-compile schemata outcomes using the shared (S, A, C) rubric."""
     caught = missed = timeout = unviable = 0
-    vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = 0
+    vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = del_assert_kills = 0
     s_cnt = a_cnt = c_cnt = 0
     surviving_diffs: list[dict[str, Any]] = []
     for item in schemata_outcomes:
@@ -495,7 +535,10 @@ def parse_schemata_outcomes(
             del_valid += 1
             if killed:
                 del_kills += 1
-                c_cnt += 1
+                if item.kill_kind == "A":
+                    del_assert_kills += 1
+                else:
+                    c_cnt += 1
         else:
             vb_valid += 1
             if killed:
@@ -527,6 +570,7 @@ def parse_schemata_outcomes(
         "ret_survived": ret_survived,
         "del_valid": del_valid,
         "del_kills": del_kills,
+        "del_assert_kills": del_assert_kills,
         "unviable": unviable,
         "filtered_uncovered": filtered_out,
         "kill_rate": round(total_kills / valid, 4) if valid else None,
@@ -547,6 +591,7 @@ def parse_schemata_outcomes(
         valid_behavioral=vb_valid,
         ret_valid=ret_valid,
         ret_survived=ret_survived,
+        del_assert_kills=del_assert_kills,
         surviving_diffs=surviving_diffs,
         rec=rec,
         test_selector=str((rec or {}).get("test_selector") or ""),
@@ -707,6 +752,12 @@ def run_repo(
                 except json.JSONDecodeError:
                     listed = []
             if listed:
+                sut_spans: set[int] = set()
+                for s_entry in list(rec.get("resolved_sut") or []) + list(rec.get("resolved_sut_callees") or []):
+                    sp = s_entry.get("line_span")
+                    spath = str(s_entry.get("path") or "").replace("\\", "/")
+                    if sp and len(sp) == 2 and (spath == sut_file.replace("\\", "/") or spath.endswith("/" + sut_file.replace("\\", "/"))):
+                        sut_spans.update(range(int(sp[0]), int(sp[1]) + 1))
                 ok_sch, sch_outcomes, filt_cnt, _note = run_schemata_for_test(
                     repo_dir,
                     sut_file,
@@ -716,7 +767,13 @@ def run_repo(
                     build_jobs=build_jobs,
                     sandbox_docker=sandbox_docker,
                     docker_image=docker_image,
+                    test_file=str(rec.get("file_path") or ""),
+                    test_span=rec.get("span"),
+                    sut_spans=sut_spans or None,
                 )
+                if _note == "baseline_not_runnable":
+                    _record_skip(rec["test_selector"], "not_runnable")
+                    continue
                 if ok_sch:
                     used_schemata = True
                     label, reason, stats = parse_schemata_outcomes(sch_outcomes, filt_cnt, rec=rec)
@@ -773,6 +830,7 @@ def run_repo(
         "rust_records_total": len([r for r in records if r.get("language") == "rust"]),
         "rust_records_selected": len(chosen),
         "emitted": len(results),
+        "defects": sum(1 for r in results if r.get("label") == "DEFECT"),
         "skipped": skipped,
         "results": results if list_only else [{"test_selector": r["test_selector"], "label": r["label"], "reason": r["verdict_reason"], "stats": r["stats"]} for r in results],
     }
