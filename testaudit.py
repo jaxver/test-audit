@@ -195,6 +195,7 @@ NOT_CALLED = frozenset({"assert_not_called", "assert_not_awaited"})
 MOCK_WIRING_READS = frozenset(
     {"call_count", "called", "call_args", "call_args_list", "mock_calls", "method_calls", "await_count", "awaited", "await_args"}
 )
+CS_METHOD_GROUP = re.compile(r"\(?\s*(?:\w+\.)+(\w+)\s*\)?")
 UNITTEST_WEAK = frozenset({"assertIsNotNone", "assertIsInstance", "assertTrue"})
 UNITTEST_RAISES = frozenset({"assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex"})
 TIMERS = frozenset({"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "timeit"})
@@ -1281,7 +1282,8 @@ class Scanner:
             summary.strong += 1
             return
         if full.startswith("self.") and name.startswith("assert"):
-            if name in UNITTEST_WEAK:
+            judged = name == "assertTrue" and bool(node.args)
+            if is_weak_test(node.args[0]) if judged else name in UNITTEST_WEAK:
                 summary.weak += 1
             else:
                 summary.strong += 1
@@ -1921,7 +1923,11 @@ class Scanner:
                 summary.strong += 1
         for match in CS_RAISES.finditer(body):
             summary.raises += 1
-            summary.raise_targets |= set(CS_CALL.findall(call_span(body, body.find("(", match.end() - 1))))
+            span = call_span(body, body.find("(", match.end() - 1))
+            summary.raise_targets |= set(CS_CALL.findall(span))
+            # ``Assert.Throws<T>(item.Validate)`` names the method without calling it.
+            if group := CS_METHOD_GROUP.fullmatch(span):
+                summary.raise_targets.add(group.group(1))
         summary.wiring += len(CS_VERIFY.findall(body))
         summary.strong += len(CS_THROW.findall(body))
         for match in re.finditer(r"\.Verify\s*\(", body):

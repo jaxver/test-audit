@@ -1712,3 +1712,34 @@ def test_scan_of_many_files_matches_scanning_each_alone(tmp_path):
     for path in paths:
         alone |= keys(Scanner(tmp_path).scan([path]))
     assert keys(Scanner(tmp_path).scan(paths)) == alone
+
+
+def test_unittest_assert_true_is_judged_like_a_plain_assert(tmp_path):
+    found = py(tmp_path, """
+        class Sample(unittest.TestCase):
+            def test_predicate(self):
+                self.assertTrue(any("override" in e for e in run()))
+
+            def test_type_only(self):
+                self.assertTrue(isinstance(run(), list))
+    """)
+    assert found == {"test_type_only": {"py-weak-only"}}
+
+
+def test_csharp_method_group_in_a_raising_sibling_marks_the_guard_accept_path(tmp_path):
+    assert cs(tmp_path, CS_HEADER + """
+        [Fact]
+        public void First()
+        {
+            var item = Build();
+            item.Validate();
+        }
+
+        [Fact]
+        public void Second()
+        {
+            var item = Broken();
+            Assert.Throws<InvalidOperationException>(item.Validate);
+        }
+    }
+    """) == {}
