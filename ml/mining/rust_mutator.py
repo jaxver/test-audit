@@ -12,8 +12,10 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -35,6 +37,7 @@ MIN_VB_MUTANTS = 3
 MIN_ZERO_KILL_MUTANTS = 2
 MIN_BOUNDARY_EQ_VB = 6
 RUST_MOCK_RE = re.compile(r"\b(mock|Mock|wiremock|mockito|mockall)\b")
+RUST_WEAK_MATCHER_RE = re.compile(r"\b(is_ok|is_some|is_err|is_none)\s*\(\)")
 
 
 def m2_is_running() -> bool:
@@ -62,6 +65,69 @@ def has_rust_mocks(rec: dict[str, Any] | None) -> bool:
         return True
     blob = rec.get("test_code_normalized", "") + "\n" + "\n".join(rec.get("inlined_helpers") or [])
     return RUST_MOCK_RE.search(blob) is not None
+
+
+def _recent_git_files(repo_dir: Path, n_commits: int = 15) -> set[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "log", f"-n{int(n_commits)}", "--name-only", "--pretty=format:"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except Exception:
+        return set()
+    if proc.returncode != 0:
+        return set()
+    return {line.strip().replace("\\", "/") for line in proc.stdout.split("\n") if line.strip()}
+
+
+def suspicion_score(rec: dict[str, Any], recent_files: set[str]) -> float:
+    ss = rec.get("static_signals") or {}
+    score = 0.0
+    if ss.get("cannot_fail"):
+        score += 4.0
+    mocks = int(ss.get("mock_setups", 0))
+    if mocks >= 1 or has_rust_mocks(rec):
+        score += 3.0 * min(max(mocks, 1), 4)
+    asserts = int(ss.get("assertions", 0))
+    if asserts == 0:
+        score += 2.5
+    elif asserts == 1:
+        score += 1.5
+    if RUST_WEAK_MATCHER_RE.search(rec.get("test_code_normalized", "")):
+        score += 1.5
+    fp = str(rec.get("file_path") or "").replace("\\", "/")
+    sp = str(rec.get("sut_file_path") or "").replace("\\", "/")
+    if fp in recent_files or sp in recent_files:
+        score += 2.0
+    return score
+
+
+def _select_with_control(
+    items: list[tuple[float, str, Any]],
+    limit: int,
+    seed: str,
+) -> list[tuple[str, Any]]:
+    if not items or limit <= 0:
+        return []
+    ordered = sorted(items, key=lambda x: (-x[0], x[1]))
+    if len(ordered) <= limit:
+        return [("suspicious", x[2]) for x in ordered]
+    n_susp = round(limit * 0.8)
+    if limit >= 3:
+        n_susp = min(n_susp, limit - 1)
+    n_susp = max(0, min(n_susp, len(ordered)))
+    selected: list[tuple[str, Any]] = [("suspicious", x[2]) for x in ordered[:n_susp]]
+    rest = ordered[n_susp:]
+    n_ctrl = min(limit - n_susp, len(rest))
+    if n_ctrl > 0:
+        rng = random.Random(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16))
+        picked_ctrl = rng.sample(rest, n_ctrl)
+        selected.extend(("random_control", x[2]) for x in picked_ctrl)
+    return selected
 
 
 def _run_cmd(
@@ -340,8 +406,8 @@ def parse_outcomes(
         if has_rust_mocks(rec):
             return "DEFECT", "MOCK_BYPASS_DEFECT", stats
         return None, "sut_unreached_no_mocks", stats
-    # Vacuous zero-kill floor
-    if total_kills == 0 and (valid >= MIN_ZERO_KILL_MUTANTS or ret_valid >= 1):
+    # Vacuous zero-kill floor (require value/branch or return mutants so deletion-only rows skip)
+    if total_kills == 0 and (vb_valid >= MIN_ZERO_KILL_MUTANTS or ret_valid >= 1):
         return "DEFECT", "VACUOUS_ZERO_KILL", stats
     # 0 value/branch kills with boundary-equivalence guard when deletion mutants died
     if vb_valid >= MIN_VB_MUTANTS and vb_kills == 0:
@@ -381,6 +447,7 @@ def run_repo(
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
+    skipped_out: Path | None = None,
 ) -> dict[str, Any]:
     if repo_id in _load_aidev_holdout(aidev_holdout):
         return {"repo_id": repo_id, "skipped": "aidev_holdout_repo", "emitted": 0}
@@ -404,13 +471,30 @@ def run_repo(
         rust_records = [
             r for r in rust_records if guard.reject_reason(r, exclude_dev_modules=True, check_word_sut=False) is None
         ]
-    rust_records = rust_records[:limit]
+    recent_files = _recent_git_files(repo_dir, n_commits=15)
+    scored_recs = [(suspicion_score(r, recent_files), r["test_selector"], r) for r in rust_records]
+    chosen = _select_with_control(scored_recs, limit, seed=f"rust:{repo_id}")
 
     results = []
     skipped = []
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    for rec in rust_records:
+    def _record_skip(selector: str, reason: str, stats: dict[str, Any] | None = None) -> None:
+        item = {
+            "repo_id": repo_id,
+            "test_selector": selector,
+            "language": "rust",
+            "reason": reason,
+            "stats": stats or {},
+        }
+        skipped.append(item)
+        if skipped_out is not None:
+            skipped_out.parent.mkdir(parents=True, exist_ok=True)
+            with open(skipped_out, "a", encoding="utf-8") as sfh:
+                sfh.write(json.dumps(item) + "\n")
+                sfh.flush()
+
+    for slice_name, rec in chosen:
         sut_file = rec["sut_file_path"]
         fn_sym = None
         if rec.get("resolved_sut"):
@@ -434,6 +518,7 @@ def run_repo(
                 "test_selector": rec["test_selector"],
                 "sut_file": sut_file,
                 "fn_sym": fn_sym,
+                "selection_slice": slice_name,
                 "mutant_count": len(mutants) if isinstance(mutants, list) else 0,
                 "exit_code": p.returncode,
             })
@@ -447,7 +532,7 @@ def run_repo(
             docker_image=docker_image,
         )
         if covered is None:
-            skipped.append({"test_selector": rec["test_selector"], "reason": "llvm_cov_failed"})
+            _record_skip(rec["test_selector"], "llvm_cov_failed")
             continue
 
         sut_cov_lines = covered.get(sut_file, set())
@@ -459,6 +544,7 @@ def run_repo(
                     "language": "rust",
                     "label": "DEFECT",
                     "verdict_reason": "MOCK_BYPASS_DEFECT",
+                    "selection_slice": slice_name,
                     "stats": {"covered_sut_lines": 0},
                     "record": rec,
                 }
@@ -467,7 +553,7 @@ def run_repo(
                     fh.flush()
                 results.append(row)
             else:
-                skipped.append({"test_selector": rec["test_selector"], "reason": "sut_unreached_no_mocks"})
+                _record_skip(rec["test_selector"], "sut_unreached_no_mocks")
             continue
 
         with tempfile.TemporaryDirectory(prefix="rsmut_") as tmp:
@@ -490,7 +576,7 @@ def run_repo(
                 if alt.is_file():
                     outcomes_json = alt
                 else:
-                    skipped.append({"test_selector": rec["test_selector"], "reason": "no_outcomes_json"})
+                    _record_skip(rec["test_selector"], "no_outcomes_json")
                     continue
             label, reason, stats = parse_outcomes(outcomes_json, covered_lines=covered, rec=rec)
             stats["covered_sut_lines"] = len(sut_cov_lines)
@@ -501,6 +587,7 @@ def run_repo(
                     "language": "rust",
                     "label": label,
                     "verdict_reason": reason,
+                    "selection_slice": slice_name,
                     "stats": stats,
                     "record": rec,
                 }
@@ -509,12 +596,12 @@ def run_repo(
                     fh.flush()
                 results.append(row)
             else:
-                skipped.append({"test_selector": rec["test_selector"], "reason": reason, "stats": stats})
+                _record_skip(rec["test_selector"], reason, stats)
 
     return {
         "repo_id": repo_id,
         "rust_records_total": len([r for r in records if r.get("language") == "rust"]),
-        "rust_records_selected": len(rust_records),
+        "rust_records_selected": len(chosen),
         "emitted": len(results),
         "skipped": skipped,
         "results": results if list_only else [{"test_selector": r["test_selector"], "label": r["label"], "reason": r["verdict_reason"], "stats": r["stats"]} for r in results],
@@ -527,6 +614,7 @@ def main() -> None:
     parser.add_argument("--repo-id", default=None)
     parser.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--out", type=Path, default=DEFAULT_SCRATCH / "mined_rs_pairs.jsonl")
+    parser.add_argument("--skipped-out", type=Path, default=None)
     parser.add_argument("--jobs", type=int, default=0, help="0=auto (1 if training active else 4)")
     parser.add_argument("--build-jobs", type=int, default=2)
     parser.add_argument("--limit", type=int, default=20)
@@ -562,6 +650,7 @@ def main() -> None:
         docker_image=args.docker_image,
         aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,
+        skipped_out=args.skipped_out,
     )
     print(json.dumps(summary, indent=2), flush=True)
 
