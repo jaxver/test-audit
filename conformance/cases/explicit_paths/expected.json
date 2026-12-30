@@ -1,0 +1,69 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json",
+    "pkg/tests/test_typo.py"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true
+  },
+  {
+   "args": [
+    "--check",
+    "nope/"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true
+  },
+  {
+   "args": [
+    "--json",
+    "./pkg"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_b.py",
+     "test": "test_three",
+     "line": 1,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    }
+   ]
+  },
+  {
+   "args": [
+    "--check",
+    "docs"
+   ],
+   "exit": 1,
+   "stdout": [
+    "FAIL test-audit - . scanned zero items; the check cannot prove anything",
+    "Remedy: check the scan root",
+    "test-audit: scanned 0 tests in 0 files, violations 1"
+   ]
+  },
+  {
+   "args": [
+    "--check",
+    "docs/notes.py"
+   ],
+   "exit": 0,
+   "stdout": [
+    "test-audit: scanned 0 tests in 0 files, violations 0"
+   ]
+  },
+  {
+   "args": [
+    "--check",
+    "App.Tests"
+   ],
+   "exit": 0,
+   "stdout": [
+    "test-audit: scanned 3 tests in 1 files, violations 0"
+   ]
+  }
+ ]
+}

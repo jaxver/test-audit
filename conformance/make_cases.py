@@ -242,3 +242,8 @@ CS_TESTS = {"App.Tests/SampleTests.cs": """
 """}
 case("check_csharp_only_passes", {**CS_TESTS, **EMPTY_BASELINE}, [["--check"], [], ["--json"]])
 case("check_no_test_functions", {"pkg/tests/test_empty.py": "import os\n", **EMPTY_BASELINE}, [["--check"], ["--update-baseline"]])
+
+ATTRIBUTES = "public class T\n{\n    [FactAttribute]\n    public void A() { }\n\n    [RealBackendTheory]\n    public void B() { }\n\n    [Trait(\"k\", \"v\"), NUnit.Framework.TestAttribute]\n    public void C() { }\n\n    [TestFixture]\n    public void D() { }\n}\n"
+case("explicit_paths", {**WARNS, "App.Tests/AttributeTests.cs": ATTRIBUTES, "docs/notes.py": "X = 1\n", **EMPTY_BASELINE},
+     [["--json", "pkg/tests/test_typo.py"], ["--check", "nope/"], ["--json", "./pkg"], ["--check", "docs"],
+      ["--check", "docs/notes.py"], ["--check", "App.Tests"]])

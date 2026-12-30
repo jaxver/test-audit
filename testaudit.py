@@ -208,7 +208,10 @@ class Summary:
         return self.strong + self.weak + self.wiring + self.raises
 
 
-CS_TEST_ATTR = re.compile(r"\[\s*(?:[\w.]*\.)?(?:\w*Fact|\w*Theory|Test|TestMethod|TestCase)\b")
+# Any attribute in a list, namespaced or not, with or without the Attribute suffix.
+CS_TEST_ATTR = re.compile(
+    r"[\[,]\s*(?:\w+\.)*(?:\w*Fact|\w*Theory|\w*TestMethod|TestCaseSource|TestCase|Test)(?:Attribute)?\s*(?=[\](,])"
+)
 CS_METHOD = re.compile(
     r"^[ \t]*((?:\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]\s*)*)"
     r"((?:(?:public|private|protected|internal|static|async|override|virtual|sealed|unsafe|new|extern|partial)\s+)*)"
@@ -1132,6 +1135,21 @@ def discover(root: Path) -> list[str]:
     return sorted(found)
 
 
+def expand(root: Path, args: list[str]) -> list[str] | None:
+    """Explicit paths as root-relative files; a directory stands for the test files under it."""
+    if not args:
+        return None
+    files: list[str] = []
+    for arg in args:
+        relative = Path(arg).as_posix()
+        if (root / arg).is_dir():
+            prefix = "" if relative == "." else f"{relative.rstrip('/')}/"
+            files += [path for path in discover(root) if path.startswith(prefix)]
+        else:
+            files.append(relative)
+    return list(dict.fromkeys(files))
+
+
 def tally(found: list[Finding]) -> tuple[dict[str, int], dict[str, Finding]]:
     counts: dict[str, int] = {}
     first: dict[str, Finding] = {}
@@ -1207,7 +1225,7 @@ def update_baseline(root: Path, allow_new: bool, baseline_path: Path) -> int:
 
 
 def report(root: Path, paths: list[str] | None, as_json: bool) -> int:
-    candidates = [p for p in (paths or discover(root)) if in_scope(p)]
+    candidates = [p for p in (discover(root) if paths is None else paths) if in_scope(p)]
     scanner = Scanner(root)
     found = scanner.scan(candidates)
     if as_json:
@@ -1238,17 +1256,22 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     if any(not (root / path).resolve().is_relative_to(root) or Path(path).is_absolute() for path in args.files):
         parser.error("files must be repository-relative paths within --root")
+    missing = [path for path in args.files if not (root / path).exists()]
+    if missing:
+        parser.error(f"no such file or directory: {', '.join(missing)}")
+    directories = [path for path in args.files if (root / path).is_dir()]
+    files = expand(root, args.files)
     baseline_path = root / args.baseline
     try:
         if args.update_baseline:
             return update_baseline(root, args.allow_new, baseline_path)
         if not args.check:
-            return report(root, args.files or None, args.json)
-        scanned, tests, failures = check(root, args.files or None, baseline_path)
+            return report(root, files, args.json)
+        scanned, tests, failures = check(root, files, baseline_path)
     except (ToolError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, SyntaxError, AttributeError, TypeError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 2
-    if tests == 0 and not args.files:
+    if tests == 0 and (not args.files or directories):
         failures = [Failure(".", "scanned zero items; the check cannot prove anything", "check the scan root")]
     for failure in failures:
         location = f"{failure.path}:{failure.line}" if failure.line is not None else failure.path
