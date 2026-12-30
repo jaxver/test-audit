@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""Generic single-compile Rust mutant schemata engine with (S, A, C) classification.
+
+Wraps covered `cargo mutants --list --json` candidates into per-function `match`
+blocks gated by `TESTAUDIT_MUTANT_ID`, compiles once with `RUSTFLAGS="-C debuginfo=0"`,
+prunes unviable arms using compiler JSON error spans, and executes all slots in a
+single offline container (or host) run of the compiled test binary.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+HELPER_FN_NAME = "__testaudit_mutant_id"
+MUTANT_ENV_VAR = "TESTAUDIT_MUTANT_ID"
+DEFAULT_MAX_ARMS_PER_CHUNK = 48
+MAX_COMPILE_PRUNE_ROUNDS = 6
+
+SCHEMATA_ALLOW = (
+    "#[allow(unreachable_code, unreachable_patterns, unused_variables, unused_mut, "
+    "unused_assignments, dead_code, unused_imports, clippy::all)]"
+)
+HELPER_RUST = (
+    "\n#[doc(hidden)]\n"
+    "#[allow(dead_code)]\n"
+    f"pub(crate) fn {HELPER_FN_NAME}() -> usize {{\n"
+    "    static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();\n"
+    "    *SLOT.get_or_init(|| {\n"
+    f'        std::env::var("{MUTANT_ENV_VAR}")\n'
+    "            .ok()\n"
+    "            .and_then(|value| value.parse::<usize>().ok())\n"
+    "            .unwrap_or(0)\n"
+    "    })\n"
+    "}\n"
+)
+
+_RAW_STR_START_RE = re.compile(r'b?r(#*)"')
+_RUST_ASSERT_LOG_RE = re.compile(
+    r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ArmRange:
+    slot: int
+    start_line: int
+    end_line: int
+    mutant: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class SchemataOutcome:
+    mutant: dict[str, Any]
+    summary: str  # "CaughtMutant" | "MissedMutant" | "Timeout" | "Unviable"
+    kill_kind: str | None  # "A" | "C" | None
+    wall_s: float
+
+
+def line_starts(text: str) -> list[int]:
+    starts = [0]
+    for idx, ch in enumerate(text):
+        if ch == "\n":
+            starts.append(idx + 1)
+    return starts
+
+
+def line_col_to_offset(starts: list[int], text_len: int, line: int, col: int) -> int | None:
+    if line < 1 or line > len(starts) or col < 1:
+        return None
+    off = starts[line - 1] + (col - 1)
+    if off > text_len:
+        return None
+    return off
+
+
+def _skip_rust_non_code(text: str, pos: int, limit: int) -> int | None:
+    ch = text[pos]
+    nxt = text[pos + 1] if pos + 1 < limit else ""
+    if ch == "/" and nxt == "/":
+        nl = text.find("\n", pos + 2, limit)
+        return limit if nl == -1 else nl + 1
+    if ch == "/" and nxt == "*":
+        depth, idx = 1, pos + 2
+        while idx < limit and depth > 0:
+            if text[idx : idx + 2] == "/*":
+                depth, idx = depth + 1, idx + 2
+            elif text[idx : idx + 2] == "*/":
+                depth, idx = depth - 1, idx + 2
+            else:
+                idx += 1
+        return idx
+    raw = _RAW_STR_START_RE.match(text, pos, limit)
+    if raw:
+        close = '"' + raw.group(1)
+        end = text.find(close, raw.end(), limit)
+        return limit if end == -1 else end + len(close)
+    if ch == '"':
+        idx = pos + 1
+        while idx < limit:
+            if text[idx] == "\\":
+                idx += 2
+            elif text[idx] == '"':
+                return idx + 1
+            else:
+                idx += 1
+        return limit
+    if ch == "'":
+        if pos + 2 < limit and text[pos + 1] == "\\":
+            end = text.find("'", pos + 3, min(limit, pos + 12))
+            return end + 1 if end != -1 else pos + 1
+        if pos + 2 < limit and text[pos + 2] == "'":
+            return pos + 3
+        return pos + 1
+    return None
+
+
+def find_matching_brace(text: str, open_pos: int, limit: int | None = None) -> int | None:
+    end = len(text) if limit is None else min(limit, len(text))
+    if open_pos >= end or text[open_pos] != "{":
+        return None
+    depth, pos = 1, open_pos + 1
+    while pos < end:
+        skipped = _skip_rust_non_code(text, pos, end)
+        if skipped is not None:
+            pos = skipped
+            continue
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return pos
+        pos += 1
+    return None
+
+
+def find_fn_body_braces(text: str, fn_start: int, fn_end: int) -> tuple[int, int] | None:
+    limit = min(fn_end, len(text))
+    pos, paren_depth, bracket_depth = fn_start, 0, 0
+    while pos < limit:
+        skipped = _skip_rust_non_code(text, pos, limit)
+        if skipped is not None:
+            pos = skipped
+            continue
+        ch = text[pos]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif ch == "{" and paren_depth == 0 and bracket_depth == 0:
+            header = text[fn_start:pos]
+            if re.search(r"\bconst\s+fn\b", header):
+                return None
+            close = find_matching_brace(text, pos, limit)
+            if close is None or text[close + 1 : limit].strip():
+                return None
+            return pos, close
+        pos += 1
+    return None
+
+
+def _mutant_offsets(
+    starts: list[int],
+    text_len: int,
+    mutant: dict[str, Any],
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    fn_meta = mutant.get("function")
+    span = mutant.get("span")
+    if not isinstance(fn_meta, dict) or not isinstance(span, dict):
+        return None
+    fn_span = fn_meta.get("span")
+    if not isinstance(fn_span, dict):
+        return None
+    f_start = line_col_to_offset(starts, text_len, fn_span["start"]["line"], fn_span["start"]["column"])
+    f_end = line_col_to_offset(starts, text_len, fn_span["end"]["line"], fn_span["end"]["column"])
+    m_start = line_col_to_offset(starts, text_len, span["start"]["line"], span["start"]["column"])
+    m_end = line_col_to_offset(starts, text_len, span["end"]["line"], span["end"]["column"])
+    if None in (f_start, f_end, m_start, m_end):
+        return None
+    return (f_start, f_end), (m_start, m_end)
+
+
+def detect_crate_root(crate_dir: Path, rel_sut: str | None = None) -> tuple[Path, str] | None:
+    """Return (crate_root_dir, helper_rel_path) for the crate owning rel_sut."""
+    search_dirs: list[Path] = []
+    if rel_sut:
+        cur = (crate_dir / rel_sut).resolve().parent
+        root_res = crate_dir.resolve()
+        while cur == root_res or root_res in cur.parents:
+            search_dirs.append(cur)
+            if cur == root_res:
+                break
+            cur = cur.parent
+    else:
+        search_dirs.append(crate_dir.resolve())
+
+    for cand in search_dirs:
+        if (cand / "Cargo.toml").is_file():
+            if (cand / "src" / "lib.rs").is_file():
+                rel = str((cand / "src" / "lib.rs").relative_to(crate_dir.resolve())).replace("\\", "/")
+                return cand, rel
+            if (cand / "src" / "main.rs").is_file():
+                rel = str((cand / "src" / "main.rs").relative_to(crate_dir.resolve())).replace("\\", "/")
+                return cand, rel
+    return None
+
+
+def filter_covered_mutants(
+    mutants: list[dict[str, Any]],
+    covered_lines: dict[str, set[int]],
+    sut_file: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep only mutants on llvm-cov covered lines; return (kept, filtered_count)."""
+    norm_sut = sut_file.replace("\\", "/")
+    kept: list[dict[str, Any]] = []
+    filtered = 0
+    for m in mutants:
+        mfile = str(m.get("file", "")).replace("\\", "/")
+        if norm_sut and mfile != norm_sut:
+            # Handle workspace relative paths where cargo-mutants omits or prefixes subcrate
+            if not mfile.endswith(norm_sut) and not norm_sut.endswith(mfile):
+                filtered += 1
+                continue
+        line = ((m.get("span") or {}).get("start") or {}).get("line")
+        cov = covered_lines.get(mfile) or covered_lines.get(norm_sut) or set()
+        if line is None or line not in cov:
+            filtered += 1
+            continue
+        kept.append(m)
+    return kept, filtered
+
+
+def _render_match_block(
+    orig_body: str,
+    body_offset: int,
+    entries: list[tuple[int, int, int, dict[str, Any]]],
+    start_line: int,
+) -> tuple[str, list[ArmRange], int]:
+    lines_out: list[str] = [f"\n{SCHEMATA_ALLOW}\nmatch crate::{HELPER_FN_NAME}() {{\n"]
+    cur_line = start_line + lines_out[0].count("\n")
+    ranges: list[ArmRange] = []
+    for slot, m_start, m_end, mutant in entries:
+        rel_s, rel_e = m_start - body_offset, m_end - body_offset
+        mutated = orig_body[:rel_s] + str(mutant["replacement"]) + orig_body[rel_e:]
+        arm_head = f"{slot} => {{\n"
+        arm_tail = "\n}\n"
+        arm_text = arm_head + mutated + arm_tail
+        end_line = cur_line + arm_text.count("\n")
+        ranges.append(ArmRange(slot=slot, start_line=cur_line, end_line=end_line, mutant=mutant))
+        lines_out.append(arm_text)
+        cur_line = end_line
+    lines_out.append(f"_ => {{\n{orig_body}\n}}\n}}\n")
+    cur_line += lines_out[-1].count("\n")
+    return "".join(lines_out), ranges, cur_line
+
+
+def render_instrumented_file(
+    orig_text: str,
+    chunk_mutants: list[dict[str, Any]],
+    *,
+    inject_helper: bool = False,
+) -> tuple[str, list[ArmRange], list[dict[str, Any]]]:
+    """Render schemata-instrumented Rust source; return (src, arm_ranges, ineligible)."""
+    starts = line_starts(orig_text)
+    grouped: dict[tuple[int, int], list[tuple[int, int, int, dict[str, Any]]]] = {}
+    ineligible: list[dict[str, Any]] = []
+    for mutant in chunk_mutants:
+        offsets = _mutant_offsets(starts, len(orig_text), mutant)
+        if offsets is None:
+            ineligible.append(mutant)
+            continue
+        (f_start, f_end), (m_start, m_end) = offsets
+        body = find_fn_body_braces(orig_text, f_start, f_end)
+        if body is None or m_start <= body[0] or m_end > body[1]:
+            ineligible.append(mutant)
+            continue
+        grouped.setdefault(body, []).append((0, m_start, m_end, mutant))
+
+    replacements = sorted(grouped.items(), key=lambda kv: kv[0][0])
+    pieces: list[str] = []
+    cursor = 0
+    arm_ranges: list[ArmRange] = []
+    current_line = 1
+    next_slot = 1
+    for (open_brace, close_brace), raw_entries in replacements:
+        entries: list[tuple[int, int, int, dict[str, Any]]] = []
+        for _, m_start, m_end, mutant in raw_entries:
+            entries.append((next_slot, m_start, m_end, mutant))
+            next_slot += 1
+        prefix = orig_text[cursor : open_brace + 1]
+        pieces.append(prefix)
+        current_line += prefix.count("\n")
+        orig_body = orig_text[open_brace + 1 : close_brace]
+        block, new_ranges, current_line = _render_match_block(orig_body, open_brace + 1, entries, current_line)
+        pieces.append(block)
+        arm_ranges.extend(new_ranges)
+        cursor = close_brace
+    pieces.append(orig_text[cursor:])
+    result = "".join(pieces)
+    if inject_helper and f"fn {HELPER_FN_NAME}" not in result:
+        result = result + HELPER_RUST
+    return result, arm_ranges, ineligible
+
+
+def _error_slots_for_spans(
+    spans: list[dict[str, Any]],
+    norm_target: str,
+    arm_ranges: list[ArmRange],
+) -> set[int]:
+    slots: set[int] = set()
+    for span in spans:
+        fname = str(span.get("file_name") or "").replace("\\", "/")
+        if not (fname.endswith(norm_target) or norm_target.endswith(fname)):
+            continue
+        err_line = int(span.get("line_start") or 0)
+        for arm in arm_ranges:
+            if arm.start_line <= err_line <= arm.end_line:
+                slots.add(arm.slot)
+                break
+    return slots
+
+
+def parse_compiler_json(
+    stdout: str,
+    target_rel: str,
+    arm_ranges: list[ArmRange],
+) -> tuple[list[str], set[int], bool]:
+    """Parse cargo --message-format=json output into (test_executables, failed_slots, unmapped_err)."""
+    executables: list[str] = []
+    failed_slots: set[int] = set()
+    unmapped_error = False
+    norm_target = target_rel.replace("\\", "/")
+    for line in stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        reason = msg.get("reason")
+        if reason == "compiler-artifact" and msg.get("executable") and (msg.get("profile") or {}).get("test"):
+            exe = str(msg["executable"])
+            if exe not in executables:
+                executables.append(exe)
+        elif reason == "compiler-message":
+            inner = msg.get("message") or {}
+            if inner.get("level") != "error":
+                continue
+            matched = _error_slots_for_spans(inner.get("spans") or [], norm_target, arm_ranges)
+            if matched:
+                failed_slots.update(matched)
+            else:
+                unmapped_error = True
+    return executables, failed_slots, unmapped_error
+
+
+def _mutant_key(mutant: dict[str, Any]) -> tuple[Any, ...]:
+    span = mutant.get("span") or {}
+    st = span.get("start") or {}
+    en = span.get("end") or {}
+    return (
+        mutant.get("file", ""),
+        st.get("line"),
+        st.get("column"),
+        en.get("line"),
+        en.get("column"),
+        mutant.get("replacement", ""),
+    )
+
+
+def build_rust_env(build_jobs: int = 2) -> dict[str, str]:
+    env = dict(os.environ)
+    env["CARGO_BUILD_JOBS"] = str(build_jobs)
+    env["CARGO_INCREMENTAL"] = "1"
+    rf = env.get("RUSTFLAGS", "").strip()
+    if "debuginfo=" not in rf:
+        env["RUSTFLAGS"] = f"{rf} -C debuginfo=0".strip()
+    return env
+
+
+def _docker_prefix(
+    repo_dir: Path,
+    *,
+    build_jobs: int,
+    docker_image: str,
+    extra_mounts: list[tuple[Path, str, bool]] | None = None,
+    entrypoint: str = "/usr/bin/timeout",
+) -> list[str]:
+    cargo_home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
+    rustup_home = Path(os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")))
+    repo_res = repo_dir.resolve()
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:exec,mode=1777",
+        "--memory",
+        "2048m",
+        "--memory-swap",
+        "2048m",
+        "--pids-limit",
+        "512",
+        "--cpus",
+        "2",
+        "-u",
+        f"{os.getuid()}:{os.getgid()}",
+        "-w",
+        str(repo_res),
+        "--entrypoint",
+        entrypoint,
+        "-v",
+        "/usr:/usr:ro",
+        "-v",
+        "/lib:/lib:ro",
+        "-v",
+        "/etc/alternatives:/etc/alternatives:ro",
+        "-v",
+        "/etc/ld.so.cache:/etc/ld.so.cache:ro",
+        "-v",
+        f"{cargo_home}:/opt/cargo:ro",
+        "-v",
+        f"{rustup_home}:/opt/rustup:ro",
+        "-v",
+        f"{repo_res}:{repo_res}",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "CARGO_HOME=/opt/cargo",
+        "-e",
+        "RUSTUP_HOME=/opt/rustup",
+        "-e",
+        "CARGO_NET_OFFLINE=true",
+        "-e",
+        "CARGO_INCREMENTAL=1",
+        "-e",
+        "RUSTFLAGS=-C debuginfo=0",
+        "-e",
+        f"CARGO_BUILD_JOBS={build_jobs}",
+        "-e",
+        "PATH=/opt/cargo/bin:/usr/bin:/bin",
+    ]
+    for host_p, cont_p, ro in extra_mounts or []:
+        cmd += ["-v", f"{host_p.resolve()}:{cont_p}{':ro' if ro else ''}"]
+    cmd.append(docker_image)
+    return cmd
+
+
+def _run_cargo(
+    argv: list[str],
+    repo_dir: Path,
+    *,
+    build_jobs: int = 2,
+    timeout_sec: int = 300,
+    sandbox_docker: bool = False,
+    docker_image: str = "postgres:17",
+) -> subprocess.CompletedProcess[str]:
+    if not sandbox_docker:
+        return subprocess.run(
+            argv,
+            cwd=repo_dir,
+            env=build_rust_env(build_jobs),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+    cmd = _docker_prefix(repo_dir, build_jobs=build_jobs, docker_image=docker_image)
+    cmd += ["-k", "5", str(timeout_sec), *argv]
+    return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec + 30)
+
+
+def _select_test_binary(
+    executables: list[str],
+    test_selector: str,
+    repo_dir: Path,
+    *,
+    build_jobs: int,
+    sandbox_docker: bool,
+    docker_image: str,
+) -> str | None:
+    if not executables:
+        return None
+    for exe in executables:
+        p = _run_cargo(
+            [exe, "--list", "--exact", test_selector],
+            repo_dir,
+            build_jobs=build_jobs,
+            timeout_sec=30,
+            sandbox_docker=sandbox_docker,
+            docker_image=docker_image,
+        )
+        if p.returncode == 0 and f"{test_selector}: test" in p.stdout:
+            return exe
+    return executables[0]
+
+
+def classify_rust_log(returncode: int, output: str, is_del: bool, timed_out: bool) -> tuple[str, str | None]:
+    if returncode == 0 and not timed_out:
+        return "MissedMutant", None
+    if timed_out:
+        return "Timeout", "C"
+    if is_del:
+        return "CaughtMutant", "C"
+    if _RUST_ASSERT_LOG_RE.search(output):
+        return "CaughtMutant", "A"
+    return "CaughtMutant", "C"
+
+
+def _run_slots_batch(
+    test_bin: str,
+    arms: list[ArmRange],
+    test_selector: str,
+    repo_dir: Path,
+    *,
+    per_mutant_timeout: int = 30,
+    build_jobs: int = 2,
+    sandbox_docker: bool = False,
+    docker_image: str = "postgres:17",
+) -> list[SchemataOutcome]:
+    """Run all schemata slots (plus slot 0 baseline) in a single container/loop."""
+    slots = [0] + [a.slot for a in arms]
+    arm_by_slot = {a.slot: a for a in arms}
+    outcomes: list[SchemataOutcome] = []
+
+    with tempfile.TemporaryDirectory(prefix="rsbatch_") as tmp:
+        tmp_path = Path(tmp)
+        script = tmp_path / "run_slots.sh"
+        slots_arg = " ".join(str(s) for s in slots)
+        out_dir_cont = "/rsout" if sandbox_docker else str(tmp_path)
+        script_body = (
+            "#!/bin/sh\n"
+            "set -u\n"
+            f'BIN="$1"\nSEL="$2"\nOUT="{out_dir_cont}"\nTO="$3"\nshift 3\n'
+            'for SLOT in "$@"; do\n'
+            f'  {MUTANT_ENV_VAR}="$SLOT" /usr/bin/timeout -k 3 "$TO" "$BIN" --exact "$SEL" --test-threads=1 >"$OUT/s_${{SLOT}}.log" 2>&1\n'
+            '  RC=$?\n'
+            '  printf "%s\\t%s\\n" "$SLOT" "$RC" >>"$OUT/results.tsv"\n'
+            "done\n"
+        )
+        script.write_text(script_body, encoding="utf-8")
+        os.chmod(script, 0o755)
+        batch_timeout = max(60, min(900, per_mutant_timeout * len(slots) + 30))
+        if sandbox_docker:
+            cmd = _docker_prefix(
+                repo_dir,
+                build_jobs=build_jobs,
+                docker_image=docker_image,
+                extra_mounts=[(tmp_path, "/rsout", False)],
+                entrypoint="/bin/sh",
+            )
+            cmd += ["/rsout/run_slots.sh", test_bin, test_selector, str(per_mutant_timeout), *[str(s) for s in slots]]
+            t0 = time.monotonic()
+            subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=batch_timeout)
+            elapsed = time.monotonic() - t0
+        else:
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                ["/bin/sh", str(script), test_bin, test_selector, str(per_mutant_timeout), *[str(s) for s in slots]],
+                cwd=repo_dir,
+                env=build_rust_env(build_jobs),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                proc.communicate(timeout=batch_timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate(timeout=5)
+            elapsed = time.monotonic() - t0
+
+        rc_map: dict[int, int] = {}
+        tsv = tmp_path / "results.tsv"
+        if tsv.is_file():
+            for line in tsv.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split("\t")
+                if len(parts) == 2:
+                    try:
+                        rc_map[int(parts[0])] = int(parts[1])
+                    except ValueError:
+                        continue
+
+        per_dt = round(elapsed / max(1, len(slots)), 4)
+        for arm in arms:
+            rc = rc_map.get(arm.slot)
+            log_file = tmp_path / f"s_{arm.slot}.log"
+            log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+            if rc is None:
+                outcomes.append(SchemataOutcome(arm.mutant, "Unviable", None, per_dt))
+                continue
+            timed_out = rc in (124, 137)
+            genre = str(arm.mutant.get("genre") or "")
+            repl = str(arm.mutant.get("replacement") or "").strip()
+            is_del = genre == "FnValue" and repl == "()"
+            summ, kind = classify_rust_log(rc, log_txt, is_del, timed_out)
+            outcomes.append(SchemataOutcome(arm.mutant, summ, kind, per_dt))
+    return outcomes
+
+
+def run_schemata_for_test(
+    repo_dir: Path,
+    sut_file: str,
+    test_selector: str,
+    covered_lines: dict[str, set[int]],
+    listed_mutants: list[dict[str, Any]],
+    *,
+    build_jobs: int = 2,
+    per_mutant_timeout: int = 30,
+    compile_timeout: int = 300,
+    sandbox_docker: bool = False,
+    docker_image: str = "postgres:17",
+    max_arms: int = DEFAULT_MAX_ARMS_PER_CHUNK,
+) -> tuple[bool, list[SchemataOutcome], int, str]:
+    """Run single-compile schemata for one Rust test.
+
+    Returns (schemata_ok, outcomes, filtered_uncovered, note).
+    If schemata_ok is False, callers should fall back to `cargo mutants --in-place`.
+    """
+    kept, filtered = filter_covered_mutants(listed_mutants, covered_lines, sut_file)
+    if not kept:
+        return True, [], filtered, "no_covered_mutants"
+
+    kept = kept[:max_arms]
+    root_info = detect_crate_root(repo_dir, sut_file)
+    if root_info is None:
+        return False, [], filtered, "no_crate_root"
+    _crate_root, helper_rel = root_info
+    sut_path = repo_dir / sut_file
+    helper_path = repo_dir / helper_rel
+    if not sut_path.is_file() or not helper_path.is_file():
+        return False, [], filtered, "missing_source_file"
+
+    orig_sut = sut_path.read_bytes()
+    orig_helper = helper_path.read_bytes()
+    orig_sut_text = orig_sut.decode("utf-8", errors="replace")
+    orig_helper_text = orig_helper.decode("utf-8", errors="replace")
+    inject_here = sut_file.replace("\\", "/") == helper_rel.replace("\\", "/")
+
+    active = list(kept)
+    pruned_outcomes: list[SchemataOutcome] = []
+    try:
+        if not inject_here and HELPER_FN_NAME not in orig_helper_text:
+            helper_path.write_text(orig_helper_text + HELPER_RUST, encoding="utf-8")
+
+        executables: list[str] = []
+        arm_ranges: list[ArmRange] = []
+        compiled_ok = False
+        for _ in range(MAX_COMPILE_PRUNE_ROUNDS):
+            if not active:
+                break
+            rendered, arm_ranges, ineligible = render_instrumented_file(
+                orig_sut_text,
+                active,
+                inject_helper=inject_here,
+            )
+            if ineligible:
+                inelig_keys = {_mutant_key(m) for m in ineligible}
+                pruned_outcomes.extend(SchemataOutcome(m, "Unviable", None, 0.0) for m in ineligible)
+                active = [m for m in active if _mutant_key(m) not in inelig_keys]
+            if not arm_ranges:
+                break
+            sut_path.write_text(rendered, encoding="utf-8")
+            cmd = ["cargo", "test", "--no-run", "--message-format=json"]
+            if helper_rel.endswith("src/lib.rs") and "::" in test_selector:
+                cmd.insert(2, "--lib")
+            proc = _run_cargo(
+                cmd,
+                repo_dir,
+                build_jobs=build_jobs,
+                timeout_sec=compile_timeout,
+                sandbox_docker=sandbox_docker,
+                docker_image=docker_image,
+            )
+            executables, failed_slots, unmapped_error = parse_compiler_json(proc.stdout, sut_file, arm_ranges)
+            if proc.returncode == 0 and executables:
+                compiled_ok = True
+                break
+            if failed_slots and not unmapped_error:
+                dropped_keys = {_mutant_key(arm.mutant) for arm in arm_ranges if arm.slot in failed_slots}
+                for arm in arm_ranges:
+                    if arm.slot in failed_slots:
+                        pruned_outcomes.append(SchemataOutcome(arm.mutant, "Unviable", None, 0.0))
+                active = [m for m in active if _mutant_key(m) not in dropped_keys]
+                continue
+            return False, [], filtered, "schemata_compile_error_unmapped"
+
+        if not compiled_ok or not arm_ranges:
+            return True, pruned_outcomes, filtered, "all_arms_unviable"
+
+        test_bin = _select_test_binary(
+            executables,
+            test_selector,
+            repo_dir,
+            build_jobs=build_jobs,
+            sandbox_docker=sandbox_docker,
+            docker_image=docker_image,
+        )
+        if not test_bin:
+            return False, [], filtered, "no_test_binary"
+
+        slot_outcomes = _run_slots_batch(
+            test_bin,
+            arm_ranges,
+            test_selector,
+            repo_dir,
+            per_mutant_timeout=per_mutant_timeout,
+            build_jobs=build_jobs,
+            sandbox_docker=sandbox_docker,
+            docker_image=docker_image,
+        )
+        return True, pruned_outcomes + slot_outcomes, filtered, "ok"
+    finally:
+        sut_path.write_bytes(orig_sut)
+        if not inject_here:
+            helper_path.write_bytes(orig_helper)
