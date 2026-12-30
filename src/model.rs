@@ -19,6 +19,7 @@ struct ModelResult {
     test_id: String,
     defect_probability: f64,
     category: String,
+    tier: String,
 }
 
 #[derive(Clone, Debug)]
@@ -27,12 +28,17 @@ pub struct ModelFinding {
     pub test_id: String,
     pub defect_probability: f64,
     pub category: String,
+    pub tier: String,
 }
 
 pub fn evaluate(url: &str, records: &[DumpRecord]) -> Result<Vec<ModelFinding>, ToolError> {
+    evaluate_with_timeout(url, records, Duration::from_secs(30))
+}
+
+pub fn evaluate_with_timeout(url: &str, records: &[DumpRecord], timeout: Duration) -> Result<Vec<ModelFinding>, ToolError> {
     let mut out = Vec::new();
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(timeout))
         .build();
     let agent: ureq::Agent = config.into();
     for chunk in records.chunks(32) {
@@ -53,11 +59,15 @@ pub fn evaluate(url: &str, records: &[DumpRecord]) -> Result<Vec<ModelFinding>, 
             if r.file_path.is_empty() || r.test_id.is_empty() {
                 return Err(ToolError("model response schema error: empty file_path or test_id".into()));
             }
+            if !matches!(r.tier.as_str(), "ok" | "audit" | "block") {
+                return Err(ToolError(format!("model response schema error: unknown tier {}", r.tier)));
+            }
             out.push(ModelFinding {
                 file_path: r.file_path,
                 test_id: r.test_id,
                 defect_probability: r.defect_probability,
                 category: r.category,
+                tier: r.tier,
             });
         }
     }
@@ -141,7 +151,8 @@ mod tests {
                         "file_path": fp,
                         "test_id": id,
                         "defect_probability": prob,
-                        "category": "suspicious"
+                        "category": "suspicious",
+                        "tier": if id == "test_0" { "audit" } else { "ok" }
                     }));
                 }
                 let body = serde_json::to_string(&serde_json::json!({"results": results})).unwrap();
@@ -162,6 +173,55 @@ mod tests {
         assert_eq!(high.len(), 1);
         assert_eq!(high[0].test_id, "test_0");
         assert_eq!(high[0].category, "suspicious");
+        assert_eq!(high[0].tier, "audit");
+        assert_eq!(findings[1].tier, "ok");
+    }
+
+    fn one_response_server(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = handle_request(&mut stream);
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{}/v1/score", addr), handle)
+    }
+
+    #[test]
+    fn model_endpoint_unknown_tier_is_schema_error() {
+        let (url, handle) = one_response_server(
+            r#"{"results":[{"file_path":"tests/test_0.py","test_id":"test_0","defect_probability":0.5,"category":"x","tier":"warn"}]}"#.into());
+        let err = evaluate(&url, &[rec(0)]);
+        handle.join().unwrap();
+        assert!(err.is_err());
+        assert!(err.unwrap_err().0.contains("unknown tier"));
+    }
+
+    #[test]
+    fn model_endpoint_missing_test_id_is_schema_error() {
+        let (url, handle) = one_response_server(
+            r#"{"results":[{"file_path":"tests/test_0.py","defect_probability":0.5,"category":"x","tier":"audit"}]}"#.into());
+        let err = evaluate(&url, &[rec(0)]);
+        handle.join().unwrap();
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn model_endpoint_timeout_is_returned() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = handle_request(&mut stream);
+            std::thread::sleep(Duration::from_millis(400));
+            drop(stream);
+        });
+        let err = evaluate_with_timeout(&format!("http://{}/v1/score", addr), &[rec(0)], Duration::from_millis(80));
+        handle.join().unwrap();
+        assert!(err.is_err());
     }
 
     #[test]

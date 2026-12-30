@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use test_audit::discover::discover;
 use test_audit::dump;
+use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding};
 use test_audit::rules::*;
 use rayon::prelude::*;
 
@@ -32,7 +33,7 @@ fn usage_error(msg: &str) -> ! {
 
 fn parse_args() -> Args {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = Args { root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), baseline: ".test-audit-baseline.json".into(), model_threshold: 0.9, ..Default::default() };
+    let mut args = Args { root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), baseline: ".test-audit-baseline.json".into(), model_threshold: 0.0, ..Default::default() };
     let mut i = 0;
     while i < raw.len() {
         let a = &raw[i];
@@ -266,7 +267,7 @@ struct Failure {
     line: Option<usize>,
 }
 
-fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_items_applies: bool) -> Result<i32, ToolError> {
+fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_items_applies: bool, model_endpoint: Option<&str>) -> Result<i32, ToolError> {
     let scoped = paths.is_some();
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p) && root.join(p).is_file()).cloned().collect()
@@ -313,9 +314,30 @@ fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_
             line: None,
         }];
     }
+    let mut audit: Vec<ModelFinding> = Vec::new();
+    if let Some(url) = model_endpoint {
+        for f in model_findings_for(root, &candidates, url)? {
+            match f.tier.as_str() {
+                "block" => failures.push(Failure {
+                    path: f.file_path.clone(),
+                    message: format!("model tier block: {} (test {}, probability {:.3})", f.category, f.test_id, f.defect_probability),
+                    remedy: "inspect the named test".into(),
+                    line: None,
+                }),
+                "audit" => audit.push(f),
+                _ => {}
+            }
+        }
+    }
     for f in &failures {
         let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
         println!("FAIL {} - {} {}\nRemedy: {}", CHECK, location, f.message, f.remedy);
+    }
+    for f in &audit {
+        println!("WARN {} {} [model-audit] probability {:.3} {}", f.file_path, f.test_id, f.defect_probability, f.category);
+    }
+    if model_endpoint.is_some() {
+        println!("{}: {} model audit warning(s)", CHECK, audit.len());
     }
     println!("{}: scanned {} tests in {} files, violations {}", CHECK, tests, scanned, failures.len());
     Ok(if failures.is_empty() { 0 } else { 1 })
@@ -403,8 +425,8 @@ fn run() -> i32 {
         }
     };
     let baseline_path = root.join(&args.baseline);
-    if args.model_endpoint.is_some() && (args.check || args.update_baseline) {
-        usage_error("--model-endpoint cannot be combined with --check or --update-baseline");
+    if args.model_endpoint.is_some() && args.update_baseline {
+        usage_error("--model-endpoint cannot be combined with --update-baseline");
     }
     if args.dump_pairs && (args.check || args.update_baseline) {
         usage_error("--dump-pairs cannot be combined with --check or --update-baseline");
@@ -423,7 +445,7 @@ fn run() -> i32 {
             report_mode(&root, expanded.as_deref(), args.json)
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg)
+        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg, args.model_endpoint.as_deref())
     };
     match result {
         Ok(code) => code,
@@ -452,6 +474,16 @@ fn dump_mode(root: &Path, repo_id: Option<&str>, files: Option<&[String]>) -> Re
     Ok(0)
 }
 
+fn model_findings_for(root: &Path, candidates: &[String], url: &str) -> Result<Vec<ModelFinding>, ToolError> {
+    let rid = default_repo_id(root);
+    let records = dump::build_records(root, &rid)?;
+    let candidate_set: std::collections::HashSet<&str> = candidates.iter().map(|s| s.as_str()).collect();
+    let eligible: Vec<dump::DumpRecord> = records.into_iter().filter(|r| {
+        candidate_set.contains(r.file_path.as_str()) && r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule))
+    }).collect();
+    evaluate_model_endpoint(url, &eligible)
+}
+
 fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, url: &str, threshold: f64) -> Result<i32, ToolError> {
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p)).cloned().collect()
@@ -459,26 +491,14 @@ fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, u
         discover(root)?
     };
     let (mut found, tests) = scan_paths(root, &candidates)?;
-    let rid = default_repo_id(root);
-    let records = dump::build_records(root, &rid)?;
-    let candidate_set: Option<std::collections::HashSet<&str>> = if paths.is_some() {
-        Some(candidates.iter().map(|s| s.as_str()).collect())
-    } else {
-        None
-    };
-    let eligible: Vec<dump::DumpRecord> = records.into_iter().filter(|r| {
-        if let Some(set) = &candidate_set {
-            if !set.contains(r.file_path.as_str()) { return false; }
-        }
-        r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule))
-    }).collect();
+    let results = model_findings_for(root, &candidates, url)?;
+    let records = dump::build_records(root, &default_repo_id(root))?;
     let mut span_by_test: HashMap<(String, String), usize> = HashMap::new();
-    for r in &eligible {
+    for r in &records {
         span_by_test.insert((r.file_path.clone(), r.test_id.clone()), r.span[0]);
     }
-    let results = test_audit::model::evaluate(url, &eligible)?;
     for r in results {
-        if r.defect_probability >= threshold {
+        if r.tier != "ok" && r.defect_probability >= threshold {
             let line = *span_by_test.get(&(r.file_path.clone(), r.test_id.clone())).unwrap_or(&1);
             found.push(Finding {
                 path: r.file_path,
@@ -486,7 +506,7 @@ fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, u
                 line,
                 rule: "model-defect".into(),
                 hint: hint_for("model-defect").to_string(),
-                category: Some(r.category),
+                category: Some(format!("model-{}", r.tier)),
             });
         }
     }
