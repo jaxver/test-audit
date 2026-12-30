@@ -1,8 +1,9 @@
 #![allow(clippy::all)]
 
 use super::{
-    collect_node_ranges, named_noncomment, slice_without, sut_fields, module_fields,
-    DumpRecord, StaticSignals, SutEntry,
+    cap_callees, collect_node_ranges, extract_callee_tokens, is_thin_wrapper, module_fields,
+    named_noncomment, slice_without, sut_fields, taint::compute_taint_signals, DumpRecord,
+    StaticSignals, SutEntry,
 };
 use crate::pyast::*;
 use crate::pyparse::{ast_from_tree, parse_python_tree};
@@ -1035,11 +1036,58 @@ pub(super) fn collect_records(
             let scopes = helper_collector.call_scopes(&sf, &fn_node, owner.as_ref());
             let resolved_ids = py_call_analysis(root, &scopes, &py_index);
             let (resolved_sut, sut_counts) = build_sut_entries(&py_index, &resolved_ids);
+            let mut raw_callees: Vec<SutEntry> = Vec::new();
+            for entry in &resolved_sut {
+                if !is_thin_wrapper(&entry.code) {
+                    continue;
+                }
+                let Some(ms) = py_index.modules.get(&entry.path) else { continue };
+                let owner_cls = entry.symbol.split_once('.').map(|(c, _)| c);
+                for tok in extract_callee_tokens(&entry.code) {
+                    if entry.symbol == tok || entry.symbol.ends_with(&format!(".{tok}")) {
+                        continue;
+                    }
+                    let mut hit_id: Option<usize> = None;
+                    if let Some(cls) = owner_cls {
+                        hit_id = ms.classes.get(cls).and_then(|c| c.methods.get(&tok).copied());
+                    }
+                    if hit_id.is_none() {
+                        hit_id = ms.top.get(&tok).copied();
+                    }
+                    if hit_id.is_none() {
+                        if let Some(target) = ms.imports.get(&tok) {
+                            hit_id = py_index.resolve_dotted(root, &entry.path, target).into_iter().next();
+                        }
+                    }
+                    if let Some(cid) = hit_id {
+                        let sym = &py_index.symbols[cid];
+                        if !sym.is_class && !is_non_production_py(&sym.path) {
+                            raw_callees.push(SutEntry {
+                                path: sym.path.clone(),
+                                symbol: sym.symbol.clone(),
+                                code: sym.code.clone(),
+                                line_span: sym.line_span,
+                            });
+                        }
+                    }
+                }
+            }
+            let resolved_sut_callees = cap_callees(&resolved_sut, raw_callees);
             let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, path);
             let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
             let rules = rules_by_test.get(&test_id).cloned().unwrap_or_default();
             let signals = simple_signals_python(&fn_node, &helper_nodes.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), rules);
+            let taint_signals = compute_taint_signals(
+                "python",
+                &normalized,
+                &helper_sources,
+                &resolved_sut,
+                &resolved_sut_callees,
+                sut_file_path.as_deref(),
+                &signals,
+            );
             records.push(DumpRecord {
+                schema_version: 2,
                 repo_id: repo_id.to_string(),
                 test_selector: format!("{}::{}", path, test_id),
                 test_id,
@@ -1049,12 +1097,14 @@ pub(super) fn collect_records(
                 test_code_normalized: normalized,
                 inlined_helpers: helper_sources,
                 resolved_sut,
+                resolved_sut_callees,
                 module_ids,
                 module_id,
                 module_resolved,
                 sut_file_path,
                 sut_line_span,
                 static_signals: signals,
+                taint_signals,
             });
         }
     }

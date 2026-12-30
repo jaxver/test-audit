@@ -1,9 +1,9 @@
 #![warn(clippy::all)]
 
 use super::{
-    collect_node_ranges, is_skipped_build_dir, line_span, module_fields, named_noncomment,
-    node_text, read_utf8_strip_bom, slice_without, sut_fields, walk_tree_nodes, DumpRecord,
-    StaticSignals, SutEntry,
+    cap_callees, collect_node_ranges, extract_callee_tokens, is_skipped_build_dir, is_thin_wrapper,
+    line_span, module_fields, named_noncomment, node_text, read_utf8_strip_bom, slice_without,
+    sut_fields, taint::compute_taint_signals, walk_tree_nodes, DumpRecord, StaticSignals, SutEntry,
 };
 use crate::rules::ToolError;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,6 +35,21 @@ fn is_ts_ext(path: &str) -> bool {
 
 fn is_ts_source(path: &str) -> bool {
     is_ts_ext(path) && !is_skipped_build_dir(path, SKIP_DIRS)
+}
+
+fn is_non_prod_ts(path: &str) -> bool {
+    if is_ts_test_file(path) {
+        return true;
+    }
+    let lower = path.to_lowercase();
+    lower.contains("/__mocks__/")
+        || lower.starts_with("__mocks__/")
+        || lower.contains("/fixtures/")
+        || lower.starts_with("fixtures/")
+        || lower.contains(".mock.")
+        || lower.contains(".fixture.")
+        || lower.contains(".fixtures.")
+        || lower.ends_with(".d.ts")
 }
 
 fn is_ts_test_file(path: &str) -> bool {
@@ -118,7 +133,10 @@ fn classify_bdd_callee(func: Node, src: &str) -> Option<(&'static str, Option<St
                 "describe" | "context" | "suite" => "describe",
                 _ => return None,
             };
-            if matches!(prop, "only" | "skip" | "concurrent" | "todo" | "fails") {
+            if matches!(prop, "skip" | "todo") {
+                return None;
+            }
+            if matches!(prop, "only" | "concurrent" | "fails") {
                 Some((kind, None))
             } else {
                 None
@@ -283,45 +301,166 @@ fn normalize_rel_path(base_dir: &str, spec: &str) -> String {
     parts.join("/")
 }
 
-fn resolve_ts_specifier(from_file: &str, spec: &str, prod_files: &HashSet<String>) -> Option<String> {
-    let stem = if spec.starts_with("./") || spec.starts_with("../") {
+fn strip_jsonc_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn load_tsconfig_paths(root: &Path) -> Vec<(String, Vec<String>)> {
+    let mut rules: Vec<(String, Vec<String>)> = Vec::new();
+    for cfg in ["tsconfig.json", "tsconfig.base.json"] {
+        let full = root.join(cfg);
+        let Ok(raw) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        let cleaned = strip_jsonc_comments(&raw);
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+            continue;
+        };
+        let Some(co) = val.get("compilerOptions") else {
+            continue;
+        };
+        let base_url = co
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".")
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        if let Some(paths) = co.get("paths").and_then(|v| v.as_object()) {
+            for (pat, targets) in paths {
+                let Some(arr) = targets.as_array() else { continue };
+                let tlist: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|t| {
+                        let clean = t.trim_start_matches("./");
+                        if base_url.is_empty() || base_url == "." {
+                            clean.to_string()
+                        } else {
+                            format!("{base_url}/{clean}")
+                        }
+                    })
+                    .collect();
+                if !tlist.is_empty() {
+                    rules.push((pat.clone(), tlist));
+                }
+            }
+        }
+    }
+    rules
+}
+
+fn resolve_ts_specifier(
+    from_file: &str,
+    spec: &str,
+    prod_files: &HashSet<String>,
+    ts_paths: &[(String, Vec<String>)],
+) -> Option<String> {
+    let try_stem = |stem: &str| -> Option<String> {
+        let stripped = stem
+            .strip_suffix(".js")
+            .or_else(|| stem.strip_suffix(".mjs"))
+            .or_else(|| stem.strip_suffix(".cjs"))
+            .or_else(|| stem.strip_suffix(".jsx"))
+            .unwrap_or(stem);
+        let candidates = [
+            stem.to_string(),
+            format!("{stripped}.ts"),
+            format!("{stripped}.tsx"),
+            format!("{stripped}.mts"),
+            format!("{stripped}.cts"),
+            format!("{stripped}/index.ts"),
+            format!("{stripped}/index.tsx"),
+        ];
+        for c in &candidates {
+            if prod_files.contains(c) {
+                return Some(c.clone());
+            }
+        }
+        None
+    };
+
+    if spec.starts_with("./") || spec.starts_with("../") {
         let dir = from_file.rsplit_once('/').map_or("", |(d, _)| d);
-        normalize_rel_path(dir, spec)
-    } else if let Some(rest) = spec.strip_prefix("@/") {
+        let stem = normalize_rel_path(dir, spec);
+        return try_stem(&stem);
+    }
+
+    for (pat, targets) in ts_paths {
+        if let Some(prefix) = pat.strip_suffix('*') {
+            if let Some(rest) = spec.strip_prefix(prefix) {
+                for tgt in targets {
+                    let mapped = tgt.replace('*', rest);
+                    let norm = normalize_rel_path("", &mapped);
+                    if let Some(hit) = try_stem(&norm) {
+                        return Some(hit);
+                    }
+                }
+            }
+        } else if pat == spec {
+            for tgt in targets {
+                let norm = normalize_rel_path("", tgt);
+                if let Some(hit) = try_stem(&norm) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+
+    let stem = if let Some(rest) = spec.strip_prefix("@/") {
         format!("src/{rest}")
     } else {
         let rest = spec.strip_prefix("~/")?;
         format!("src/{rest}")
     };
-
+    if let Some(hit) = try_stem(&stem) {
+        return Some(hit);
+    }
     let stripped = stem
         .strip_suffix(".js")
         .or_else(|| stem.strip_suffix(".mjs"))
         .or_else(|| stem.strip_suffix(".cjs"))
         .or_else(|| stem.strip_suffix(".jsx"))
         .unwrap_or(&stem);
-
-    let candidates = [
-        stem.clone(),
-        format!("{stripped}.ts"),
-        format!("{stripped}.tsx"),
-        format!("{stripped}.mts"),
-        format!("{stripped}.cts"),
-        format!("{stripped}/index.ts"),
-        format!("{stripped}/index.tsx"),
-    ];
-    for c in &candidates {
-        if prod_files.contains(c) {
-            return Some(c.clone());
-        }
-    }
-    // For monorepos where `@/` resolves relative to a subpackage `src/`
-    if spec.starts_with("@/") || spec.starts_with("~/") {
-        let suffix = format!("/{stem}");
-        for f in prod_files {
-            if f.contains(&suffix) || f.ends_with(&format!("/{stripped}.ts")) || f.ends_with(&format!("/{stripped}.tsx")) {
-                return Some(f.clone());
-            }
+    let suffix = format!("/{stem}");
+    for f in prod_files {
+        if f.contains(&suffix) || f.ends_with(&format!("/{stripped}.ts")) || f.ends_with(&format!("/{stripped}.tsx")) {
+            return Some(f.clone());
         }
     }
     None
@@ -340,6 +479,13 @@ struct TsProdIndex {
     file_top: HashMap<String, HashMap<String, usize>>,
     file_default: HashMap<String, usize>,
     file_methods: HashMap<(String, String), HashMap<String, usize>>,
+    /// (file, exported_name) -> (target_spec, orig_name)
+    file_reexports: HashMap<String, HashMap<String, (String, String)>>,
+    /// file -> Vec<target_spec> for `export * from '...'`
+    file_star_exports: HashMap<String, Vec<String>>,
+    /// file -> local_name -> (target_spec, member_opt)
+    file_imports: HashMap<String, HashMap<String, (String, Option<String>)>>,
+    ts_paths: Vec<(String, Vec<String>)>,
 }
 
 impl TsProdIndex {
@@ -350,9 +496,13 @@ impl TsProdIndex {
             file_top: HashMap::new(),
             file_default: HashMap::new(),
             file_methods: HashMap::new(),
+            file_reexports: HashMap::new(),
+            file_star_exports: HashMap::new(),
+            file_imports: HashMap::new(),
+            ts_paths: load_tsconfig_paths(root),
         };
         for path in all_files {
-            if !is_ts_source(path) || is_ts_test_file(path) {
+            if !is_ts_source(path) || is_non_prod_ts(path) {
                 continue;
             }
             let src = read_utf8_strip_bom(root, path)?;
@@ -361,23 +511,84 @@ impl TsProdIndex {
             };
             let comments = collect_node_ranges(tree.root_node(), "comment");
             idx.files.insert(path.clone());
+            let mut imps = HashMap::new();
+            for (loc, spec, mem) in ts_import_bindings(tree.root_node(), &src) {
+                imps.insert(loc, (spec, mem));
+            }
+            idx.file_imports.insert(path.clone(), imps);
             for child in named_noncomment(tree.root_node()) {
-                let (is_default, target) = if child.kind() == "export_statement" {
+                if child.kind() == "export_statement" {
+                    // Record barrel re-exports (`export { a, b as c } from './x'` and `export * from './y'`)
+                    if let Some(source_node) = child.child_by_field_name("source") {
+                        let spec = unquote(node_text(&source_node, &src));
+                        if !spec.is_empty() {
+                            let txt = node_text(&child, &src);
+                            if txt.trim_start().starts_with("export *") || txt.trim_start().starts_with("export type *") {
+                                idx.file_star_exports.entry(path.clone()).or_default().push(spec);
+                            } else {
+                                for sub in named_noncomment(child) {
+                                    if sub.kind() == "export_clause" {
+                                        for es in named_noncomment(sub) {
+                                            if es.kind() == "export_specifier" {
+                                                let orig = es.child_by_field_name("name").map(|n| node_text(&n, &src).trim().to_string());
+                                                let alias = es
+                                                    .child_by_field_name("alias")
+                                                    .map(|n| node_text(&n, &src).trim().to_string())
+                                                    .or_else(|| orig.clone());
+                                                if let (Some(o), Some(a)) = (orig, alias) {
+                                                    idx.file_reexports
+                                                        .entry(path.clone())
+                                                        .or_default()
+                                                        .insert(a, (spec.clone(), o));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let is_def = node_text(&child, &src).trim_start().starts_with("export default");
                     let decl = child
                         .child_by_field_name("declaration")
                         .or_else(|| child.child_by_field_name("value"));
                     match decl {
-                        Some(d) => (is_def, d),
+                        Some(d) => idx.index_decl(path, &src, &comments, d, is_def),
                         None => continue,
                     }
                 } else {
-                    (false, child)
-                };
-                idx.index_decl(path, &src, &comments, target, is_default);
+                    idx.index_decl(path, &src, &comments, child, false);
+                }
             }
         }
         Ok(idx)
+    }
+
+    fn resolve_export_symbol(&self, file: &str, member: &str, hops: usize) -> Option<usize> {
+        if hops > 3 {
+            return None;
+        }
+        if let Some(id) = self.file_top.get(file).and_then(|m| m.get(member)).copied() {
+            return Some(id);
+        }
+        if let Some((spec, orig)) = self.file_reexports.get(file).and_then(|m| m.get(member)) {
+            if let Some(target_file) = resolve_ts_specifier(file, spec, &self.files, &self.ts_paths) {
+                if let Some(id) = self.resolve_export_symbol(&target_file, orig, hops + 1) {
+                    return Some(id);
+                }
+            }
+        }
+        if let Some(stars) = self.file_star_exports.get(file) {
+            for spec in stars {
+                if let Some(target_file) = resolve_ts_specifier(file, spec, &self.files, &self.ts_paths) {
+                    if let Some(id) = self.resolve_export_symbol(&target_file, member, hops + 1) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn add_symbol(&mut self, path: &str, symbol: String, code: String, span: [usize; 2]) -> usize {
@@ -501,6 +712,16 @@ fn collect_file_top_mocks(root: Node, src: &str, comments: &[(usize, usize)]) ->
             "expression_statement" | "lexical_declaration" | "variable_statement"
         ) {
             continue;
+        }
+        // Never capture whole `describe(...)` / `it(...)` / `test(...)` suites as file-top setup
+        if child.kind() == "expression_statement" {
+            if let Some(call) = named_noncomment(child).into_iter().next().filter(|n| n.kind() == "call_expression") {
+                if let Some(func) = call.child_by_field_name("function") {
+                    if classify_bdd_callee(func, src).is_some() {
+                        continue;
+                    }
+                }
+            }
         }
         let code = strip_ts_comments(src, child.start_byte(), child.end_byte(), comments);
         if FILE_TOP_MOCK_MARKERS.iter().any(|m| code.contains(m)) {
@@ -812,8 +1033,8 @@ fn resolve_ts_binding_symbol(
             .file_default
             .get(file)
             .copied()
-            .or_else(|| idx.file_top.get(file).and_then(|m| m.get(local)).copied()),
-        Some(m) => idx.file_top.get(file).and_then(|top| top.get(m)).copied(),
+            .or_else(|| idx.resolve_export_symbol(file, local, 0)),
+        Some(m) => idx.resolve_export_symbol(file, m, 0),
         None => None,
     }
 }
@@ -916,6 +1137,15 @@ fn walk_ts_tests(
                             if !raw_title.is_empty() {
                                 next_stack.push(raw_title);
                             }
+                            let mut next_mocks = file_top_mocks.to_vec();
+                            for child in named_noncomment(body) {
+                                if child.kind() == "expression_statement" {
+                                    let txt = strip_ts_comments(src, child.start_byte(), child.end_byte(), comments);
+                                    if txt.contains("beforeEach(") || txt.contains("beforeAll(") {
+                                        next_mocks.push(txt);
+                                    }
+                                }
+                            }
                             for child in named_noncomment(body) {
                                 walk_ts_tests(
                                     child,
@@ -924,7 +1154,7 @@ fn walk_ts_tests(
                                     repo_id,
                                     comments,
                                     &next_stack,
-                                    file_top_mocks,
+                                    &next_mocks,
                                     local_helpers,
                                     bindings,
                                     idx,
@@ -968,12 +1198,74 @@ fn walk_ts_tests(
                         }
 
                         let (resolved_sut, sut_counts) = resolve_ts_test(&call_info, bindings, idx);
+                        let raw_test_txt = node_text(&node, src);
+                        let is_type_only = (raw_test_txt.contains("expectTypeOf(")
+                            || raw_test_txt.contains("expectTypeOf<")
+                            || raw_test_txt.contains("assertType(")
+                            || raw_test_txt.contains("assertType<"))
+                            && !raw_test_txt.contains("expect(")
+                            && !raw_test_txt.contains("assert(")
+                            && !raw_test_txt.contains("assert.")
+                            && resolved_sut.is_empty();
+                        if is_type_only {
+                            return;
+                        }
+                        let mut raw_callees: Vec<SutEntry> = Vec::new();
+                        for entry in &resolved_sut {
+                            if !is_thin_wrapper(&entry.code) {
+                                continue;
+                            }
+                            let owner_cls = entry.symbol.split_once('.').map(|(c, _)| c);
+                            for tok in extract_callee_tokens(&entry.code) {
+                                if entry.symbol == tok || entry.symbol.ends_with(&format!(".{tok}")) {
+                                    continue;
+                                }
+                                let mut hit_id: Option<usize> = None;
+                                if let Some(cls) = owner_cls {
+                                    hit_id = idx
+                                        .file_methods
+                                        .get(&(entry.path.clone(), cls.to_string()))
+                                        .and_then(|m| m.get(&tok).copied());
+                                }
+                                if hit_id.is_none() {
+                                    hit_id = idx.resolve_export_symbol(&entry.path, &tok, 0);
+                                }
+                                if hit_id.is_none() {
+                                    if let Some((spec, mem)) = idx.file_imports.get(&entry.path).and_then(|m| m.get(&tok)) {
+                                        if let Some(tfile) = resolve_ts_specifier(&entry.path, spec, &idx.files, &idx.ts_paths) {
+                                            let sym_name = mem.as_deref().unwrap_or(&tok);
+                                            hit_id = idx.resolve_export_symbol(&tfile, sym_name, 0);
+                                        }
+                                    }
+                                }
+                                if let Some(cid) = hit_id {
+                                    let sym = &idx.symbols[cid];
+                                    raw_callees.push(SutEntry {
+                                        path: sym.path.clone(),
+                                        symbol: sym.symbol.clone(),
+                                        code: sym.code.clone(),
+                                        line_span: sym.line_span,
+                                    });
+                                }
+                            }
+                        }
+                        let resolved_sut_callees = cap_callees(&resolved_sut, raw_callees);
                         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, path);
                         let (sut_file_path, sut_line_span) =
                             sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
                         let static_signals = count_ts_signals(node, file_top_mocks, &local_helper_codes, src);
+                        let taint_signals = compute_taint_signals(
+                            "typescript",
+                            &normalized,
+                            &inlined_helpers,
+                            &resolved_sut,
+                            &resolved_sut_callees,
+                            sut_file_path.as_deref(),
+                            &static_signals,
+                        );
 
                         out.push(DumpRecord {
+                            schema_version: 2,
                             repo_id: repo_id.to_string(),
                             test_id,
                             test_selector,
@@ -983,12 +1275,14 @@ fn walk_ts_tests(
                             test_code_normalized: normalized,
                             inlined_helpers,
                             resolved_sut,
+                            resolved_sut_callees,
                             module_ids,
                             module_id,
                             module_resolved,
                             sut_file_path,
                             sut_line_span,
                             static_signals,
+                            taint_signals,
                         });
                         return;
                     }
@@ -1036,7 +1330,7 @@ pub(super) fn collect_records(
 
         let mut bindings: HashMap<String, (String, Option<String>)> = HashMap::new();
         for (local, spec, member) in ts_import_bindings(root_node, &src) {
-            if let Some(target_file) = resolve_ts_specifier(path, &spec, &idx.files) {
+            if let Some(target_file) = resolve_ts_specifier(path, &spec, &idx.files, &idx.ts_paths) {
                 bindings.insert(local, (target_file, member));
             }
         }

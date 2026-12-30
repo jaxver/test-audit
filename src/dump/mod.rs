@@ -3,18 +3,22 @@
 mod csharp;
 mod python;
 mod rust;
+mod taint;
 mod typescript;
+
+pub use taint::TaintSignals;
 
 use crate::discover::discover_all_files;
 use crate::rules::ToolError;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use tree_sitter::Node;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DumpRecord {
+    pub schema_version: u32,
     pub repo_id: String,
     pub test_id: String,
     pub test_selector: String,
@@ -24,12 +28,14 @@ pub struct DumpRecord {
     pub test_code_normalized: String,
     pub inlined_helpers: Vec<String>,
     pub resolved_sut: Vec<SutEntry>,
+    pub resolved_sut_callees: Vec<SutEntry>,
     pub module_ids: Vec<String>,
     pub module_id: String,
     pub module_resolved: bool,
     pub sut_file_path: Option<String>,
     pub sut_line_span: Option<[usize; 2]>,
     pub static_signals: StaticSignals,
+    pub taint_signals: TaintSignals,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,6 +156,91 @@ pub(super) fn line_span(n: Node) -> [usize; 2] {
         end_pos.row + 1
     };
     [start, end.max(start)]
+}
+
+pub(super) fn is_thin_wrapper(code: &str) -> bool {
+    let n = code.lines().filter(|l| !l.trim().is_empty()).count();
+    n > 0 && n <= 12
+}
+
+pub(super) fn cap_callees(
+    resolved_sut: &[SutEntry],
+    mut callees: Vec<SutEntry>,
+) -> Vec<SutEntry> {
+    let existing: HashSet<(String, String)> = resolved_sut
+        .iter()
+        .map(|e| (e.path.clone(), e.symbol.clone()))
+        .collect();
+    let mut seen = existing;
+    callees.sort_by(|a, b| (a.path.as_str(), a.symbol.as_str()).cmp(&(b.path.as_str(), b.symbol.as_str())));
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for c in callees {
+        let key = (c.path.clone(), c.symbol.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if out.len() >= 4 {
+            break;
+        }
+        let len = c.code.len();
+        if total_bytes + len > 2000 && !out.is_empty() {
+            break;
+        }
+        total_bytes += len;
+        out.push(c);
+    }
+    out
+}
+
+pub(super) fn extract_callee_tokens(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = code.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_word(bytes[i]) {
+                i += 1;
+            }
+            let name = &code[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && !matches!(
+                    name,
+                    "if" | "for" | "while" | "match" | "switch" | "catch" | "return" | "def" | "fn" | "function" | "super"
+                )
+            {
+                out.push(name.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 pub(super) fn is_skipped_build_dir(path: &str, skip: &[&str]) -> bool {
@@ -478,6 +569,133 @@ mod tests {
             .expect("tsx record");
         assert_eq!(tsx.language, "typescript");
         assert!(tsx.resolved_sut.iter().any(|s| s.path == "src/Widget.tsx" && s.symbol == "Widget"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v2_taint_mock_echo_and_env_roundtrip_python() {
+        let root = temp_repo("v2-py-taint");
+        write_file(
+            &root,
+            "pkg/client.py",
+            "def _inner(v):\n    return v + 1\n\ndef fetch(dep):\n    return dep.call()\n\ndef wrap(v):\n    return _inner(v)\n",
+        );
+        write_file(
+            &root,
+            "pkg/tests/test_client.py",
+            "from unittest.mock import MagicMock\nimport os\nfrom pkg.client import fetch, wrap\n\ndef test_mock_echo():\n    dep = MagicMock()\n    dep.call.return_value = 42\n    res = fetch(dep)\n    assert res == 42\n\ndef test_env_roundtrip(monkeypatch):\n    monkeypatch.setenv('APP_MODE', 'dev')\n    assert os.environ.get('APP_MODE') == 'dev'\n\ndef test_real_value():\n    got = wrap(4)\n    assert got == 5\n",
+        );
+        let records = build_records(&root, "repo").unwrap();
+
+        let echo = records.iter().find(|r| r.test_id == "test_mock_echo").expect("echo");
+        assert_eq!(echo.schema_version, 2);
+        assert!(echo.taint_signals.mock_passthrough_assert_count >= 1, "{:?}", echo.taint_signals);
+        assert!(echo.taint_signals.mock_passthrough_ratio > 0.0);
+
+        let env_rt = records.iter().find(|r| r.test_id == "test_env_roundtrip").expect("env_rt");
+        assert!(env_rt.taint_signals.untouched_literal_assert_count >= 1, "{:?}", env_rt.taint_signals);
+        assert_eq!(env_rt.taint_signals.sut_ret_value_assert_count, 0);
+
+        let real = records.iter().find(|r| r.test_id == "test_real_value").expect("real");
+        assert!(real.resolved_sut_callees.iter().any(|c| c.symbol == "_inner"), "{:?}", real.resolved_sut_callees);
+        assert!(real.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", real.taint_signals);
+        assert_eq!(real.taint_signals.mock_passthrough_assert_count, 0);
+        assert!(!real.taint_signals.mock_verify_only_oracle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v2_ts_skip_alias_barrel_before_each_and_smoke() {
+        let root = temp_repo("v2-ts-taint");
+        write_file(
+            &root,
+            "tsconfig.json",
+            "{\n  // comment\n  \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@/*\": [\"src/*\"] } }\n}\n",
+        );
+        write_file(&root, "src/core/inner.ts", "export function compute(x: number): number { return x * 2; }\n");
+        write_file(&root, "src/core/api.ts", "import { compute } from './inner';\nexport function runJob(x: number): number { return compute(x); }\n");
+        write_file(&root, "src/core/index.ts", "export { runJob } from './api';\n");
+        write_file(&root, "src/__mocks__/api.mock.ts", "export function runJob() { return 0; }\n");
+        write_file(
+            &root,
+            "src/__tests__/api.test.ts",
+            "import { describe, it, expect, beforeEach, vi, expectTypeOf } from 'vitest';\nimport { runJob } from '@/core';\ndescribe('suite', () => {\n  beforeEach(() => { vi.clearAllMocks(); });\n  it.skip('skipped', () => { expect(runJob(1)).toBe(2); });\n  it.todo('todo later');\n  it('type only', () => { expectTypeOf<string>().toBeString(); });\n  it('smoke no throw', () => {\n    expect(() => runJob(1)).not.toThrow();\n  });\n  it('value check', () => {\n    const out = runJob(3);\n    expect(out).toBe(6);\n  });\n  it('mock echo', async () => {\n    const dep = { load: vi.fn().mockResolvedValue('hello') };\n    const got = await dep.load();\n    expect(got).toBe('hello');\n  });\n});\n",
+        );
+        let records = build_records(&root, "ts-v2").unwrap();
+        assert!(records.iter().all(|r| r.test_id != "suite > skipped"));
+        assert!(records.iter().all(|r| r.test_id != "suite > todo later"));
+        assert!(records.iter().all(|r| r.test_id != "suite > type only"));
+        assert!(records.iter().all(|r| r.sut_file_path.as_deref() != Some("src/__mocks__/api.mock.ts")));
+
+        let smoke = records.iter().find(|r| r.test_id == "suite > smoke no throw").expect("smoke");
+        assert_eq!(smoke.schema_version, 2);
+        assert!(smoke.resolved_sut.iter().any(|s| s.path == "src/core/api.ts" && s.symbol == "runJob"), "{:?}", smoke.resolved_sut);
+        assert!(smoke.resolved_sut_callees.iter().any(|c| c.path == "src/core/inner.ts" && c.symbol == "compute"), "{:?}", smoke.resolved_sut_callees);
+        assert!(smoke.inlined_helpers.iter().any(|h| h.contains("beforeEach(")), "{:?}", smoke.inlined_helpers);
+        assert!(smoke.taint_signals.sut_ret_smoke_assert_count >= 1, "{:?}", smoke.taint_signals);
+        assert_eq!(smoke.taint_signals.sut_ret_value_assert_count, 0);
+
+        let val = records.iter().find(|r| r.test_id == "suite > value check").expect("val");
+        assert!(val.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", val.taint_signals);
+        assert_eq!(val.taint_signals.mock_passthrough_assert_count, 0);
+
+        let me = records.iter().find(|r| r.test_id == "suite > mock echo").expect("mock echo");
+        assert!(me.taint_signals.mock_passthrough_assert_count >= 1, "{:?}", me.taint_signals);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v2_csharp_interface_di_and_one_hop_callee() {
+        let root = temp_repo("v2-cs-di");
+        write_file(
+            &root,
+            "App/IFooService.cs",
+            "namespace App;\npublic interface IFooService\n{\n    int Compute(int x);\n}\n",
+        );
+        write_file(
+            &root,
+            "App/FooService.cs",
+            "namespace App;\npublic class FooService : IFooService\n{\n    public int Compute(int x) => Helper(x);\n    private int Helper(int x) => x * 3;\n}\n",
+        );
+        write_file(
+            &root,
+            "App.Tests/FooTests.cs",
+            "using Xunit;\nusing App;\nnamespace App.Tests;\npublic class FooTests\n{\n    private readonly IFooService _sut = new FooService();\n    [Fact]\n    public void ComputesValue()\n    {\n        var result = _sut.Compute(4);\n        Assert.Equal(12, result);\n    }\n    private IFooService CreateSut() => new FooService();\n    [Fact]\n    public void FactorySmoke()\n    {\n        var s = CreateSut();\n        var r = s.Compute(2);\n        Assert.NotNull(r);\n    }\n}\n",
+        );
+        let records = build_records(&root, "cs-v2").unwrap();
+        let val = records.iter().find(|r| r.test_id == "FooTests::ComputesValue").expect("cs val");
+        assert_eq!(val.schema_version, 2);
+        assert!(val.resolved_sut.iter().any(|s| s.path == "App/FooService.cs" && s.symbol == "FooService.Compute"), "{:?}", val.resolved_sut);
+        assert!(val.resolved_sut_callees.iter().any(|c| c.symbol == "FooService.Helper"), "{:?}", val.resolved_sut_callees);
+        assert!(val.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", val.taint_signals);
+        assert_eq!(val.taint_signals.mock_passthrough_assert_count, 0);
+
+        let smoke = records.iter().find(|r| r.test_id == "FooTests::FactorySmoke").expect("cs smoke");
+        assert!(smoke.resolved_sut.iter().any(|s| s.path == "App/FooService.cs" && s.symbol == "FooService.Compute"), "{:?}", smoke.resolved_sut);
+        assert!(smoke.taint_signals.sut_ret_smoke_assert_count >= 1, "{:?}", smoke.taint_signals);
+        assert_eq!(smoke.taint_signals.sut_ret_value_assert_count, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v2_rust_unwrap_constructor_one_hop_and_smoke() {
+        let root = temp_repo("v2-rs-taint");
+        write_file(
+            &root,
+            "src/calc.rs",
+            "fn inner_add(a: i32, b: i32) -> i32 { a + b }\npub struct Calc { base: i32 }\nimpl Calc {\n    pub fn new(base: i32) -> Result<Self, ()> { Ok(Self { base }) }\n    pub fn add(&self, x: i32) -> Option<i32> { Some(inner_add(self.base, x)) }\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn weak_is_none() {\n        let c = Calc::new(1).unwrap();\n        assert!(c.add(2).is_none());\n    }\n    #[test]\n    fn strong_value() {\n        let c = Calc::new(10).unwrap();\n        let got = c.add(5);\n        assert_eq!(got, Some(15));\n    }\n}\n",
+        );
+        let records = build_records(&root, "rs-v2").unwrap();
+        let weak = records.iter().find(|r| r.test_id == "tests::weak_is_none").expect("weak");
+        assert_eq!(weak.schema_version, 2);
+        assert!(weak.resolved_sut.iter().any(|s| s.symbol == "Calc.add"), "{:?}", weak.resolved_sut);
+        assert!(weak.resolved_sut_callees.iter().any(|c| c.symbol == "inner_add"), "{:?}", weak.resolved_sut_callees);
+        assert!(weak.taint_signals.sut_ret_smoke_assert_count >= 1, "{:?}", weak.taint_signals);
+        assert_eq!(weak.taint_signals.sut_ret_value_assert_count, 0);
+
+        let strong = records.iter().find(|r| r.test_id == "tests::strong_value").expect("strong");
+        assert!(strong.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", strong.taint_signals);
+        assert_eq!(strong.taint_signals.mock_passthrough_assert_count, 0);
         let _ = fs::remove_dir_all(&root);
     }
 }
