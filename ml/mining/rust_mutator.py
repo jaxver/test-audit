@@ -109,6 +109,10 @@ def _run_cmd(
         "-v",
         "/lib:/lib:ro",
         "-v",
+        "/etc/alternatives:/etc/alternatives:ro",
+        "-v",
+        "/etc/ld.so.cache:/etc/ld.so.cache:ro",
+        "-v",
         f"{cargo_home}:/opt/cargo:ro",
         "-v",
         f"{rustup_home}:/opt/rustup:ro",
@@ -153,8 +157,8 @@ def collect_llvm_cov_lines(
         cmd = [
             "cargo",
             "llvm-cov",
+            "--no-clean",
             "--json",
-            "--summary-only=false",
             "--output-path",
             "/covout/cov.json" if sandbox_docker else str(cov_out),
             "--",
@@ -175,9 +179,9 @@ def collect_llvm_cov_lines(
             cmd_lib = [
                 "cargo",
                 "llvm-cov",
+                "--no-clean",
                 "--lib",
                 "--json",
-                "--summary-only=false",
                 "--output-path",
                 "/covout/cov.json" if sandbox_docker else str(cov_out),
                 "--",
@@ -236,6 +240,7 @@ def build_cargo_mutants_cmd(
     *,
     jobs: int = 1,
     list_only: bool = False,
+    in_place: bool = False,
 ) -> list[str]:
     cmd = ["cargo", "mutants", "--file", sut_file, "--json"]
     if fn_name:
@@ -244,8 +249,10 @@ def build_cargo_mutants_cmd(
             cmd += ["--re", rf"\b{re.escape(short)}\b"]
     if list_only:
         cmd.append("--list")
+    elif in_place:
+        cmd += ["--in-place", "-o", out_dir, "--", test_selector, "--", "--exact"]
     else:
-        cmd += ["-o", out_dir, "--jobs", str(jobs), "--", "--exact", test_selector]
+        cmd += ["-o", out_dir, "--jobs", str(jobs), "--", test_selector, "--", "--exact"]
     return cmd
 
 
@@ -321,6 +328,7 @@ def run_repo(
     list_only: bool = False,
     limit: int = 20,
     sandbox_docker: bool = False,
+    in_place: bool = False,
     skip_holdout_check: bool = False,
 ) -> dict[str, Any]:
     if not list_only and not has_cargo_subcommand("llvm-cov"):
@@ -337,7 +345,7 @@ def run_repo(
         check=True,
         timeout=300,
     )
-    records = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    records = [json.loads(line) for line in proc.stdout.split("\n") if line.strip()]
     rust_records = [r for r in records if r.get("language") == "rust" and r.get("sut_file_path")]
     if guard is not None:
         rust_records = [
@@ -409,14 +417,24 @@ def run_repo(
             mut_out = Path(tmp) / "mutants.out"
             out_arg = "/mutout/mutants.out" if sandbox_docker else str(mut_out)
             cmd = build_cargo_mutants_cmd(
-                sut_file, fn_sym, rec["test_selector"], out_arg, jobs=jobs, list_only=False
+                sut_file,
+                fn_sym,
+                rec["test_selector"],
+                out_arg,
+                jobs=jobs,
+                list_only=False,
+                in_place=in_place,
             )
             mounts = [(Path(tmp), "/mutout", False)] if sandbox_docker else None
             _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=900, sandbox_docker=sandbox_docker, extra_mounts=mounts)
             outcomes_json = mut_out / "outcomes.json"
             if not outcomes_json.is_file():
-                skipped.append({"test_selector": rec["test_selector"], "reason": "no_outcomes_json"})
-                continue
+                alt = mut_out / "mutants.out" / "outcomes.json"
+                if alt.is_file():
+                    outcomes_json = alt
+                else:
+                    skipped.append({"test_selector": rec["test_selector"], "reason": "no_outcomes_json"})
+                    continue
             label, reason, stats = parse_outcomes(outcomes_json, covered_lines=covered, rec=rec)
             stats["covered_sut_lines"] = len(sut_cov_lines)
             if label is not None:
@@ -456,6 +474,7 @@ def main() -> None:
     parser.add_argument("--build-jobs", type=int, default=2)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--list-only", action="store_true")
+    parser.add_argument("--in-place", action="store_true", help="Mutate scratch clone in-place to reuse target/")
     parser.add_argument("--sandbox-docker", action="store_true")
     parser.add_argument("--skip-holdout-check", action="store_true")
     args = parser.parse_args()
@@ -480,6 +499,7 @@ def main() -> None:
         list_only=args.list_only,
         limit=args.limit,
         sandbox_docker=args.sandbox_docker,
+        in_place=args.in_place,
         skip_holdout_check=args.skip_holdout_check,
     )
     print(json.dumps(summary, indent=2), flush=True)
