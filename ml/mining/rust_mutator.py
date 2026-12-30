@@ -30,7 +30,10 @@ from holdout_guard import HoldoutGuard  # noqa: E402
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/testaudit-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
+DEFAULT_DOCKER_IMAGE = os.environ.get("TEST_AUDIT_DOCKER_IMAGE", "postgres:17")
 MIN_VB_MUTANTS = 3
+MIN_ZERO_KILL_MUTANTS = 2
+MIN_BOUNDARY_EQ_VB = 6
 RUST_MOCK_RE = re.compile(r"\b(mock|Mock|wiremock|mockito|mockall)\b")
 
 
@@ -68,6 +71,7 @@ def _run_cmd(
     build_jobs: int = 2,
     timeout_sec: int = 600,
     sandbox_docker: bool = False,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
     extra_mounts: list[tuple[Path, str, bool]] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if not sandbox_docker:
@@ -134,7 +138,7 @@ def _run_cmd(
     for host_p, cont_p, ro in extra_mounts or []:
         mode = ":ro" if ro else ""
         cmd += ["-v", f"{host_p.resolve()}:{cont_p}{mode}"]
-    cmd += ["postgres:17", "-k", "5", str(timeout_sec), *argv]
+    cmd += [docker_image, "-k", "5", str(timeout_sec), *argv]
     return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec + 30)
 
 
@@ -144,6 +148,7 @@ def collect_llvm_cov_lines(
     *,
     build_jobs: int = 2,
     sandbox_docker: bool = False,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
 ) -> dict[str, set[int]] | None:
     """Return {rel_path: covered_lines} via mandatory cargo llvm-cov, or None on failure."""
     if not has_cargo_subcommand("llvm-cov"):
@@ -172,6 +177,7 @@ def collect_llvm_cov_lines(
             build_jobs=build_jobs,
             timeout_sec=600,
             sandbox_docker=sandbox_docker,
+            docker_image=docker_image,
             extra_mounts=mounts,
         )
         if proc.returncode != 0 or not cov_out.is_file():
@@ -194,6 +200,7 @@ def collect_llvm_cov_lines(
                 build_jobs=build_jobs,
                 timeout_sec=600,
                 sandbox_docker=sandbox_docker,
+                docker_image=docker_image,
                 extra_mounts=mounts,
             )
             if proc2.returncode != 0 or not cov_out.is_file():
@@ -268,6 +275,7 @@ def parse_outcomes(
     data = json.loads(outcomes_path.read_text(encoding="utf-8"))
     outcomes = data.get("outcomes") or []
     caught = missed = timeout = unviable = filtered_out = 0
+    vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = 0
     for item in outcomes:
         scenario = item.get("scenario")
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
@@ -279,14 +287,35 @@ def parse_outcomes(
             filtered_out += 1
             continue
         summ = item.get("summary", "")
+        if summ == "Unviable":
+            unviable += 1
+            continue
+        if summ not in ("CaughtMutant", "MissedMutant", "Timeout"):
+            continue
+        killed = summ in ("CaughtMutant", "Timeout")
         if summ == "CaughtMutant":
             caught += 1
         elif summ == "MissedMutant":
             missed += 1
         elif summ == "Timeout":
             timeout += 1
-        elif summ == "Unviable":
-            unviable += 1
+
+        genre = str(m.get("genre") or "")
+        repl = str(m.get("replacement") or "").strip()
+        is_del = genre == "FnValue" and repl == "()"
+        is_ret = genre == "FnValue" and repl != "()"
+        if is_del:
+            del_valid += 1
+            if killed:
+                del_kills += 1
+        else:
+            vb_valid += 1
+            if killed:
+                vb_kills += 1
+        if is_ret:
+            ret_valid += 1
+            if not killed:
+                ret_survived += 1
 
     valid = caught + missed + timeout
     total_kills = caught + timeout
@@ -296,6 +325,12 @@ def parse_outcomes(
         "missed": missed,
         "timeout": timeout,
         "total_kills": total_kills,
+        "vb_valid": vb_valid,
+        "vb_kills": vb_kills,
+        "ret_valid": ret_valid,
+        "ret_survived": ret_survived,
+        "del_valid": del_valid,
+        "del_kills": del_kills,
         "unviable": unviable,
         "filtered_uncovered": filtered_out,
         "kill_rate": round(total_kills / valid, 4) if valid else None,
@@ -305,16 +340,30 @@ def parse_outcomes(
         if has_rust_mocks(rec):
             return "DEFECT", "MOCK_BYPASS_DEFECT", stats
         return None, "sut_unreached_no_mocks", stats
-    if valid >= MIN_VB_MUTANTS and total_kills == 0:
-        return "DEFECT", f"0_of_{valid}_covered_mutants_caught", stats
-    if valid >= 1:
-        if valid <= 2 and total_kills == valid:
-            return "OK", f"{total_kills}_of_{valid}_covered_mutants_caught", stats
-        if valid >= MIN_VB_MUTANTS and total_kills >= 2 and (total_kills / valid) >= 0.5:
-            return "OK", f"{total_kills}_of_{valid}_covered_mutants_caught", stats
-        if total_kills >= 1:
-            return None, f"ambiguous_partial_kill={total_kills}/{valid}", stats
+    # Vacuous zero-kill floor
+    if total_kills == 0 and (valid >= MIN_ZERO_KILL_MUTANTS or ret_valid >= 1):
+        return "DEFECT", "VACUOUS_ZERO_KILL", stats
+    # 0 value/branch kills with boundary-equivalence guard when deletion mutants died
+    if vb_valid >= MIN_VB_MUTANTS and vb_kills == 0:
+        if total_kills == 0 or ret_survived >= 1 or vb_valid >= MIN_BOUNDARY_EQ_VB:
+            return "DEFECT", f"0_of_{vb_valid}_covered_value_branch_caught", stats
+        return None, f"ambiguous_boundary_equivalence_vb=0/{vb_valid}_del_kills={del_kills}", stats
+    if vb_valid >= 1:
+        if vb_valid <= 2 and vb_kills == vb_valid:
+            return "OK", f"{vb_kills}_of_{vb_valid}_covered_mutants_caught", stats
+        if vb_valid >= MIN_VB_MUTANTS and vb_kills >= 2 and (vb_kills / vb_valid) >= 0.5:
+            return "OK", f"{vb_kills}_of_{vb_valid}_covered_mutants_caught", stats
+        if vb_kills >= 1:
+            return None, f"ambiguous_partial_kill={vb_kills}/{vb_valid}", stats
+    if total_kills >= 1:
+        return None, f"ambiguous_partial_kill_total={total_kills}/{valid}", stats
     return None, f"indeterminate_valid={valid}_kills={total_kills}", stats
+
+
+def _load_aidev_holdout(path: Path | None) -> set[str]:
+    if not path or not path.is_file():
+        return set()
+    return {l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")}
 
 
 def run_repo(
@@ -329,8 +378,12 @@ def run_repo(
     limit: int = 20,
     sandbox_docker: bool = False,
     in_place: bool = False,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
+    aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
 ) -> dict[str, Any]:
+    if repo_id in _load_aidev_holdout(aidev_holdout):
+        return {"repo_id": repo_id, "skipped": "aidev_holdout_repo", "emitted": 0}
     if not list_only and not has_cargo_subcommand("llvm-cov"):
         raise RuntimeError(
             "cargo-llvm-cov is required. Install with: "
@@ -369,7 +422,7 @@ def run_repo(
             cmd = build_cargo_mutants_cmd(
                 sut_file, fn_sym, rec["test_selector"], "/tmp", jobs=1, list_only=True
             )
-            p = _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=180, sandbox_docker=sandbox_docker)
+            p = _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=180, sandbox_docker=sandbox_docker, docker_image=docker_image)
             mutants = []
             if p.returncode == 0 and p.stdout.strip():
                 try:
@@ -387,7 +440,11 @@ def run_repo(
             continue
 
         covered = collect_llvm_cov_lines(
-            repo_dir, rec["test_selector"], build_jobs=build_jobs, sandbox_docker=sandbox_docker
+            repo_dir,
+            rec["test_selector"],
+            build_jobs=build_jobs,
+            sandbox_docker=sandbox_docker,
+            docker_image=docker_image,
         )
         if covered is None:
             skipped.append({"test_selector": rec["test_selector"], "reason": "llvm_cov_failed"})
@@ -426,7 +483,7 @@ def run_repo(
                 in_place=in_place,
             )
             mounts = [(Path(tmp), "/mutout", False)] if sandbox_docker else None
-            _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=900, sandbox_docker=sandbox_docker, extra_mounts=mounts)
+            _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=900, sandbox_docker=sandbox_docker, docker_image=docker_image, extra_mounts=mounts)
             outcomes_json = mut_out / "outcomes.json"
             if not outcomes_json.is_file():
                 alt = mut_out / "mutants.out" / "outcomes.json"
@@ -476,6 +533,8 @@ def main() -> None:
     parser.add_argument("--list-only", action="store_true")
     parser.add_argument("--in-place", action="store_true", help="Mutate scratch clone in-place to reuse target/")
     parser.add_argument("--sandbox-docker", action="store_true")
+    parser.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE)
+    parser.add_argument("--aidev-holdout", type=Path, default=None)
     parser.add_argument("--skip-holdout-check", action="store_true")
     args = parser.parse_args()
 
@@ -500,6 +559,8 @@ def main() -> None:
         limit=args.limit,
         sandbox_docker=args.sandbox_docker,
         in_place=args.in_place,
+        docker_image=args.docker_image,
+        aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,
     )
     print(json.dumps(summary, indent=2), flush=True)

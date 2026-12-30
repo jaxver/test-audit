@@ -23,10 +23,13 @@ from typing import Any
 
 DEFAULT_V3_ROOT = Path(os.environ.get("TEST_AUDIT_CORPUS_ROOT", "."))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
+DEFAULT_DOCKER_IMAGE = os.environ.get("TEST_AUDIT_DOCKER_IMAGE", "postgres:17")
 
 STAGE_CAP = 16
 MIN_MUTANTS = 5
 MIN_VB_MUTANTS = 3
+MIN_ZERO_KILL_MUTANTS = 2
+MIN_BOUNDARY_EQ_VB = 6
 MEM_FLOOR_GIB = 4.0
 
 VALUE_BRANCH_OPS = frozenset({
@@ -36,6 +39,7 @@ VALUE_BRANCH_OPS = frozenset({
     "negate-condition",
     "remove-not",
 })
+RETURN_REPLACE_OPS = frozenset({"return-constant"})
 MOCK_TOKEN_RE = re.compile(r"\b(mock|MagicMock|AsyncMock|monkeypatch|patch)\b", re.IGNORECASE)
 
 _COMPARE_OP_SWAPS: dict[type[ast.cmpop], type[ast.cmpop]] = {
@@ -179,6 +183,20 @@ def ensure_work_copy(repo: str, v3_root: Path, scratch: Path, *, worker_id: int 
     return work
 
 
+def _active_subdir(
+    repo: str,
+    file_path: str,
+    repo_subdirs: dict[str, str] | None = None,
+) -> str | None:
+    subdir = (repo_subdirs or {}).get(repo)
+    if not subdir:
+        return None
+    clean = subdir.strip("/")
+    if file_path.startswith(clean + "/"):
+        return clean
+    return None
+
+
 def pytest_nodeid(
     repo: str,
     file_path: str,
@@ -186,10 +204,9 @@ def pytest_nodeid(
     repo_subdirs: dict[str, str] | None = None,
 ) -> str:
     test = file_path
-    subdir = (repo_subdirs or {}).get(repo)
+    subdir = _active_subdir(repo, file_path, repo_subdirs)
     if subdir:
-        prefix = subdir.strip("/") + "/"
-        test = test.removeprefix(prefix)
+        test = test.removeprefix(subdir + "/")
     return f"{test}::{test_id}"
 
 
@@ -206,20 +223,29 @@ def sandbox_run(
     cpus: int = 2,
     repo_subdirs: dict[str, str] | None = None,
     extra_ro_mounts: dict[str, list[str]] | None = None,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
 ) -> subprocess.CompletedProcess[str]:
-    subdir = (repo_subdirs or {}).get(repo)
+    subdir = _active_subdir(repo, test_file, repo_subdirs)
     cwd = work / subdir if subdir else work
-    paths = [cwd, cwd / "src"]
+    # Put mutated work tree src/root strictly FIRST on PYTHONPATH to override editable .pth entries
+    paths = [cwd / "src", cwd, work / "src", work]
     parent = (work / test_file).parent
     while parent != work and work in parent.parents:
-        paths += [parent, parent / "src"]
+        paths += [parent / "src", parent]
         parent = parent.parent
+    dedup_paths: list[str] = []
+    seen_p: set[str] = set()
+    for p in paths:
+        ps = str(p)
+        if p.is_dir() and ps not in seen_p:
+            seen_p.add(ps)
+            dedup_paths.append(ps)
     env = {
         "HOME": "/tmp/home",
         "PATH": f"{venv}/bin:/usr/bin",
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": ":".join(str(p) for p in paths if p.is_dir()),
+        "PYTHONPATH": ":".join(dedup_paths),
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@t",
         "GIT_COMMITTER_NAME": "t",
@@ -272,7 +298,7 @@ def sandbox_run(
     for k, v in env.items():
         cmd += ["-e", f"{k}={v}"]
     return subprocess.run(
-        [*cmd, "postgres:17", "-k", "5", str(timeout_sec), *argv],
+        [*cmd, docker_image, "-k", "5", str(timeout_sec), *argv],
         capture_output=True,
         text=True,
         errors="replace",
@@ -345,6 +371,8 @@ def classify_case_verdict(
         "vb_kills": 0,
         "vb_assert_kills": 0,
         "vb_kill_rate": None,
+        "ret_valid": 0,
+        "ret_survived": 0,
         "del_valid": 0,
         "del_kills": 0,
         "kill_rate": None,
@@ -356,6 +384,7 @@ def classify_case_verdict(
     mutants = summary.get("mutants") or []
     valid = [m for m in mutants if m["outcome"] != "invalid"]
     vb = [m for m in valid if m.get("op") in VALUE_BRANCH_OPS]
+    ret_m = [m for m in valid if m.get("op") in RETURN_REPLACE_OPS]
     del_m = [m for m in valid if m.get("op") not in VALUE_BRANCH_OPS]
 
     caught_assert = sum(m["outcome"] == "caught-assert" for m in valid)
@@ -365,6 +394,7 @@ def classify_case_verdict(
 
     vb_kills = sum(m["outcome"] in ("caught-assert", "caught-crash") for m in vb)
     vb_assert_kills = sum(m["outcome"] == "caught-assert" for m in vb)
+    ret_survived = sum(m["outcome"] == "survived" for m in ret_m)
     del_kills = sum(m["outcome"] in ("caught-assert", "caught-crash") for m in del_m)
 
     stats: dict[str, Any] = {
@@ -378,6 +408,8 @@ def classify_case_verdict(
         "vb_kills": vb_kills,
         "vb_assert_kills": vb_assert_kills,
         "vb_kill_rate": round(vb_kills / len(vb), 4) if vb else None,
+        "ret_valid": len(ret_m),
+        "ret_survived": ret_survived,
         "del_valid": len(del_m),
         "del_kills": del_kills,
         "kill_rate": round(total_kills / len(valid), 4) if valid else None,
@@ -389,10 +421,15 @@ def classify_case_verdict(
             return "DEFECT", "MOCK_BYPASS_DEFECT", stats
         return None, "sut_unreached_no_mocks", stats
 
-    if len(valid) >= MIN_MUTANTS and total_kills == 0:
-        return "DEFECT", f"0_of_{len(valid)}_mutants_caught", stats
+    # Vacuous zero-kill: even short 1-3 line wrappers with >=2 valid mutants or >=1 return mutant
+    if total_kills == 0 and (len(valid) >= MIN_ZERO_KILL_MUTANTS or len(ret_m) >= 1):
+        return "DEFECT", "VACUOUS_ZERO_KILL", stats
+
+    # 0 value/branch kills: guard against boundary-equivalence when deletion mutants died
     if len(vb) >= MIN_VB_MUTANTS and vb_kills == 0:
-        return "DEFECT", f"0_of_{len(vb)}_value_branch_caught", stats
+        if total_kills == 0 or ret_survived >= 1 or len(vb) >= MIN_BOUNDARY_EQ_VB:
+            return "DEFECT", f"0_of_{len(vb)}_value_branch_caught", stats
+        return None, f"ambiguous_boundary_equivalence_vb=0/{len(vb)}_del_kills={del_kills}", stats
 
     if len(vb) >= 1:
         if len(vb) <= 2 and vb_kills == len(vb):
@@ -418,7 +455,8 @@ def run_baseline(
     timeout_sec: int = 90,
     repo_subdirs: dict[str, str] | None = None,
     extra_ro_mounts: dict[str, list[str]] | None = None,
-) -> tuple[bool, dict[str, set[int]], str]:
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
+) -> tuple[bool, dict[str, set[int]], str, int]:
     python_bin = str(venv / "bin/python")
     (out / "rc").write_text(
         f"[run]\npatch = subprocess\nparallel = true\ndata_file = /out/cov\ninclude = {work}/*\n",
@@ -434,11 +472,13 @@ def run_baseline(
         timeout_sec=timeout_sec,
         repo_subdirs=repo_subdirs,
         extra_ro_mounts=extra_ro_mounts,
+        docker_image=docker_image,
     )
     passed = proc.returncode == 0 and " passed" in proc.stdout
     executed: dict[str, set[int]] = {}
+    external_work_hits = 0
     if not passed:
-        return False, executed, (proc.stdout + proc.stderr)[-600:]
+        return False, executed, (proc.stdout + proc.stderr)[-600:], external_work_hits
 
     for step in (["combine"], ["json", "-o", "/out/cov.json"]):
         sandbox_run(
@@ -451,11 +491,12 @@ def run_baseline(
             timeout_sec=45,
             repo_subdirs=repo_subdirs,
             extra_ro_mounts=extra_ro_mounts,
+            docker_image=docker_image,
         )
 
     cov_json = out / "cov.json"
     work_resolved = work.resolve()
-    subdir = (repo_subdirs or {}).get(repo)
+    subdir = _active_subdir(repo, file_path, repo_subdirs)
     if cov_json.is_file():
         files = json.loads(cov_json.read_text(encoding="utf-8")).get("files") or {}
         for name, info in files.items():
@@ -464,6 +505,7 @@ def run_baseline(
                 path = (work / subdir / name) if subdir else (work / name)
             resolved = path.resolve()
             if work_resolved not in resolved.parents:
+                external_work_hits += 1
                 continue
             rel = str(resolved.relative_to(work_resolved))
             if not is_production(rel) or not resolved.is_file():
@@ -475,7 +517,7 @@ def run_baseline(
             lines = set(info.get("executed_lines") or []) & body_lines(tree)
             if lines:
                 executed[rel] = lines
-    return True, executed, (proc.stdout + proc.stderr)[-600:]
+    return True, executed, (proc.stdout + proc.stderr)[-600:], external_work_hits
 
 
 def run_case(
@@ -488,6 +530,7 @@ def run_case(
     repo_subdirs: dict[str, str] | None = None,
     extra_ro_mounts: dict[str, list[str]] | None = None,
     worker_id: int = 0,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
 ) -> dict[str, Any]:
     """Run baseline coverage + deterministic AST mutation probe for a single test record."""
     avail = mem_available_gib()
@@ -509,7 +552,7 @@ def run_case(
     with tempfile.TemporaryDirectory(prefix="pymut_") as tmp:
         out = Path(tmp)
         try:
-            passed, executed, tail = run_baseline(
+            passed, executed, tail, external_work_hits = run_baseline(
                 repo,
                 file_path,
                 test_id,
@@ -519,6 +562,7 @@ def run_case(
                 timeout_sec=timeout_sec,
                 repo_subdirs=repo_subdirs,
                 extra_ro_mounts=extra_ro_mounts,
+                docker_image=docker_image,
             )
         except subprocess.TimeoutExpired:
             return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "baseline timeout"}
@@ -529,6 +573,7 @@ def run_case(
             "mutants": [],
             "executed_files": sorted(executed),
             "executed_line_count": sum(len(v) for v in executed.values()),
+            "external_work_hits": external_work_hits,
         }
         if not passed:
             summary["tail"] = tail
@@ -591,6 +636,7 @@ def run_case(
                             timeout_sec=timeout_sec,
                             repo_subdirs=repo_subdirs,
                             extra_ro_mounts=extra_ro_mounts,
+                            docker_image=docker_image,
                         )
                         unreadable[f] = classify_outcome(ctrl) != "survived"
                     if unreadable[f]:
@@ -608,6 +654,7 @@ def run_case(
                         timeout_sec=timeout_sec,
                         repo_subdirs=repo_subdirs,
                         extra_ro_mounts=extra_ro_mounts,
+                        docker_image=docker_image,
                     )
                     result = classify_outcome(proc)
                 except subprocess.TimeoutExpired:
