@@ -46,8 +46,8 @@ Report mode also emits non-blocking advisory findings (`category`, optional
 `related_test` for subsumed overlap, and assertion-level `line` numbers for
 weak assertions or spy checks):
 
-- `no-outcome`: echo, forwarding spy, fixture-only, constant loop, or UI
-  existence-only checks.
+- `no-outcome`: assertion that cannot fail, echo, forwarding spy, fixture-only,
+  constant loop, or UI existence-only checks.
 - `weak-assertion`: weak/unpaired assertions or read-only call-count checks.
 - `overlap`: conservatively subsumed sibling tests (`related_test` names the
   covering test).
