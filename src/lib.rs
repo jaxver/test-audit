@@ -2,6 +2,7 @@
 pub mod pyast;
 pub mod pyparse;
 pub mod rules;
+pub mod csharp;
 pub mod discover;
 pub mod dump;
 pub mod model;

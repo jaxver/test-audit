@@ -337,48 +337,11 @@ pub fn const_str(node: &PyNode) -> Option<&str> {
     match &node.kind { PyKind::Constant { value: Const::Str(s) } => Some(s), _ => None }
 }
 
-pub fn const_int(node: &PyNode) -> Option<i64> {
-    match &node.kind { PyKind::Constant { value: Const::Int(i) } => Some(*i), _ => None }
-}
-
-pub fn const_bool(node: &PyNode) -> Option<bool> {
-    match &node.kind { PyKind::Constant { value: Const::Bool(b) } => Some(*b), _ => None }
-}
-
 pub fn const_is_none(node: &PyNode) -> bool {
     matches!(&node.kind, PyKind::Constant { value: Const::None })
 }
 
-pub fn const_truthy(node: &PyNode) -> Option<bool> {
-    match &node.kind { PyKind::Constant { value } => Some(value.truthy()), _ => None }
-}
-
 /// Python `value in (0, False)` for constants (0, False and 0.0 compare equal).
-pub fn const_zero_or_false(node: &PyNode) -> bool {
-    match &node.kind {
-        PyKind::Constant { value } => match value {
-            Const::Bool(b) => !*b,
-            Const::Int(i) => *i == 0,
-            Const::Float(f) => *f == 0.0,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-pub fn const_none_or_false(node: &PyNode) -> bool {
-    match &node.kind {
-        PyKind::Constant { value } => match value {
-            Const::None => true,
-            Const::Bool(b) => !*b,
-            Const::Int(i) => *i == 0,
-            Const::Float(f) => *f == 0.0,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 pub fn ast_unparse_basic(node: &PyNode) -> String {
     match &node.kind {
         PyKind::Constant { value } => match value {
@@ -405,14 +368,3 @@ pub fn is_literal_text(node: &PyNode) -> bool {
     matches!(&node.kind, PyKind::Constant { value: Const::Str(_) } | PyKind::JoinedStr { .. })
 }
 
-pub fn is_async_node(node: &tree_sitter::Node, src: &str) -> bool {
-    let mut cur = node.walk();
-    for c in node.children(&mut cur) {
-        if c.kind() == "async" || slice_text(&c, src) == "async" { return true; }
-    }
-    false
-}
-
-pub fn slice_text<'a>(node: &tree_sitter::Node, src: &'a str) -> &'a str {
-    &src[node.byte_range()]
-}

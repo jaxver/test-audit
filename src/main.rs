@@ -116,13 +116,49 @@ fn normalize_lexical(p: &Path) -> PathBuf {
     pb
 }
 
-fn scan_paths(root: &Path, candidates: &[String]) -> Result<Vec<Finding>, ToolError> {
-    let results: Result<Vec<Vec<Finding>>, ToolError> = candidates.par_iter().map(|path| {
+fn scan_paths(root: &Path, candidates: &[String]) -> Result<(Vec<Finding>, usize), ToolError> {
+    let results: Result<Vec<(Vec<Finding>, usize)>, ToolError> = candidates.par_iter().map(|path| {
         let mut scanner = Scanner::new(root);
-        scanner.scan_file(path)
+        let findings = scanner.scan_file(path)?;
+        Ok((findings, scanner.tests))
     }).collect();
     let nested = results?;
-    Ok(nested.into_iter().flatten().collect())
+    let mut found = Vec::new();
+    let mut tests = 0usize;
+    for (f, n) in nested {
+        found.extend(f);
+        tests += n;
+    }
+    Ok((found, tests))
+}
+
+fn normalize_arg_path(arg: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in arg.split('/') {
+        if part.is_empty() || part == "." { continue; }
+        parts.push(part);
+    }
+    if parts.is_empty() { ".".to_string() } else { parts.join("/") }
+}
+
+fn expand_paths(root: &Path, args: &[String]) -> Result<Option<Vec<String>>, ToolError> {
+    if args.is_empty() { return Ok(None); }
+    let mut files: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for arg in args {
+        let relative = normalize_arg_path(arg);
+        if root.join(arg).is_dir() {
+            let prefix = if relative == "." { String::new() } else { format!("{}/", relative.trim_end_matches('/')) };
+            for path in discover(root)? {
+                if path.starts_with(&prefix) && seen.insert(path.clone()) {
+                    files.push(path);
+                }
+            }
+        } else if seen.insert(relative.clone()) {
+            files.push(relative);
+        }
+    }
+    Ok(Some(files))
 }
 
 fn tally(found: &[Finding]) -> (BTreeMap<String, usize>, HashMap<String, Finding>) {
@@ -205,10 +241,10 @@ fn write_baseline(path: &Path, counts: &BTreeMap<String, usize>) -> Result<(), T
 
 fn update_baseline(root: &Path, allow_new: bool, baseline_path: &Path) -> Result<i32, ToolError> {
     let candidates = discover(root)?;
-    if candidates.is_empty() {
-        return Err(ToolError("no test files were scanned; refusing to write the baseline".into()));
+    let (found, tests) = scan_paths(root, &candidates)?;
+    if tests == 0 {
+        return Err(ToolError("no test functions were found; refusing to write the baseline".into()));
     }
-    let found = scan_paths(root, &candidates)?;
     let (counts, _) = tally(&found);
     let current = if baseline_path.is_file() { load_baseline(baseline_path)? } else { BTreeMap::new() };
     let raised: Vec<String> = counts.iter().filter(|(k, n)| **n > *current.get(*k).unwrap_or(&0)).map(|(k, _)| k.clone()).collect();
@@ -230,14 +266,14 @@ struct Failure {
     line: Option<usize>,
 }
 
-fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path) -> Result<i32, ToolError> {
+fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_items_applies: bool) -> Result<i32, ToolError> {
     let scoped = paths.is_some();
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p) && root.join(p).is_file()).cloned().collect()
     } else {
         discover(root)?
     };
-    let found = scan_paths(root, &candidates)?;
+    let (found, tests) = scan_paths(root, &candidates)?;
     let (counts, first) = tally(&found);
     let baseline = load_baseline(baseline_path)?;
     let mut failures: Vec<Failure> = Vec::new();
@@ -269,7 +305,7 @@ fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path) -> Re
         }
     }
     let scanned = candidates.len();
-    if scanned == 0 && !scoped {
+    if tests == 0 && zero_items_applies {
         failures = vec![Failure {
             path: ".".into(),
             message: "scanned zero items; the check cannot prove anything".into(),
@@ -281,7 +317,7 @@ fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path) -> Re
         let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
         println!("FAIL {} - {} {}\nRemedy: {}", CHECK, location, f.message, f.remedy);
     }
-    println!("{}: scanned {}, violations {}", CHECK, scanned, failures.len());
+    println!("{}: scanned {} tests in {} files, violations {}", CHECK, tests, scanned, failures.len());
     Ok(if failures.is_empty() { 0 } else { 1 })
 }
 
@@ -308,7 +344,7 @@ fn py_counts_json(by_rule: &BTreeMap<String, usize>) -> String {
     s
 }
 
-fn report_mode_with_findings(candidates_len: usize, found: &[Finding], as_json: bool) -> i32 {
+fn report_mode_with_findings(candidates_len: usize, tests: usize, found: &[Finding], as_json: bool) -> i32 {
     if as_json {
         println!("{}", json_findings(found));
         return 0;
@@ -318,7 +354,7 @@ fn report_mode_with_findings(candidates_len: usize, found: &[Finding], as_json: 
         println!("{}:{} {} [{}] {}", f.path, f.line, f.test, f.rule, f.hint);
         *by_rule.entry(f.rule.clone()).or_insert(0) += 1;
     }
-    println!("{}: scanned {} files, {} findings {}", CHECK, candidates_len, found.len(), py_counts_json(&by_rule));
+    println!("{}: scanned {} tests in {} files, {} findings {}", CHECK, tests, candidates_len, found.len(), py_counts_json(&by_rule));
     0
 }
 
@@ -328,8 +364,8 @@ fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool) -> Result<i
     } else {
         discover(root)?
     };
-    let found = scan_paths(root, &candidates)?;
-    Ok(report_mode_with_findings(candidates.len(), &found, as_json))
+    let (found, tests) = scan_paths(root, &candidates)?;
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json))
 }
 
 fn run() -> i32 {
@@ -354,6 +390,18 @@ fn run() -> i32 {
             usage_error("files must be repository-relative paths within --root");
         }
     }
+    let missing: Vec<String> = args.files.iter().filter(|path| !root.join(path).exists()).cloned().collect();
+    if !missing.is_empty() {
+        usage_error(&format!("no such file or directory: {}", missing.join(", ")));
+    }
+    let has_dir_arg = args.files.iter().any(|path| root.join(path).is_dir());
+    let expanded = match expand_paths(&root, &args.files) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR {}", e);
+            return 2;
+        }
+    };
     let baseline_path = root.join(&args.baseline);
     if args.model_endpoint.is_some() && (args.check || args.update_baseline) {
         usage_error("--model-endpoint cannot be combined with --check or --update-baseline");
@@ -365,17 +413,17 @@ fn run() -> i32 {
         usage_error("--model-endpoint cannot be combined with --dump-pairs");
     }
     let result: Result<i32, ToolError> = if args.dump_pairs {
-        dump_mode(&root, args.repo_id.as_deref(), &args.files)
+        dump_mode(&root, args.repo_id.as_deref(), expanded.as_deref())
     } else if args.update_baseline {
         update_baseline(&root, args.allow_new, &baseline_path)
     } else if !args.check {
         if args.model_endpoint.is_some() {
-            run_report_with_model(&root, if args.files.is_empty() { None } else { Some(&args.files) }, args.json, args.model_endpoint.as_deref().unwrap(), args.model_threshold)
+            run_report_with_model(&root, expanded.as_deref(), args.json, args.model_endpoint.as_deref().unwrap(), args.model_threshold)
         } else {
-            report_mode(&root, if args.files.is_empty() { None } else { Some(&args.files) }, args.json)
+            report_mode(&root, expanded.as_deref(), args.json)
         }
     } else {
-        check_mode(&root, if args.files.is_empty() { None } else { Some(&args.files) }, &baseline_path)
+        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg)
     };
     match result {
         Ok(code) => code,
@@ -390,10 +438,10 @@ fn default_repo_id(root: &Path) -> String {
     root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn dump_mode(root: &Path, repo_id: Option<&str>, files: &[String]) -> Result<i32, ToolError> {
+fn dump_mode(root: &Path, repo_id: Option<&str>, files: Option<&[String]>) -> Result<i32, ToolError> {
     let rid = repo_id.map(|s| s.to_string()).unwrap_or_else(|| default_repo_id(root));
     let records = dump::build_records(root, &rid)?;
-    let filter: Option<std::collections::HashSet<&str>> = if files.is_empty() { None } else { Some(files.iter().map(|s| s.as_str()).collect()) };
+    let filter: Option<std::collections::HashSet<&str>> = files.map(|fs| fs.iter().map(|s| s.as_str()).collect());
     for r in &records {
         if let Some(f) = &filter {
             if !f.contains(r.file_path.as_str()) { continue; }
@@ -410,10 +458,18 @@ fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, u
     } else {
         discover(root)?
     };
-    let mut found = scan_paths(root, &candidates)?;
+    let (mut found, tests) = scan_paths(root, &candidates)?;
     let rid = default_repo_id(root);
     let records = dump::build_records(root, &rid)?;
+    let candidate_set: Option<std::collections::HashSet<&str>> = if paths.is_some() {
+        Some(candidates.iter().map(|s| s.as_str()).collect())
+    } else {
+        None
+    };
     let eligible: Vec<dump::DumpRecord> = records.into_iter().filter(|r| {
+        if let Some(set) = &candidate_set {
+            if !set.contains(r.file_path.as_str()) { return false; }
+        }
         r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule))
     }).collect();
     let mut span_by_test: HashMap<(String, String), usize> = HashMap::new();
@@ -434,7 +490,7 @@ fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, u
             });
         }
     }
-    Ok(report_mode_with_findings(candidates.len(), &found, as_json))
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json))
 }
 
 fn main() -> ExitCode {

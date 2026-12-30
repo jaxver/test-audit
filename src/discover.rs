@@ -1,5 +1,4 @@
 use crate::rules::{in_scope, ToolError, GIT_LOCATION_VARS_HOST};
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,7 +25,6 @@ pub fn discover(root: &Path) -> Result<Vec<String>, ToolError> {
             }
         }
         found.sort();
-        found.sort_by(|a, b| a.cmp(b));
         return Ok(found);
     }
     let mut found = Vec::new();
@@ -107,5 +105,3 @@ fn walk_all(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), ToolEr
     Ok(())
 }
 
-#[allow(dead_code)]
-fn _unused(_: HashSet<String>) {}

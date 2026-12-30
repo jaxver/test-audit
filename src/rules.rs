@@ -62,20 +62,9 @@ pub struct Summary {
     pub weak: usize,
     pub wiring: usize,
     pub raises: usize,
-    pub negative: bool,
-    pub ordering: bool,
-    pub timer: bool,
-    pub records: bool,
-    pub internal_wiring: usize,
-    pub spy: usize,
-    pub patches: usize,
-    pub internal_targets: Vec<String>,
     pub calls: HashSet<String>,
     pub raise_targets: HashSet<String>,
-    pub not_called: Vec<(String, usize)>,
     pub xfail_loose: bool,
-    pub read_counts: Vec<usize>,
-    pub compute_count: bool,
 }
 
 impl Summary {
@@ -85,10 +74,6 @@ impl Summary {
         self.weak += other.weak;
         self.wiring += other.wiring;
         self.raises += other.raises;
-        self.negative |= other.negative;
-        self.ordering |= other.ordering;
-        self.internal_wiring += other.internal_wiring;
-        self.spy += other.spy;
     }
 }
 
@@ -99,14 +84,10 @@ const MOCK_WIRING_CALLS: &[&str] = &[
     "assert_has_calls", "assert_not_called", "assert_awaited", "assert_awaited_once", "assert_awaited_with",
     "assert_awaited_once_with", "assert_any_await", "assert_has_awaits", "assert_not_awaited",
 ];
-const NOT_CALLED: &[&str] = &["assert_not_called", "assert_not_awaited"];
 const MOCK_WIRING_READS: &[&str] = &["call_count", "called", "call_args", "call_args_list", "mock_calls", "method_calls", "await_count", "awaited", "await_args"];
 const UNITTEST_WEAK: &[&str] = &["assertIsNotNone", "assertIsInstance", "assertTrue"];
 const UNITTEST_RAISES: &[&str] = &["assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex"];
-const TIMERS: &[&str] = &["perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "timeit"];
-const RECORDERS: &[&str] = &["print", "record_property", "emit_metric", "record_metric"];
 const TIMEOUT_WAITS: &[&str] = &["wait_for", "wait_until"];
-const PATCH_CALLS: &[&str] = &["patch", "object", "setattr", "setenv", "delenv", "setitem", "delitem", "chdir", "syspath_prepend"];
 const BOUNDARY_MODULES: &[&str] = &[
     "subprocess", "socket", "ssl", "requests", "httpx", "urllib", "urllib3", "http", "aiohttp", "websocket",
     "websockets", "shutil", "psutil", "os", "tempfile", "glob", "platform", "getpass", "signal", "sqlite3",
@@ -117,8 +98,6 @@ const PATH_CALLS: &[&str] = &["Path", "PurePath", "open", "joinpath", "with_name
 const TREE_SCANS: &[&str] = &["glob", "rglob", "iterdir", "walk", "scandir", "listdir"];
 const MODULE_DUNDERS: &[&str] = &["self", "cls", "__file__", "__name__", "__doc__"];
 const DYNAMIC_CALLS: &[&str] = &["exec", "eval", "compile", "__import__"];
-#[allow(dead_code)]
-const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv", "venv", "bin", "obj", "__pycache__", ".agents", "artifacts"];
 const EXCLUDED_PREFIXES: &[&str] = &[".agents/skills/"];
 pub const GIT_LOCATION_VARS: &[&str] = &[
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
@@ -192,24 +171,18 @@ fn re_case(pat: &str) -> Regex { Regex::new(&format!("(?i){}", pat)).expect("reg
 fn re(pat: &str) -> Regex { Regex::new(pat).expect("regex") }
 
 struct Patterns {
-    negative_words: Regex,
-    boundary: Regex,
     source_suffix: Regex,
     fixture_words: Regex,
     artifact_words: Regex,
-    spy_name: Regex,
     raising_call: Regex,
     test_support: Regex,
 }
 impl Patterns {
     fn new() -> Self {
         Patterns {
-            negative_words: re_case(r"error|invalid|reject|refus|denied|deny|fail|forbid|block|conflict|violation|problem|exit|returncode|status|code|warn|reason|stderr|detail|raise|exception|missing|unknown|skip|empty|none|false|not_|cannot|unavailable|declin|abort|ignored|outcome|result|ok\b|valid|\berr\b"),
-            boundary: re_case(r"subprocess|popen|check_output|check_call|^os$|^sys$|shutil|socket|ssl|signal|request|httpx|http|url|aiohttp|websocket|^time$|sleep|monotonic|perf_counter|datetime|^date$|clock|now$|utcnow|today|environ|env$|getenv|setenv|^path$|pathlib|^open$|builtins|tempfile|platform|uuid|random|secrets|getpass|psutil|docker|^_?gh(_|$)|^gh|_gh$|git|^_?run$|_run_|run_command|^_?api|_api|transport|launch|spawn|which|webbrowser|smtp|logging|logger|^log$|^print$|^input$|stdin|stdout|stderr|argv|executable|frozen|^home$|cwd|exists|is_file|is_dir|read_text|write_text|read_bytes|write_bytes|asyncio|create_subprocess|fetch|probe|host|network|process|pid|kill|terminate|stat$|mkdir|unlink|rename|replace|getmtime|listdir|glob|walk|scandir|home|playwright|browser|selenium|boto|s3|redis|postgres|psycopg|sqlite|connect|dsn|keyring|winreg|ctypes|monitor|stdio|pipe|exec|shell|pwsh|powershell|notify|send|mail|slack|webhook|token|secret|credential"),
             source_suffix: re(r"\.(?:cs|xaml|axaml|py)$"),
             fixture_words: re_case(r"fixture|testdata|test_data|samples?\b"),
             artifact_words: re_case(r"schema"),
-            spy_name: re_case(r"(?:^|_)(?:calls|captured|recorded|received|invocations|spy)$"),
             raising_call: re(r"^(?:assert|expect|validate)"),
             test_support: re_case(r"(?:^|/)[^/]*(?:test|helper|fixture|support|assert|conftest)[^/]*(?:/|$)"),
         }
@@ -320,11 +293,13 @@ pub fn is_python_test_file(path: &str) -> bool {
 }
 
 pub fn in_scope(path: &str) -> bool {
-    is_python_test_file(path)
+    if EXCLUDED_PREFIXES.iter().any(|p| path.starts_with(p)) { return false; }
+    is_python_test_file(path) || crate::csharp::is_csharp_test_file(path)
 }
 
 pub struct Scanner {
     pub root: PathBuf,
+    pub tests: usize,
     modules: HashMap<String, Option<Rc<PythonModule>>>,
     summaries: HashMap<usize, Summary>,
     resolve_cache: HashMap<(String, String), Option<String>>,
@@ -336,6 +311,7 @@ impl Scanner {
     pub fn new(root: &Path) -> Self {
         Scanner {
             root: root.to_path_buf(),
+            tests: 0,
             modules: HashMap::new(),
             summaries: HashMap::new(),
             resolve_cache: HashMap::new(),
@@ -472,71 +448,35 @@ impl Scanner {
             _ => (Vec::new(), Vec::new(), Vec::new()),
         };
         let params: HashSet<String> = params_vec.iter().chain(kwonly_vec.iter()).cloned().collect();
-        let mut patched: HashMap<String, bool> = HashMap::new();
         let nodes = walk_bfs(fn_node.as_ref());
         for d in &decorators { self.decorator(d, &mut summary); }
-        let mut patch_iter: Vec<&PyNode> = decorators.iter().map(|x| x.as_ref()).collect();
-        patch_iter.extend(nodes.iter().copied());
-        for node in patch_iter {
-            if let PyKind::Call { .. } = &node.kind {
-                if PATCH_CALLS.contains(&call_name(node).as_str()) {
-                    if let Some(target) = self.patch_target(module, node) {
-                        if target.starts_with("repo:") && !self.is_boundary_target(&target) {
-                            summary.patches += 1;
-                        }
-                    }
-                }
-            }
-        }
         for node in &nodes {
-            match &node.kind {
-                PyKind::With { items, body, .. } => {
-                    for (ctx, opt) in items {
-                        if let PyKind::Call { .. } = &ctx.kind {
-                            if self.is_raises(ctx) {
-                                for stmt in body {
-                                    for nm in names_in(stmt) { summary.raise_targets.insert(nm); }
-                                }
-                            }
-                            if let Some(target) = self.patch_target(module, ctx) {
-                                if let Some(PyNode { kind: PyKind::Name { id, .. }, .. }) = opt.as_deref() {
-                                    patched.insert(id.clone(), !self.is_boundary_target(&target));
-                                }
-                            }
+            if let PyKind::With { items, body, .. } = &node.kind {
+                for ctx in items.iter().map(|(c, _)| c) {
+                    if matches!(&ctx.kind, PyKind::Call { .. }) && self.is_raises(ctx) {
+                        for stmt in body {
+                            for nm in names_in(stmt) { summary.raise_targets.insert(nm); }
                         }
                     }
                 }
-                PyKind::Assign { targets, value } => {
-                    if let PyKind::Call { .. } = &value.kind {
-                        if let Some(target) = self.patch_target(module, value) {
-                            for tgt in targets {
-                                if let PyKind::Name { id, .. } = &tgt.kind {
-                                    patched.insert(id.clone(), !self.is_boundary_target(&target));
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         for node in &nodes {
             if std::ptr::eq(*node, fn_node.as_ref()) { continue; }
             match &node.kind {
-                PyKind::Assert { test, .. } => self.handle_assert(node, test, &mut summary, &patched, node.line),
+                PyKind::Assert { test, .. } => self.handle_assert(test, &mut summary),
                 PyKind::Raise { exc: Some(exc), .. } => {
                     let target = if let PyKind::Call { func, .. } = &exc.kind { func.as_ref() } else { exc.as_ref() };
                     let dt = dotted(target);
                     let last = dt.split('.').next_back().unwrap_or("");
                     if last == "AssertionError" || last == "Failed" || dt.ends_with("fail.Exception") {
                         summary.strong += 1;
-                        summary.negative = true;
                     }
                 }
                 PyKind::Call { .. } => {
                     let mut new_stack = stack.to_vec();
                     new_stack.push(fid);
-                    self._call(module, node, &mut summary, &patched, &params, depth, &new_stack);
+                    self._call(module, node, &mut summary, &params, depth, &new_stack);
                 }
                 _ => {}
             }
@@ -576,116 +516,12 @@ impl Scanner {
         false
     }
 
-    fn patch_target(&mut self, module: &Rc<PythonModule>, call: &PyNode) -> Option<String> {
-        let (func, args) = match &call.kind { PyKind::Call { func, args, .. } => (func, args), _ => return None };
-        let name = dotted(func);
-        let last = name.rsplit('.').next().unwrap_or("");
-        if last == "object" && name.ends_with("patch.object") && args.len() >= 2 {
-            let owner = self.owner(module, &args[0]);
-            let attr = const_str(&args[1]).unwrap_or("").to_string();
-            return Some(match owner {
-                Some(o) => format!("{}.{}", o, attr),
-                None => format!("external.{}", attr),
-            });
-        }
-        if last == "patch" && !args.is_empty() {
-            if let Some(s) = const_str(&args[0]) {
-                return Some(self.string_target(module, s));
-            }
-        }
-        if last == "setattr" && name.starts_with("monkeypatch") && !args.is_empty() {
-            let first = &args[0];
-            if let Some(s) = const_str(first) {
-                return Some(self.string_target(module, s));
-            }
-            if args.len() >= 2 {
-                if let Some(attr) = const_str(&args[1]) {
-                    let owner = self.owner(module, first);
-                    return Some(match owner {
-                        Some(o) => format!("{}.{}", o, attr),
-                        None => format!("external.{}", attr),
-                    });
-                }
-            }
-            return Some("external".into());
-        }
-        if matches!(last, "setenv" | "delenv" | "setitem" | "delitem" | "chdir" | "syspath_prepend") && name.starts_with("monkeypatch") {
-            return Some("os.environ".into());
-        }
-        None
-    }
-
-    fn string_target(&mut self, module: &Rc<PythonModule>, target: &str) -> String {
-        let parts: Vec<&str> = target.split('.').collect();
-        if parts.len() > 1 {
-            for i in (1..parts.len()).rev() {
-                let prefix = parts[..i].join(".");
-                if self.resolve_module(&module.path, &prefix).is_some() {
-                    let suffix = parts[i..].join(".");
-                    if !self.is_boundary_target(&suffix) {
-                        return format!("repo:{}", target);
-                    } else {
-                        return target.to_string();
-                    }
-                }
-            }
-        }
-        format!("external.{}", target)
-    }
-
-    fn owner(&mut self, module: &Rc<PythonModule>, node: &PyNode) -> Option<String> {
-        let text = dotted(node);
-        if text.is_empty() { return None; }
-        let head = text.split('.').next().unwrap_or("");
-        if let Some((target, member)) = module.imports.get(head) {
-            let full = match member { Some(m) => format!("{}.{}", target, m), None => target.clone() };
-            if self.resolve_module(&module.path, &full).is_some() || self.resolve_module(&module.path, target).is_some() {
-                return Some(format!("repo:{}", text));
-            }
-            return Some(format!("external.{}", text));
-        }
-        None
-    }
-
-    fn is_boundary_target(&self, target: &str) -> bool {
-        let t = target.replace("()", "");
-        t.split('.').any(|seg| self.patterns.boundary.is_match(seg))
-    }
-
-    fn handle_assert(&self, _node: &PyNode, test: &PyNode, summary: &mut Summary, patched: &HashMap<String, bool>, line: usize) {
-        let reads: Vec<&PyNode> = walk_bfs(test).into_iter().filter(|sub| {
+    fn handle_assert(&self, test: &PyNode, summary: &mut Summary) {
+        let has_reads = walk_bfs(test).into_iter().any(|sub| {
             if let PyKind::Attribute { attr, .. } = &sub.kind { MOCK_WIRING_READS.contains(&attr.as_str()) } else { false }
-        }).collect();
-        if is_negative_expr(test, &self.patterns) { summary.negative = true; }
-        if has_ordering(test) { summary.ordering = true; }
-        if !reads.is_empty() || names_in(test).iter().any(|n| self.patterns.spy_name.is_match(n)) {
-            summary.spy += 1;
-        }
-        if !reads.is_empty() {
+        });
+        if has_reads {
             summary.wiring += 1;
-            if reads.iter().any(|sub| {
-                if let PyKind::Attribute { value, .. } = &sub.kind {
-                    let head = dotted(value).split('.').next().unwrap_or("").to_string();
-                    *patched.get(&head).unwrap_or(&false)
-                } else { false }
-            }) {
-                summary.internal_wiring += 1;
-            }
-            for sub in &reads {
-                if let PyKind::Attribute { value, attr } = &sub.kind {
-                    if matches!(attr.as_str(), "called" | "call_count" | "await_count" | "awaited") {
-                        if let PyKind::Attribute { attr: owner_attr, .. } = &value.kind {
-                            let zero = matches!(&test.kind, PyKind::UnaryOp { .. }) || (match &test.kind {
-                                PyKind::Compare { comparators, .. } => comparators.iter().any(|c| const_zero_or_false(c)),
-                                _ => false,
-                            });
-                            if zero {
-                                summary.not_called.push((owner_attr.clone(), line));
-                            }
-                        }
-                    }
-                }
-            }
         } else if is_weak_test(test) {
             summary.weak += 1;
         } else {
@@ -693,8 +529,7 @@ impl Scanner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn _call(&mut self, module: &Rc<PythonModule>, node: &PyNode, summary: &mut Summary, patched: &HashMap<String, bool>, params: &HashSet<String>, depth: usize, stack: &[usize]) {
+    fn _call(&mut self, module: &Rc<PythonModule>, node: &PyNode, summary: &mut Summary, params: &HashSet<String>, depth: usize, stack: &[usize]) {
         let (func, args, keywords) = match &node.kind { PyKind::Call { func, args, keywords } => (func, args, keywords), _ => return };
         let name = call_name(node);
         let full = dotted(func);
@@ -713,31 +548,13 @@ impl Scanner {
         if name == "find" && (full == "hypothesis.find" || module.imports.get("find").map(|(t, _)| t.as_str()) == Some("hypothesis")) {
             summary.strong += 1;
         }
-        if TIMERS.contains(&name.as_str()) || full == "time.time" || full == "time.time_ns" {
-            summary.timer = true;
-        }
-        if RECORDERS.contains(&name.as_str()) { summary.records = true; }
         if name == "xfail" && full.ends_with("pytest.xfail") { summary.xfail_loose = true; }
         if MOCK_WIRING_CALLS.contains(&name.as_str()) {
             summary.wiring += 1;
-            summary.spy += 1;
-            let owner = if let PyKind::Attribute { value, .. } = &func.kind { dotted(value) } else { String::new() };
-            if *patched.get(owner.split('.').next().unwrap_or("")).unwrap_or(&false) {
-                summary.internal_wiring += 1;
-            }
-            if NOT_CALLED.contains(&name.as_str()) {
-                summary.negative = true;
-                if let PyKind::Attribute { value, .. } = &func.kind {
-                    if let PyKind::Attribute { attr, .. } = &value.kind {
-                        summary.not_called.push((attr.clone(), node.line));
-                    }
-                }
-            }
             return;
         }
         if self.is_raises(node) {
             summary.raises += 1;
-            summary.negative = true;
             if let Some(arg) = args.get(1) {
                 for nm in names_in(arg) { summary.raise_targets.insert(nm); }
             }
@@ -751,9 +568,6 @@ impl Scanner {
             let judged = name == "assertTrue" && !args.is_empty();
             let weak = if judged { is_weak_test(&args[0]) } else { UNITTEST_WEAK.contains(&name.as_str()) };
             if weak { summary.weak += 1; } else { summary.strong += 1; }
-            if is_negative_expr(node, &self.patterns) || matches!(name.as_str(), "assertFalse" | "assertIsNone" | "assertNotEqual" | "assertNotIn") {
-                summary.negative = true;
-            }
             return;
         }
         let helper = if depth > 0 { self.lookup_helper(module, node, params) } else { None };
@@ -765,8 +579,6 @@ impl Scanner {
                 new_stack.clear();
                 if sub.asserts() > 0 {
                     summary.merge_helper(&sub);
-                    let hname = match &helper_fn.kind { PyKind::FunctionDef { name, .. } => name.clone(), _ => String::new() };
-                    summary.negative |= self.patterns.negative_words.is_match(&hname);
                     if sub.raises > 0 {
                         for arg in args.iter().chain(keywords.iter().map(|(_, v)| v)) {
                             for nm in names_in(arg) { summary.raise_targets.insert(nm); }
@@ -781,11 +593,6 @@ impl Scanner {
             && (helper.is_none() || self.patterns.raising_call.is_match(bare))
         {
             summary.strong += 1;
-            if is_negative_expr(node, &self.patterns)
-                || name.contains("not") || name.contains("raise") || name.contains("error") || name.contains("fail")
-            {
-                summary.negative = true;
-            }
         }
     }
 
@@ -939,6 +746,7 @@ impl Scanner {
     pub fn python_findings(&mut self, path: &str) -> Result<Vec<Finding>, ToolError> {
         let module = match self.module(path)? { Some(m) => m, None => return Ok(Vec::new()) };
         let raw_tests = python_tests(&module);
+        self.tests += raw_tests.len();
         let mut summaries: Vec<Summary> = Vec::new();
         for (_, fn_node) in &raw_tests {
             let summary = self.summarize(&module, fn_node, HELPER_DEPTH, &[]);
@@ -999,7 +807,17 @@ impl Scanner {
     }
 
     pub fn scan_file(&mut self, path: &str) -> Result<Vec<Finding>, ToolError> {
-        if is_python_test_file(path) { self.python_findings(path) } else { Ok(Vec::new()) }
+        if is_python_test_file(path) {
+            return self.python_findings(path);
+        }
+        if crate::csharp::is_csharp_test_file(path) {
+            let full = self.root.join(path);
+            let bytes = fs::read(&full).map_err(|e| ToolError(format!("{}: {}", path, e)))?;
+            let text_owned = String::from_utf8_lossy(&bytes).into_owned();
+            let text = text_owned.strip_prefix('\u{feff}').unwrap_or(&text_owned);
+            self.tests += crate::csharp::count_test_methods_in_csharp(text);
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -1061,19 +879,6 @@ fn names_in(node: &PyNode) -> HashSet<String> {
         }
     }
     out
-}
-
-fn has_ordering(node: &PyNode) -> bool {
-    for sub in walk_bfs(node) {
-        if let PyKind::Compare { ops, .. } = &sub.kind {
-            if ops.iter().any(|o| matches!(o, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE)) { return true; }
-        }
-        if let PyKind::Call { .. } = &sub.kind {
-            let n = call_name(sub);
-            if n == "min" || n == "max" { return true; }
-        }
-    }
-    false
 }
 
 fn is_weak_test(test: &PyNode) -> bool {
@@ -1252,53 +1057,6 @@ pub fn is_grep_assert(test: &PyNode) -> bool {
 
 fn args_is_empty(node: &PyNode) -> bool {
     matches!(&node.kind, PyKind::Call { args, .. } if args.is_empty())
-}
-
-fn is_negative_expr(node: &PyNode, pats: &Patterns) -> bool {
-    for sub in walk_bfs(node) {
-        match &sub.kind {
-            PyKind::UnaryOp { op, .. } if op == "Not" => return true,
-            PyKind::List { elts } if elts.is_empty() => return true,
-            PyKind::Set { elts } if elts.is_empty() => return true,
-            PyKind::Tuple { elts } if elts.is_empty() => return true,
-            PyKind::Dict { keys, .. } if keys.is_empty() => return true,
-            PyKind::Compare { ops, comparators, .. } => {
-                if ops.iter().any(|o| matches!(o, CmpOp::NotEq | CmpOp::NotIn)) { return true; }
-                if is_nonzero_exit(sub) { return true; }
-                if comparators.iter().any(|c| const_none_or_false(c))
-                    && !ops.iter().any(|o| *o == CmpOp::IsNot)
-                {
-                    return true;
-                }
-            }
-            PyKind::Constant { value } => {
-                if matches!(value, Const::Bool(false)) { return true; }
-                if let Const::Int(i) = value {
-                    if *i >= 400 && *i < 600 { return true; }
-                }
-                if let Const::Str(s) = value {
-                    if pats.negative_words.is_match(s) { return true; }
-                }
-            }
-            PyKind::Name { id, .. } => {
-                if pats.negative_words.is_match(id) { return true; }
-            }
-            PyKind::Attribute { attr, .. } => {
-                if pats.negative_words.is_match(attr) { return true; }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn is_nonzero_exit(compare: &PyNode) -> bool {
-    if let PyKind::Compare { left, comparators, .. } = &compare.kind {
-        if matches!(&left.kind, PyKind::Call { .. }) && call_name(left) == "main" {
-            return comparators.iter().any(|c| matches!(&c.kind, PyKind::Constant { value: Const::Int(i) } if *i != 0));
-        }
-    }
-    false
 }
 
 fn bound_names(node: &PyNode) -> HashSet<String> {
