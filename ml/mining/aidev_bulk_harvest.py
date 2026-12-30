@@ -52,26 +52,19 @@ IMAGE_PY_VENV = Path("/opt/pyminer-venv")
 
 MIN_DISK_FREE_GIB = 15.0
 HEAVY_RUST_DEPS = (
-    "openssl",
-    "git2",
-    "libgit2",
-    "sqlite",
-    "wasm",
-    "pyo3",
-    "napi",
+    "openssl-sys",
+    "libgit2-sys",
     "rocksdb",
     "opencv",
-    "aws-lc",
-    "ring",
-    "reqwest",
-    "hyper",
-    "tonic",
-    "rustls",
-    "rdkafka",
-    "zstd-sys",
     "clang",
     "llvm",
     "cuda",
+    "zstd-sys",
+    "rdkafka",
+    "pyo3",
+    "napi",
+    "wasm-bindgen",
+    "windows-sys",
 )
 HEAVY_PY_DEPS = (
     "torch",
@@ -181,8 +174,14 @@ def probe_rust_repo(full_name: str) -> bool:
     txt = gh_raw(full_name, "Cargo.toml")
     if not txt:
         return False
-    if "[package]" not in txt or "[workspace]" in txt or txt.count("\n") > 75:
+    if ("[package]" not in txt and "[workspace]" not in txt) or txt.count("\n") > 180:
         return False
+    if "[workspace]" in txt:
+        m = re.search(r"members\s*=\s*\[(.*?)\]", txt, re.DOTALL)
+        if m:
+            members = re.findall(r'"([^"]+)"', m.group(1))
+            if len(members) > 12:
+                return False
     low = txt.lower()
     return not any(k in low for k in HEAVY_RUST_DEPS)
 

@@ -239,13 +239,33 @@ def detect_crate_root(crate_dir: Path, rel_sut: str | None = None) -> tuple[Path
     return None
 
 
+def crate_package_name(crate_root: Path) -> str | None:
+    """Parse [package] name = \"...\" from crate_root/Cargo.toml."""
+    toml = crate_root / "Cargo.toml"
+    if not toml.is_file():
+        return None
+    in_pkg = False
+    for raw in toml.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_pkg = line == "[package]"
+            continue
+        if in_pkg:
+            m = re.match(r'^name\s*=\s*"([^"]+)"', line)
+            if m:
+                return m.group(1)
+    return None
+
+
 def filter_covered_mutants(
     mutants: list[dict[str, Any]],
     covered_lines: dict[str, set[int]],
     sut_file: str,
     sut_spans: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Keep only mutants on llvm-cov covered lines; prefer sut_spans when non-empty."""
+    """Keep only mutants on llvm-cov covered lines; strictly require sut_spans when non-empty."""
     norm_sut = sut_file.replace("\\", "/")
     kept: list[dict[str, Any]] = []
     filtered = 0
@@ -261,12 +281,10 @@ def filter_covered_mutants(
         if line is None or line not in cov:
             filtered += 1
             continue
+        if sut_spans and line not in sut_spans:
+            filtered += 1
+            continue
         kept.append(m)
-    if sut_spans and kept:
-        span_kept = [m for m in kept if ((m.get("span") or {}).get("start") or {}).get("line") in sut_spans]
-        if span_kept:
-            filtered += len(kept) - len(span_kept)
-            kept = span_kept
     return kept, filtered
 
 
@@ -720,6 +738,9 @@ def run_schemata_for_test(
         arm_ranges: list[ArmRange] = []
         compiled_ok = False
         has_main = (crate_root / "src" / "main.rs").is_file()
+        root_toml = repo_dir / "Cargo.toml"
+        is_workspace = root_toml.is_file() and "[workspace]" in root_toml.read_text(encoding="utf-8", errors="replace")
+        pkg_name = crate_package_name(crate_root) if is_workspace else None
         for _ in range(MAX_COMPILE_PRUNE_ROUNDS):
             if not active:
                 break
@@ -736,6 +757,8 @@ def run_schemata_for_test(
                 break
             sut_path.write_text(rendered, encoding="utf-8")
             cmd = ["cargo", "test", "--no-run", "--message-format=json"]
+            if pkg_name:
+                cmd[2:2] = ["-p", pkg_name]
             if helper_rel.endswith("src/lib.rs") and not has_main and "::" in test_selector:
                 cmd.insert(2, "--lib")
             proc = _run_cargo(
