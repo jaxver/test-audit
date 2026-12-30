@@ -58,6 +58,7 @@ RETURN_REPLACE_MUTATORS = frozenset({
 })
 TS_MOCK_RE = re.compile(r"\b(vi\.mock|jest\.mock|vi\.fn|jest\.fn|spyOn)\b")
 TS_WEAK_MATCHER_RE = re.compile(r"\b(toBeDefined|toBeTruthy|toBeFalsy|not\.toThrow|toHaveBeenCalled)\b")
+NON_PROD_SUT_RE = re.compile(r"(^|/)__mocks__/|\.mock\.[jt]sx?$|\.fixtures?\.[jt]sx?$", re.IGNORECASE)
 
 
 def m2_is_running() -> bool:
@@ -427,11 +428,7 @@ def parse_stryker_report(
         reason: str
 
         if cov == 0:
-            if has_ts_mocks(rec):
-                label = "DEFECT"
-                reason = "MOCK_BYPASS_DEFECT"
-            else:
-                reason = "sut_unreached_no_mocks"
+            reason = "span_unreached_with_mocks" if has_ts_mocks(rec) else "sut_unreached_no_mocks"
         elif killed == 0 and (vb_cov >= MIN_ZERO_KILL_MUTANTS or ret_cov >= 1):
             label = "DEFECT"
             reason = "VACUOUS_ZERO_KILL"
@@ -518,14 +515,23 @@ def run_repo(
             r for r in ts_records if guard.reject_reason(r, exclude_dev_modules=True, check_word_sut=False) is None
         ]
 
+    skipped_buf: list[dict[str, Any]] = []
     targets: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
     for rec in ts_records:
+        if NON_PROD_SUT_RE.search(str(rec["sut_file_path"]).replace("\\", "/")):
+            skipped_buf.append({
+                "repo_id": repo_id,
+                "test_selector": rec.get("test_selector", ""),
+                "language": "typescript",
+                "reason": "non_prod_sut_file",
+                "stats": {},
+            })
+            continue
         sp = rec.get("sut_line_span") or [0, 0]
         key = (rec["sut_file_path"], int(sp[0]), int(sp[1]))
         targets.setdefault(key, []).append(rec)
 
     recent_files = _recent_git_files(repo_dir, n_commits=15)
-    skipped_buf: list[dict[str, Any]] = []
     scored_targets: list[tuple[float, str, tuple[tuple[str, int, int], list[dict[str, Any]]]]] = []
     for (sut_file, start, end), group in targets.items():
         if start > 0 and end >= start and (end - start) > MAX_SUT_SPAN_LINES:
