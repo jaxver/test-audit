@@ -27,8 +27,8 @@ dependencies). The default root is the current directory. Paths after the
 flags limit a scan to specific files relative to the root.
 
 Additional modes: `--dump-pairs [--repo-id ID]` emits one JSONL record per
-Python/C# test; `--model-endpoint URL [--model-threshold P]` augments a report
-(including `--json`) with model findings. Conformance is checked with
+Python/C# test; `--model-endpoint URL [--model-threshold P]` asks a scoring
+endpoint for extra, audit-only findings (see below). Conformance is checked with
 `python conformance/run.py -- "$PWD/target/release/test-audit"`.
 
 ## Rules
@@ -64,6 +64,31 @@ when a per-file, per-rule count increases. It also asks you to record reductions
 with `--update-baseline`. Counts do not track individual tests. Exit codes: 0
 success, 1 baseline violation, 2 tool error (including an unreadable file).
 
+## Optional model triage (experimental, opt-in, audit only)
+
+`--model-endpoint URL` is an experimental, opt-in reading aid and never a CI
+blocker for the shipped model. It posts dumped records to `/v1/score`
+(`{"records": [...]}`) and reads back `results` with `file_path`, `test_id`,
+`defect_probability`, `category` and `tier`. `tier` is `audit`, `ok` or
+`block`. `--check` prints `audit` findings as `WARN ... [model-audit]` and
+keeps exit code 0; only a `block` tier fails the check (exit 1), which the
+shipped model never emits. Endpoint failures (connection, timeout, malformed
+response, unknown tier, missing field) exit 2. Report mode lists non-`ok`
+findings as `model-defect` (`--model-threshold P` adds a probability floor,
+default 0; `--json` shows `category: model-audit`).
+
+`--model-endpoint` works with `--check` and report mode, not with
+`--update-baseline` or `--dump-pairs`.
+
+Measured on the locked 614-test holdout (74 defects), the shipped 137M model
+(CodeRankEmbed + XGBoost, trained on 2,363 Python/C#/TypeScript/Rust tests) is
+weak: PR-AUC 0.217 (95% CI 0.138-0.335, prevalence 0.121), and at its frozen
+audit threshold it flags 12 tests with 2 true defects: precision 16.7%, recall
+2.7% (10 false positives). The static rules alone flag 8 tests with 4 true
+defects: precision 50.0%, recall 5.4%. The model adds one true defect and nine
+false positives on top of the rules. Treat model findings as triage hints to
+read, never as proof, and never as a blocker.
+
 `--json` prints findings as a JSON list of `path`, `test`, `line`, `rule`,
 `hint` and `category`.
 
@@ -73,7 +98,9 @@ success, 1 baseline violation, 2 tool error (including an unreadable file).
   false positives.
 - Scan a trusted checkout. The checker reads source files on disk, does not
   modify tests and uploads nothing, unless you pass `--model-endpoint`: that
-  sends test and production code to the URL you give.
+  sends test and production code for scanned tests to the URL you give. The
+  shipped model's holdout precision is 16.7% at 2.7% recall; it is a reading aid
+  only.
 
 `tools/mutation_evidence.py` is a separate offline helper that reads mutation
 reports. The CLI does not use it.
