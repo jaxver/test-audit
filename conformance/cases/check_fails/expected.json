@@ -1,0 +1,15 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 1,
+   "stdout": [
+    "FAIL test-audit - pkg/tests/test_a.py:2 py-cannot-fail: 2 test(s), baseline allows 0; first: test_one",
+    "Remedy: this assertion is true whatever the code does; assert the value the code should produce",
+    "test-audit: scanned 2, violations 1"
+   ]
+  }
+ ]
+}

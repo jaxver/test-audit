@@ -26,6 +26,10 @@ py-modules = ["testaudit"]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "tools"]
+testpaths = ["tests"]
+
+[tool.ruff]
+extend-exclude = ["conformance/cases"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "FURB167", "PLW1510", "SIM114", "FLY", "EXE"]

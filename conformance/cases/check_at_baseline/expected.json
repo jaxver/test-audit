@@ -1,0 +1,13 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 0,
+   "stdout": [
+    "test-audit: scanned 2, violations 0"
+   ]
+  }
+ ]
+}

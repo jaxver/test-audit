@@ -32,7 +32,10 @@ jobs:
         run: pytest
 
       - name: Lint
-        run: ruff check testaudit.py tools tests
+        run: ruff check testaudit.py tools tests conformance
+
+      - name: Conformance
+        run: sha256sum -c conformance/SHA256SUMS && python conformance/run.py -- python "$PWD/testaudit.py"
 
       - name: Run REUSE lint
         run: pipx run reuse lint

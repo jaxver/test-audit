@@ -1,0 +1,14 @@
+{
+ "steps": [
+  [
+   "--update-baseline"
+  ],
+  [
+   "--update-baseline",
+   "--allow-new"
+  ],
+  [
+   "--check"
+  ]
+ ]
+}

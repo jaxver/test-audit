@@ -1,0 +1,37 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_loose",
+     "line": 5,
+     "rule": "py-xfail-non-strict",
+     "hint": "set strict=True, or the marker passes whether or not the bug is fixed",
+     "category": "hygiene"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_raises",
+     "line": 11,
+     "rule": "py-xfail-non-strict",
+     "hint": "set strict=True, or the marker passes whether or not the bug is fixed",
+     "category": "hygiene"
+    }
+   ]
+  },
+  {
+   "args": [],
+   "exit": 0,
+   "stdout": [
+    "pkg/tests/test_a.py:5 test_loose [py-xfail-non-strict] set strict=True, or the marker passes whether or not the bug is fixed",
+    "pkg/tests/test_a.py:11 test_raises [py-xfail-non-strict] set strict=True, or the marker passes whether or not the bug is fixed",
+    "test-audit: scanned 1 files, 2 findings {\"py-xfail-non-strict\": 2}"
+   ]
+  }
+ ]
+}

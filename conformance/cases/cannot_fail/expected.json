@@ -1,0 +1,172 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_len",
+     "line": 5,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_len_reversed",
+     "line": 6,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_len_minus_one",
+     "line": 7,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_or_true",
+     "line": 8,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_a_or_not_a",
+     "line": 9,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_not_ok_or_ok",
+     "line": 10,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_isinstance_self",
+     "line": 11,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_isinstance_self",
+     "line": 11,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_tuple",
+     "line": 12,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_true_beside_real",
+     "line": 15,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_clean_len",
+     "line": 16,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_clean_other_type",
+     "line": 18,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_clean_marker",
+     "line": 19,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_true",
+     "line": 31,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_true",
+     "line": 31,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_ge",
+     "line": 32,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_true_len",
+     "line": 33,
+     "rule": "py-cannot-fail",
+     "hint": "this assertion is true whatever the code does; assert the value the code should produce",
+     "category": "no-outcome"
+    }
+   ]
+  },
+  {
+   "args": [],
+   "exit": 0,
+   "stdout": [
+    "pkg/tests/test_a.py:5 test_len [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:6 test_len_reversed [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:7 test_len_minus_one [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:8 test_or_true [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:9 test_a_or_not_a [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:10 test_not_ok_or_ok [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:11 test_isinstance_self [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:11 test_isinstance_self [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:12 test_tuple [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:15 test_true_beside_real [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:16 test_clean_len [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:18 test_clean_other_type [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:19 test_clean_marker [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:31 Unit::test_true [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:31 Unit::test_true [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:32 Unit::test_ge [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:33 Unit::test_true_len [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "test-audit: scanned 1 files, 17 findings {\"py-cannot-fail\": 12, \"py-weak-only\": 5}"
+   ]
+  }
+ ]
+}

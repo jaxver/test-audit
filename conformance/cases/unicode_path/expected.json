@@ -1,0 +1,28 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_\u00fcn\u00efcode.py",
+     "test": "test_\u00e9",
+     "line": 1,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    }
+   ]
+  },
+  {
+   "args": [],
+   "exit": 0,
+   "stdout": [
+    "pkg/tests/test_\u00fcn\u00efcode.py:1 test_\u00e9 [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
+    "test-audit: scanned 1 files, 1 findings {\"py-no-assert\": 1}"
+   ]
+  }
+ ]
+}

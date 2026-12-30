@@ -1,0 +1,11 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true
+  }
+ ]
+}

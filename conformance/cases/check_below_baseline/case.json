@@ -1,0 +1,11 @@
+{
+ "steps": [
+  [
+   "--check"
+  ],
+  [
+   "--check",
+   "pkg/tests/test_a.py"
+  ]
+ ]
+}

@@ -1,0 +1,23 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true
+  },
+  {
+   "args": [],
+   "exit": 2,
+   "stderr_nonempty": true
+  },
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true
+  }
+ ]
+}

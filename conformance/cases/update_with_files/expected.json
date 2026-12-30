@@ -1,0 +1,12 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--update-baseline",
+    "pkg/tests/test_a.py"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true
+  }
+ ]
+}

@@ -1,0 +1,11 @@
+{
+ "steps": [
+  [
+   "--json",
+   "pkg/tests/test_b.py"
+  ],
+  [
+   "pkg/tests/test_a.py"
+  ]
+ ]
+}

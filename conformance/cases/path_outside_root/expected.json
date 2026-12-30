@@ -1,0 +1,12 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json",
+    "../x.py"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true
+  }
+ ]
+}

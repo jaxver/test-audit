@@ -1,0 +1,127 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_not_none",
+     "line": 4,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_isinstance",
+     "line": 5,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_non_empty",
+     "line": 6,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_non_empty_ge",
+     "line": 7,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_non_zero",
+     "line": 8,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_hasattr",
+     "line": 9,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_callable",
+     "line": 10,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_and",
+     "line": 11,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_weak_helper",
+     "line": 18,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_is_not_none",
+     "line": 21,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_instance",
+     "line": 22,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_true_type",
+     "line": 23,
+     "rule": "py-weak-only",
+     "hint": "assert the exact value instead of non-null, type or non-empty, or delete the test",
+     "category": "weak-assertion"
+    }
+   ]
+  },
+  {
+   "args": [],
+   "exit": 0,
+   "stdout": [
+    "pkg/tests/test_a.py:4 test_not_none [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:5 test_isinstance [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:6 test_non_empty [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:7 test_non_empty_ge [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:8 test_non_zero [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:9 test_hasattr [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:10 test_callable [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:11 test_and [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:18 test_weak_helper [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:21 Unit::test_is_not_none [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:22 Unit::test_instance [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "pkg/tests/test_a.py:23 Unit::test_true_type [py-weak-only] assert the exact value instead of non-null, type or non-empty, or delete the test",
+    "test-audit: scanned 1 files, 12 findings {\"py-weak-only\": 12}"
+   ]
+  }
+ ]
+}

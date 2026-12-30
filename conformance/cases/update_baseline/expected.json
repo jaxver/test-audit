@@ -1,0 +1,40 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--update-baseline"
+   ],
+   "exit": 2,
+   "stderr_nonempty": true,
+   "baseline": {
+    "version": 1,
+    "files": {}
+   }
+  },
+  {
+   "args": [
+    "--update-baseline",
+    "--allow-new"
+   ],
+   "exit": 0,
+   "stdout": [
+    "test-audit: baseline now 2 findings in 1 keys"
+   ],
+   "baseline": {
+    "version": 1,
+    "files": {
+     "pkg/tests/test_a.py::py-cannot-fail": 2
+    }
+   }
+  },
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 0,
+   "stdout": [
+    "test-audit: scanned 2, violations 0"
+   ]
+  }
+ ]
+}

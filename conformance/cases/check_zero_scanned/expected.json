@@ -1,0 +1,15 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 1,
+   "stdout": [
+    "FAIL test-audit - . scanned zero items; the check cannot prove anything",
+    "Remedy: check the scan root",
+    "test-audit: scanned 0, violations 1"
+   ]
+  }
+ ]
+}

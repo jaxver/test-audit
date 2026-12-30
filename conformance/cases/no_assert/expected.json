@@ -1,0 +1,55 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_nothing",
+     "line": 10,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_print_only",
+     "line": 11,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "Unit::test_nothing",
+     "line": 45,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "TestGroup::test_method_without_assert",
+     "line": 48,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    }
+   ]
+  },
+  {
+   "args": [],
+   "exit": 0,
+   "stdout": [
+    "pkg/tests/test_a.py:10 test_nothing [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
+    "pkg/tests/test_a.py:11 test_print_only [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
+    "pkg/tests/test_a.py:45 Unit::test_nothing [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
+    "pkg/tests/test_a.py:48 TestGroup::test_method_without_assert [py-no-assert] nothing can fail this test; assert the outcome, or delete it",
+    "test-audit: scanned 1 files, 4 findings {\"py-no-assert\": 4}"
+   ]
+  }
+ ]
+}

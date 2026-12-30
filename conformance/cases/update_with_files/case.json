@@ -1,0 +1,8 @@
+{
+ "steps": [
+  [
+   "--update-baseline",
+   "pkg/tests/test_a.py"
+  ]
+ ]
+}

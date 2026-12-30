@@ -1,0 +1,37 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_grep_source",
+     "line": 7,
+     "rule": "py-source-grep",
+     "hint": "the test reads source text instead of running it; run the code and assert what it does",
+     "category": "no-outcome"
+    },
+    {
+     "path": "pkg/tests/test_a.py",
+     "test": "test_getsource",
+     "line": 12,
+     "rule": "py-source-grep",
+     "hint": "the test reads source text instead of running it; run the code and assert what it does",
+     "category": "no-outcome"
+    }
+   ]
+  },
+  {
+   "args": [],
+   "exit": 0,
+   "stdout": [
+    "pkg/tests/test_a.py:7 test_grep_source [py-source-grep] the test reads source text instead of running it; run the code and assert what it does",
+    "pkg/tests/test_a.py:12 test_getsource [py-source-grep] the test reads source text instead of running it; run the code and assert what it does",
+    "test-audit: scanned 1 files, 2 findings {\"py-source-grep\": 2}"
+   ]
+  }
+ ]
+}

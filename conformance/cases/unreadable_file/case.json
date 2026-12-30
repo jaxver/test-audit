@@ -1,0 +1,14 @@
+{
+ "steps": [
+  [
+   "--json"
+  ],
+  [],
+  [
+   "--check"
+  ]
+ ],
+ "unreadable": [
+  "pkg/tests/test_b.py"
+ ]
+}

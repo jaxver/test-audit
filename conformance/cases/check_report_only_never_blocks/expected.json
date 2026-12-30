@@ -1,0 +1,29 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--check"
+   ],
+   "exit": 0,
+   "stdout": [
+    "test-audit: scanned 1, violations 0"
+   ]
+  },
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_b.py",
+     "test": "test_three",
+     "line": 1,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,32 @@
+{
+ "steps": [
+  {
+   "args": [
+    "--json",
+    "pkg/tests/test_b.py"
+   ],
+   "exit": 0,
+   "json": [
+    {
+     "path": "pkg/tests/test_b.py",
+     "test": "test_three",
+     "line": 1,
+     "rule": "py-no-assert",
+     "hint": "nothing can fail this test; assert the outcome, or delete it",
+     "category": "no-outcome"
+    }
+   ]
+  },
+  {
+   "args": [
+    "pkg/tests/test_a.py"
+   ],
+   "exit": 0,
+   "stdout": [
+    "pkg/tests/test_a.py:2 test_one [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "pkg/tests/test_a.py:6 test_two [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
+    "test-audit: scanned 1 files, 2 findings {\"py-cannot-fail\": 2}"
+   ]
+  }
+ ]
+}
