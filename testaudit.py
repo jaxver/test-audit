@@ -1834,6 +1834,9 @@ class Scanner:
             found.extend(f for f in self._py_overlap_findings(module, tests) if f.test not in dup_names)
         if is_python_test_file(path) and not path.endswith("/conftest.py") and path != "conftest.py":
             self._modules.pop(path, None)
+        # Both caches key on this file's nodes too; keeping them would keep every dropped tree alive.
+        self._summaries.clear()
+        self._boundary_reach.clear()
         return found
 
     def _is_cli_arg_forwarding_spy(self, fn: ast.AST, fn_nodes: list[ast.AST] | None = None) -> bool:
