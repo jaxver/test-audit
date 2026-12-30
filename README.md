@@ -4,10 +4,11 @@
 
 Part of [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack).
 
-A local static checker that flags tests which cannot catch a bug. It keeps a small
-set of rules it can be precise about, never reads test names, comments or
-formatting, and neither imports nor runs the tests it scans. It currently checks
-Python test files.
+A local static checker for fast structural sanity checks on tests. It looks for a
+few code shapes, such as an assertion that is always true. It is not a general
+detector of weak or wrong tests, and it misses most of them. It never reads test
+names, comments or formatting, and neither imports nor runs the tests it scans.
+It currently checks Python test files.
 
 ## Run from a checkout
 

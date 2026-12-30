@@ -3,7 +3,7 @@ name = "test-audit"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Flags tests that cannot catch a bug"
+description = "Fast structural sanity checks for tests"
 
 [[bin]]
 name = "test-audit"
