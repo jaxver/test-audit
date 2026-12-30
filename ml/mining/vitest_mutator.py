@@ -14,8 +14,10 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -46,15 +48,16 @@ MIN_MUTANTS = 5
 MIN_VB_MUTANTS = 3
 MIN_ZERO_KILL_MUTANTS = 2
 MIN_BOUNDARY_EQ_VB = 6
+MAX_SUT_SPAN_LINES = 250
 DELETION_MUTATORS = frozenset({"BlockStatement"})
 RETURN_REPLACE_MUTATORS = frozenset({
     "BooleanLiteral",
-    "StringLiteral",
     "ArrayDeclaration",
     "ObjectLiteral",
     "ArrowFunction",
 })
 TS_MOCK_RE = re.compile(r"\b(vi\.mock|jest\.mock|vi\.fn|jest\.fn|spyOn)\b")
+TS_WEAK_MATCHER_RE = re.compile(r"\b(toBeDefined|toBeTruthy|toBeFalsy|not\.toThrow|toHaveBeenCalled)\b")
 
 
 def m2_is_running() -> bool:
@@ -77,6 +80,78 @@ def has_ts_mocks(rec: dict[str, Any] | None) -> bool:
         return True
     blob = rec.get("test_code_normalized", "") + "\n" + "\n".join(rec.get("inlined_helpers") or [])
     return TS_MOCK_RE.search(blob) is not None
+
+
+def _norm_ts_selector(selector: str) -> str:
+    if "::" in selector:
+        file_part, name_part = selector.split("::", 1)
+    else:
+        file_part, name_part = "", selector
+    norm_name = re.sub(r"\s+", " ", name_part.replace(" > ", " ")).strip()
+    return f"{file_part}::{norm_name}"
+
+
+def _recent_git_files(repo_dir: Path, n_commits: int = 15) -> set[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "log", f"-n{int(n_commits)}", "--name-only", "--pretty=format:"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except Exception:
+        return set()
+    if proc.returncode != 0:
+        return set()
+    return {line.strip().replace("\\", "/") for line in proc.stdout.split("\n") if line.strip()}
+
+
+def suspicion_score(rec: dict[str, Any], recent_files: set[str]) -> float:
+    ss = rec.get("static_signals") or {}
+    score = 0.0
+    if ss.get("cannot_fail"):
+        score += 4.0
+    mocks = int(ss.get("mock_setups", 0))
+    if mocks >= 1 or has_ts_mocks(rec):
+        score += 3.0 * min(max(mocks, 1), 4)
+    asserts = int(ss.get("assertions", 0))
+    if asserts == 0:
+        score += 2.5
+    elif asserts == 1:
+        score += 1.5
+    if TS_WEAK_MATCHER_RE.search(rec.get("test_code_normalized", "")):
+        score += 1.5
+    fp = str(rec.get("file_path") or "").replace("\\", "/")
+    sp = str(rec.get("sut_file_path") or "").replace("\\", "/")
+    if fp in recent_files or sp in recent_files:
+        score += 2.0
+    return score
+
+
+def _select_with_control(
+    items: list[tuple[float, str, Any]],
+    limit: int,
+    seed: str,
+) -> list[tuple[str, Any]]:
+    if not items or limit <= 0:
+        return []
+    ordered = sorted(items, key=lambda x: (-x[0], x[1]))
+    if len(ordered) <= limit:
+        return [("suspicious", x[2]) for x in ordered]
+    n_susp = round(limit * 0.8)
+    if limit >= 3:
+        n_susp = min(n_susp, limit - 1)
+    n_susp = max(0, min(n_susp, len(ordered)))
+    selected: list[tuple[str, Any]] = [("suspicious", x[2]) for x in ordered[:n_susp]]
+    rest = ordered[n_susp:]
+    n_ctrl = min(limit - n_susp, len(rest))
+    if n_ctrl > 0:
+        rng = random.Random(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16))
+        picked_ctrl = rng.sample(rest, n_ctrl)
+        selected.extend(("random_control", x[2]) for x in picked_ctrl)
+    return selected
 
 
 def detect_vitest_repo(repo_dir: Path) -> tuple[bool, str]:
@@ -248,8 +323,17 @@ def parse_stryker_report(
     report: dict[str, Any],
     repo_id: str,
     records_by_selector: dict[str, dict[str, Any]] | None = None,
+    *,
+    require_record: bool | None = None,
+    skipped_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Stryker JSON report (perTest) using mock-bypass and value/branch guards."""
+    if require_record is None:
+        require_record = records_by_selector is not None
+    norm_lookup: dict[str, dict[str, Any]] = {}
+    for k, v in (records_by_selector or {}).items():
+        norm_lookup[_norm_ts_selector(k)] = v
+
     test_id_to_meta: dict[str, tuple[str, str]] = {}
     stats_by_test: dict[str, dict[str, int]] = {}
 
@@ -320,6 +404,19 @@ def parse_stryker_report(
     out: list[dict[str, Any]] = []
     for key, st in sorted(stats_by_test.items()):
         rec = (records_by_selector or {}).get(key)
+        if rec is None and norm_lookup:
+            rec = norm_lookup.get(_norm_ts_selector(key))
+        if require_record and rec is None:
+            if skipped_out is not None:
+                skipped_out.append({
+                    "repo_id": repo_id,
+                    "test_selector": key,
+                    "language": "typescript",
+                    "reason": "unpaired_bystander",
+                    "stats": st,
+                })
+            continue
+        canonical_key = rec["test_selector"] if rec is not None else key
         cov = st["covered"]
         killed = st["killed"]
         vb_cov = st["vb_covered"]
@@ -335,7 +432,7 @@ def parse_stryker_report(
                 reason = "MOCK_BYPASS_DEFECT"
             else:
                 reason = "sut_unreached_no_mocks"
-        elif killed == 0 and (cov >= MIN_ZERO_KILL_MUTANTS or ret_cov >= 1):
+        elif killed == 0 and (vb_cov >= MIN_ZERO_KILL_MUTANTS or ret_cov >= 1):
             label = "DEFECT"
             reason = "VACUOUS_ZERO_KILL"
         elif vb_cov >= MIN_VB_MUTANTS and vb_killed == 0:
@@ -360,7 +457,7 @@ def parse_stryker_report(
         if label is not None:
             row: dict[str, Any] = {
                 "repo_id": repo_id,
-                "test_selector": key,
+                "test_selector": canonical_key,
                 "language": "typescript",
                 "label": label,
                 "verdict_reason": reason,
@@ -369,6 +466,14 @@ def parse_stryker_report(
             if rec is not None:
                 row["record"] = rec
             out.append(row)
+        elif skipped_out is not None:
+            skipped_out.append({
+                "repo_id": repo_id,
+                "test_selector": canonical_key,
+                "language": "typescript",
+                "reason": reason,
+                "stats": st,
+            })
     return out
 
 
@@ -390,6 +495,7 @@ def run_repo(
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
+    skipped_out: Path | None = None,
 ) -> dict[str, Any]:
     if repo_id in _load_aidev_holdout(aidev_holdout):
         return {"repo_id": repo_id, "skipped": "aidev_holdout_repo", "emitted": 0}
@@ -418,11 +524,29 @@ def run_repo(
         key = (rec["sut_file_path"], int(sp[0]), int(sp[1]))
         targets.setdefault(key, []).append(rec)
 
+    recent_files = _recent_git_files(repo_dir, n_commits=15)
+    skipped_buf: list[dict[str, Any]] = []
+    scored_targets: list[tuple[float, str, tuple[tuple[str, int, int], list[dict[str, Any]]]]] = []
+    for (sut_file, start, end), group in targets.items():
+        if start > 0 and end >= start and (end - start) > MAX_SUT_SPAN_LINES:
+            skipped_buf.append({
+                "repo_id": repo_id,
+                "test_selector": f"{sut_file}:{start}-{end}",
+                "language": "typescript",
+                "reason": f"span_too_large_{end - start}",
+                "stats": {},
+            })
+            continue
+        score = max(suspicion_score(r, recent_files) for r in group)
+        scored_targets.append((score, f"{sut_file}:{start}-{end}", ((sut_file, start, end), group)))
+
+    chosen = _select_with_control(scored_targets, limit, seed=f"ts:{repo_id}")
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
     errors: list[str] = []
     broken_symlinks = find_broken_symlinks(repo_dir)
-    for (sut_file, start, end), group in list(targets.items())[:limit]:
+    for slice_name, ((sut_file, start, end), group) in chosen:
         # Remove leftover sandbox dir so Vitest does not discover copied test files
         stale_tmp = repo_dir / ".stryker-tmp"
         if stale_tmp.exists():
@@ -462,18 +586,33 @@ def run_repo(
                 errors.append((p.stdout + p.stderr)[-300:])
                 continue
             report = json.loads(report_path.read_text(encoding="utf-8"))
-            rows = parse_stryker_report(report, repo_id, records_by_selector=by_sel)
+            rows = parse_stryker_report(
+                report,
+                repo_id,
+                records_by_selector=by_sel,
+                require_record=True,
+                skipped_out=skipped_buf,
+            )
             with open(out_path, "a", encoding="utf-8") as fh:
                 for row in rows:
+                    row["selection_slice"] = slice_name
                     fh.write(json.dumps(row) + "\n")
                     fh.flush()
                     emitted += 1
 
+    if skipped_out is not None and skipped_buf:
+        skipped_out.parent.mkdir(parents=True, exist_ok=True)
+        with open(skipped_out, "a", encoding="utf-8") as sfh:
+            for item in skipped_buf:
+                sfh.write(json.dumps(item) + "\n")
+            sfh.flush()
+
     return {
         "repo_id": repo_id,
         "ts_records_total": len([r for r in records if r.get("language") == "typescript"]),
-        "targets": min(len(targets), limit),
+        "targets": len(chosen),
         "emitted": emitted,
+        "skipped_count": len(skipped_buf),
         "errors": errors[:2],
     }
 
@@ -484,6 +623,7 @@ def main() -> None:
     parser.add_argument("--repo-id", default=None)
     parser.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--out", type=Path, default=DEFAULT_SCRATCH / "mined_ts_pairs.jsonl")
+    parser.add_argument("--skipped-out", type=Path, default=None)
     parser.add_argument("--concurrency", type=int, default=0, help="0=auto (1 if training active else 4)")
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--sandbox-docker", action="store_true")
@@ -511,6 +651,7 @@ def main() -> None:
         docker_image=args.docker_image,
         aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,
+        skipped_out=args.skipped_out,
     )
     print(json.dumps(summary, indent=2), flush=True)
 

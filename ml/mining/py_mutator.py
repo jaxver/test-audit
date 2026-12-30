@@ -421,8 +421,15 @@ def classify_case_verdict(
             return "DEFECT", "MOCK_BYPASS_DEFECT", stats
         return None, "sut_unreached_no_mocks", stats
 
-    # Vacuous zero-kill: even short 1-3 line wrappers with >=2 valid mutants or >=1 return mutant
-    if total_kills == 0 and (len(valid) >= MIN_ZERO_KILL_MUTANTS or len(ret_m) >= 1):
+    if summary.get("sut_resolved") is False and summary.get("other_only_unreferenced") is True:
+        return None, "no_sut_in_test_only_hooks", stats
+
+    # Guard against import/collection-time crash masking (exit code 2 -> invalid)
+    if total_kills == 0 and (stats["invalid"] >= 5 or stats["invalid"] > stats["valid"]):
+        return None, f"high_invalid_mutant_rate_inv={stats['invalid']}_valid={stats['valid']}", stats
+
+    # Vacuous zero-kill: require value/branch or return mutants so deletion-only hooks skip
+    if total_kills == 0 and (len(vb) >= MIN_ZERO_KILL_MUTANTS or len(ret_m) >= 1):
         return "DEFECT", "VACUOUS_ZERO_KILL", stats
 
     # 0 value/branch kills: guard against boundary-equivalence when deletion mutants died
@@ -531,6 +538,8 @@ def run_case(
     extra_ro_mounts: dict[str, list[str]] | None = None,
     worker_id: int = 0,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
+    venv_override: Path | None = None,
+    work_dir_override: Path | None = None,
 ) -> dict[str, Any]:
     """Run baseline coverage + deterministic AST mutation probe for a single test record."""
     avail = mem_available_gib()
@@ -541,11 +550,11 @@ def run_case(
     file_path = rec["file_path"]
     test_id = rec["test_id"]
     selector = rec["test_selector"]
-    venv = v3_root / "ml/mut/venv" / repo
+    venv = venv_override if venv_override is not None else (v3_root / "ml/mut/venv" / repo)
     if not (venv / ".ready").is_file():
         return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "venv not ready"}
 
-    work = ensure_work_copy(repo, v3_root, scratch, worker_id=worker_id)
+    work = work_dir_override if work_dir_override is not None else ensure_work_copy(repo, v3_root, scratch, worker_id=worker_id)
     python_bin = str(venv / "bin/python")
     clean_pycache(work)
 
@@ -596,6 +605,27 @@ def run_case(
         if mock_bypass:
             summary["reprint_failed"] = []
             return summary
+
+        if not sut_spans and executed and not has_mock_evidence(rec):
+            try:
+                test_src = (work / file_path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                test_src = ""
+            referenced = False
+            for f in executed:
+                fp = Path(f)
+                stem = fp.stem
+                if stem and stem != "__init__" and re.search(rf"\b{re.escape(stem)}\b", test_src):
+                    referenced = True
+                    break
+                parent_name = fp.parent.name
+                if parent_name and parent_name not in ("src", "app", "lib", "pkg", "tools", "ci") and re.search(rf"\b{re.escape(parent_name)}\b", test_src):
+                    referenced = True
+                    break
+            if not referenced:
+                summary["other_only_unreferenced"] = True
+                summary["reprint_failed"] = []
+                return summary
 
         rest = {f: lines - sut_spans.get(f, set()) for f, lines in executed.items()}
         rest = {f: lines for f, lines in rest.items() if lines}

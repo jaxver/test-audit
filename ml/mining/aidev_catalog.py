@@ -149,7 +149,7 @@ def main() -> None:
             COALESCE(pa.merged_pr_count, 0) AS merged_pr_count
         FROM read_parquet(?) r
         LEFT JOIN pr_agg pa ON {join_key_repo} = pa.join_key
-        WHERE lower(r.{r_lang}) IN ('rust', 'typescript')
+        WHERE lower(r.{r_lang}) IN ('rust', 'typescript', 'python')
           AND (r.{r_lic} IN ({lic_placeholders}) OR lower(r.{r_lic}) IN ({lic_lower}))
         ORDER BY pr_count DESC, stars DESC
     """
@@ -160,17 +160,21 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     rust_path = args.out_dir / "rust_repos.jsonl"
     ts_path = args.out_dir / "ts_repos.jsonl"
+    py_path = args.out_dir / "py_repos.jsonl"
     train_rust_path = args.out_dir / "aidev_train_rust_repos.jsonl"
     train_ts_path = args.out_dir / "aidev_train_ts_repos.jsonl"
+    train_py_path = args.out_dir / "aidev_train_py_repos.jsonl"
     holdout_txt_path = args.out_dir / "aidev_holdout_repos.txt"
 
-    rust_n = ts_n = 0
-    holdout_rust_n = holdout_ts_n = train_rust_n = train_ts_n = 0
-    rust_with_prs = ts_with_prs = 0
+    rust_n = ts_n = py_n = 0
+    holdout_rust_n = holdout_ts_n = holdout_py_n = 0
+    train_rust_n = train_ts_n = train_py_n = 0
+    rust_with_prs = ts_with_prs = py_with_prs = 0
     holdout_names: list[str] = []
     train_names: set[str] = set()
     sample_rust: list[dict[str, Any]] = []
     sample_ts: list[dict[str, Any]] = []
+    sample_py: list[dict[str, Any]] = []
 
     def is_holdout_repo(full_name: str) -> bool:
         return int(hashlib.sha256(full_name.encode("utf-8")).hexdigest(), 16) % 5 == 0
@@ -178,8 +182,10 @@ def main() -> None:
     with (
         open(rust_path, "w", encoding="utf-8") as rf,
         open(ts_path, "w", encoding="utf-8") as tf,
+        open(py_path, "w", encoding="utf-8") as pf,
         open(train_rust_path, "w", encoding="utf-8") as trf,
         open(train_ts_path, "w", encoding="utf-8") as ttf,
+        open(train_py_path, "w", encoding="utf-8") as tpf,
     ):
         for row in rows:
             rec = dict(zip(cols, row))
@@ -215,6 +221,18 @@ def main() -> None:
                     ts_with_prs += 1
                 if len(sample_ts) < 5:
                     sample_ts.append(rec)
+            elif lang == "python":
+                pf.write(json.dumps(rec) + "\n")
+                py_n += 1
+                if held:
+                    holdout_py_n += 1
+                else:
+                    tpf.write(json.dumps(rec) + "\n")
+                    train_py_n += 1
+                if rec["pr_count"] > 0:
+                    py_with_prs += 1
+                if len(sample_py) < 5:
+                    sample_py.append(rec)
 
     holdout_set = set(holdout_names)
     assert not (holdout_set & train_names), "AIDev holdout/train overlap!"
@@ -228,14 +246,19 @@ def main() -> None:
         "rust_repos_with_prs": rust_with_prs,
         "ts_repos": ts_n,
         "ts_repos_with_prs": ts_with_prs,
+        "py_repos": py_n,
+        "py_repos_with_prs": py_with_prs,
         "holdout_rule": "sha256(full_name) % 5 == 0",
         "holdout_total": len(holdout_set),
         "holdout_rust": holdout_rust_n,
         "holdout_ts": holdout_ts_n,
+        "holdout_py": holdout_py_n,
         "train_rust": train_rust_n,
         "train_ts": train_ts_n,
+        "train_py": train_py_n,
         "top_rust": sample_rust,
         "top_ts": sample_ts,
+        "top_py": sample_py,
         "peak_rss_mib": round(rss_mib, 1),
         "elapsed_s": round(time.time() - t0, 1),
     }
@@ -244,6 +267,7 @@ def main() -> None:
     print(
         f"[aidev] rust={rust_n} (train={train_rust_n} holdout={holdout_rust_n}) "
         f"ts={ts_n} (train={train_ts_n} holdout={holdout_ts_n}) "
+        f"py={py_n} (train={train_py_n} holdout={holdout_py_n}) "
         f"peak_rss={rss_mib:.0f}MiB elapsed={summary['elapsed_s']}s",
         flush=True,
     )
