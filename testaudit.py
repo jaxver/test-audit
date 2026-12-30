@@ -603,10 +603,10 @@ def _negates(a: ast.expr, b: ast.expr) -> bool:
     return False
 
 
-def cannot_fail_line(method: str, nodes: list[ast.AST]) -> int | None:
+def cannot_fail_line(nodes: list[ast.AST]) -> int | None:
     """Line of the first assertion that cannot fail, if any."""
-    # A literal ``assert True`` beside another way to fail, or in a no-throw test, is a reached marker.
-    marker_ok = bool(NO_THROW_NAME.search(method)) or any(
+    # A literal ``assert True`` beside another way to fail is a reached marker.
+    marker_ok = any(
         isinstance(n, ast.Raise)
         or (isinstance(n, ast.Call) and call_name(n) == "fail")
         or (isinstance(n, ast.Assert) and isinstance(n.test, ast.Constant) and not n.test.value)
@@ -1901,7 +1901,7 @@ class Scanner:
                             break
             for rule in dict.fromkeys(rules):
                 found.append(Finding(path, name, fn.lineno, rule, HINTS[rule], category=CATEGORIES.get(rule)))
-            if (line := cannot_fail_line(method, fn_nodes)) is not None:
+            if (line := cannot_fail_line(fn_nodes)) is not None:
                 rule = "py-cannot-fail"
                 found.append(Finding(path, name, line, rule, HINTS[rule], category=CATEGORIES.get(rule)))
             found.extend(self._py_advisory_findings(module, name, fn, summary, set(rules), all_nodes=fn_nodes))

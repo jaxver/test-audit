@@ -1843,12 +1843,3 @@ def test_unittest_assertion_that_cannot_fail_is_flagged(tmp_path, assertion):
 def test_python_assertion_that_can_fail_is_clean(tmp_path, body):
     found = py(tmp_path, f"def test_value():\n    {body}\n")
     assert "py-cannot-fail" not in found.get("test_value", set())
-
-
-def test_python_reached_marker_in_a_no_throw_test_is_clean(tmp_path):
-    found = py(tmp_path, """
-        def test_close_does_not_raise():
-            close()
-            assert True
-    """)
-    assert "py-cannot-fail" not in found.get("test_close_does_not_raise", set())
