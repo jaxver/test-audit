@@ -70,8 +70,9 @@ success, 1 baseline violation, 2 tool error (including an unreadable file).
 
 - Rules are heuristic. Assertion helpers the scanner cannot resolve can produce
   false positives.
-- Scan a trusted checkout. The checker reads source files on disk and does not
-  upload them. It does not modify tests.
+- Scan a trusted checkout. The checker reads source files on disk, does not
+  modify tests and uploads nothing, unless you pass `--model-endpoint`: that
+  sends test and production code to the URL you give.
 
 `tools/mutation_evidence.py` is a separate offline helper that reads mutation
 reports. The CLI does not use it.
