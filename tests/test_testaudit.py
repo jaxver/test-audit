@@ -1807,3 +1807,17 @@ def test_scan_of_many_files_matches_scanning_each_alone(tmp_path):
     for path in paths:
         alone |= keys(Scanner(tmp_path).scan([path]))
     assert keys(Scanner(tmp_path).scan(paths)) == alone
+
+
+def test_unreadable_source_is_a_tool_error_not_a_silent_skip(tmp_path, monkeypatch, capsys):
+    write(tmp_path, "pkg/tests/test_sample.py", "def test_nothing():\n    compute(1)\n")
+    real = Path.read_text
+
+    def fail(self, *args, **kwargs):
+        if self.name == "test_sample.py":
+            raise OSError(5, "read failed")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail)
+    assert main(["--root", str(tmp_path)]) == 2
+    assert "read failed" in capsys.readouterr().err

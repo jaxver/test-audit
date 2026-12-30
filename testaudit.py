@@ -885,7 +885,7 @@ class Scanner:
         if path not in self._modules:
             try:
                 tree = ast.parse((self.root / path).read_text(encoding="utf-8-sig", errors="replace"))
-            except (OSError, SyntaxError, ValueError):
+            except (SyntaxError, ValueError):
                 self._modules[path] = None
             else:
                 self._modules[path] = PythonModule(self, path, tree)
@@ -915,10 +915,7 @@ class Scanner:
 
     def tokens(self, path: str) -> frozenset[str]:
         if path not in self._tokens:
-            try:
-                text = (self.root / path).read_text(encoding="utf-8-sig", errors="replace")
-            except OSError:
-                text = ""
+            text = (self.root / path).read_text(encoding="utf-8-sig", errors="replace")
             self._tokens[path] = frozenset(re.findall(r"\w+", text))
         return self._tokens[path]
 
