@@ -596,6 +596,7 @@ def classify_case_verdict(
     vb_assert_kills = sum(m["outcome"] == "caught-assert" for m in vb)
     ret_survived = sum(m["outcome"] == "survived" for m in ret_m)
     del_kills = sum(m["outcome"] in ("caught-assert", "caught-crash") for m in del_m)
+    del_assert_kills = sum(m["outcome"] == "caught-assert" for m in del_m)
     surviving_diffs = [
         {"file": m.get("file"), "line": m.get("line"), "op": m.get("op"), "before": m.get("before"), "after": m.get("after")}
         for m in vb
@@ -617,11 +618,12 @@ def classify_case_verdict(
         "ret_survived": ret_survived,
         "del_valid": len(del_m),
         "del_kills": del_kills,
+        "del_assert_kills": del_assert_kills,
         "kill_rate": round(total_kills / len(valid), 4) if valid else None,
         "strict_ok": len(vb) >= 1 and vb_assert_kills == len(vb),
         "S": vb_survived,
         "A": vb_assert_kills,
-        "C": caught_crash + sum(m["outcome"] == "caught-assert" for m in del_m),
+        "C": caught_crash,
         "surviving_diffs": surviving_diffs,
     }
 
@@ -650,6 +652,7 @@ def classify_case_verdict(
         valid_behavioral=len(vb),
         ret_valid=len(ret_m),
         ret_survived=ret_survived,
+        del_assert_kills=del_assert_kills,
         surviving_diffs=surviving_diffs,
         rec=rec,
         test_selector=str((rec or {}).get("test_selector") or summary.get("case") or ""),

@@ -48,6 +48,25 @@ _RUST_ASSERT_LOG_RE = re.compile(
     r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches|should\s+panic|did\s+not\s+panic|expected\s+panic|panicked\s+at.*tests?/)",
     re.IGNORECASE,
 )
+_RUST_PANIC_LOC_RE = re.compile(r"panicked at (?:[^:\n]+:\s*)?([^\s:'\"]+\.rs):(\d+)")
+_RUST_1_PASSED_RE = re.compile(r"\b1 passed;\s*0 failed\b")
+
+
+def panic_in_test_span(output: str, test_file: str = "", test_span: list[int] | None = None) -> bool:
+    if not test_file:
+        return False
+    norm_t = test_file.replace("\\", "/")
+    t_name = Path(norm_t).name
+    for m in _RUST_PANIC_LOC_RE.finditer(output):
+        pfile = m.group(1).replace("\\", "/")
+        pline = int(m.group(2))
+        if pfile == norm_t or pfile.endswith("/" + norm_t) or norm_t.endswith("/" + pfile) or Path(pfile).name == t_name:
+            if test_span and len(test_span) == 2 and test_span[0] > 0 and test_span[1] >= test_span[0]:
+                if int(test_span[0]) <= pline <= int(test_span[1]):
+                    return True
+            else:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -224,8 +243,9 @@ def filter_covered_mutants(
     mutants: list[dict[str, Any]],
     covered_lines: dict[str, set[int]],
     sut_file: str,
+    sut_spans: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Keep only mutants on llvm-cov covered lines; return (kept, filtered_count)."""
+    """Keep only mutants on llvm-cov covered lines; prefer sut_spans when non-empty."""
     norm_sut = sut_file.replace("\\", "/")
     kept: list[dict[str, Any]] = []
     filtered = 0
@@ -242,6 +262,11 @@ def filter_covered_mutants(
             filtered += 1
             continue
         kept.append(m)
+    if sut_spans and kept:
+        span_kept = [m for m in kept if ((m.get("span") or {}).get("start") or {}).get("line") in sut_spans]
+        if span_kept:
+            filtered += len(kept) - len(span_kept)
+            kept = span_kept
     return kept, filtered
 
 
@@ -514,17 +539,23 @@ def _select_test_binary(
         )
         if p.returncode == 0 and f"{test_selector}: test" in p.stdout:
             return exe
-    return executables[0]
+    return None
 
 
-def classify_rust_log(returncode: int, output: str, is_del: bool, timed_out: bool) -> tuple[str, str | None]:
+def classify_rust_log(
+    returncode: int,
+    output: str,
+    is_del: bool,
+    timed_out: bool,
+    *,
+    test_file: str = "",
+    test_span: list[int] | None = None,
+) -> tuple[str, str | None]:
     if returncode == 0 and not timed_out:
         return "MissedMutant", None
     if timed_out:
         return "Timeout", "C"
-    if is_del:
-        return "CaughtMutant", "C"
-    if _RUST_ASSERT_LOG_RE.search(output):
+    if _RUST_ASSERT_LOG_RE.search(output) or panic_in_test_span(output, test_file, test_span):
         return "CaughtMutant", "A"
     return "CaughtMutant", "C"
 
@@ -539,16 +570,16 @@ def _run_slots_batch(
     build_jobs: int = 2,
     sandbox_docker: bool = False,
     docker_image: str = "postgres:17",
-) -> list[SchemataOutcome]:
+    test_file: str = "",
+    test_span: list[int] | None = None,
+) -> list[SchemataOutcome] | None:
     """Run all schemata slots (plus slot 0 baseline) in a single container/loop."""
     slots = [0] + [a.slot for a in arms]
-    arm_by_slot = {a.slot: a for a in arms}
     outcomes: list[SchemataOutcome] = []
 
     with tempfile.TemporaryDirectory(prefix="rsbatch_") as tmp:
         tmp_path = Path(tmp)
         script = tmp_path / "run_slots.sh"
-        slots_arg = " ".join(str(s) for s in slots)
         out_dir_cont = "/rsout" if sandbox_docker else str(tmp_path)
         script_body = (
             "#!/bin/sh\n"
@@ -607,6 +638,12 @@ def _run_slots_batch(
                     except ValueError:
                         continue
 
+        # Verify slot 0 baseline actually ran and passed exactly 1 test
+        s0_log_file = tmp_path / "s_0.log"
+        s0_log = s0_log_file.read_text(encoding="utf-8", errors="replace") if s0_log_file.is_file() else ""
+        if rc_map.get(0) != 0 or not _RUST_1_PASSED_RE.search(s0_log):
+            return None
+
         per_dt = round(elapsed / max(1, len(slots)), 4)
         for arm in arms:
             rc = rc_map.get(arm.slot)
@@ -619,7 +656,14 @@ def _run_slots_batch(
             genre = str(arm.mutant.get("genre") or "")
             repl = str(arm.mutant.get("replacement") or "").strip()
             is_del = genre == "FnValue" and repl == "()"
-            summ, kind = classify_rust_log(rc, log_txt, is_del, timed_out)
+            summ, kind = classify_rust_log(
+                rc,
+                log_txt,
+                is_del,
+                timed_out,
+                test_file=test_file,
+                test_span=test_span,
+            )
             outcomes.append(SchemataOutcome(arm.mutant, summ, kind, per_dt))
     return outcomes
 
@@ -637,13 +681,16 @@ def run_schemata_for_test(
     sandbox_docker: bool = False,
     docker_image: str = "postgres:17",
     max_arms: int = DEFAULT_MAX_ARMS_PER_CHUNK,
+    test_file: str = "",
+    test_span: list[int] | None = None,
+    sut_spans: set[int] | None = None,
 ) -> tuple[bool, list[SchemataOutcome], int, str]:
     """Run single-compile schemata for one Rust test.
 
     Returns (schemata_ok, outcomes, filtered_uncovered, note).
     If schemata_ok is False, callers should fall back to `cargo mutants --in-place`.
     """
-    kept, filtered = filter_covered_mutants(listed_mutants, covered_lines, sut_file)
+    kept, filtered = filter_covered_mutants(listed_mutants, covered_lines, sut_file, sut_spans=sut_spans)
     if not kept:
         return True, [], filtered, "no_covered_mutants"
 
@@ -651,7 +698,7 @@ def run_schemata_for_test(
     root_info = detect_crate_root(repo_dir, sut_file)
     if root_info is None:
         return False, [], filtered, "no_crate_root"
-    _crate_root, helper_rel = root_info
+    crate_root, helper_rel = root_info
     sut_path = repo_dir / sut_file
     helper_path = repo_dir / helper_rel
     if not sut_path.is_file() or not helper_path.is_file():
@@ -672,6 +719,7 @@ def run_schemata_for_test(
         executables: list[str] = []
         arm_ranges: list[ArmRange] = []
         compiled_ok = False
+        has_main = (crate_root / "src" / "main.rs").is_file()
         for _ in range(MAX_COMPILE_PRUNE_ROUNDS):
             if not active:
                 break
@@ -688,7 +736,7 @@ def run_schemata_for_test(
                 break
             sut_path.write_text(rendered, encoding="utf-8")
             cmd = ["cargo", "test", "--no-run", "--message-format=json"]
-            if helper_rel.endswith("src/lib.rs") and "::" in test_selector:
+            if helper_rel.endswith("src/lib.rs") and not has_main and "::" in test_selector:
                 cmd.insert(2, "--lib")
             proc = _run_cargo(
                 cmd,
@@ -734,7 +782,11 @@ def run_schemata_for_test(
             build_jobs=build_jobs,
             sandbox_docker=sandbox_docker,
             docker_image=docker_image,
+            test_file=test_file,
+            test_span=test_span,
         )
+        if slot_outcomes is None:
+            return False, [], filtered, "baseline_not_runnable"
         return True, pruned_outcomes + slot_outcomes, filtered, "ok"
     finally:
         sut_path.write_bytes(orig_sut)

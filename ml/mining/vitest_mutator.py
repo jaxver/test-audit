@@ -61,6 +61,7 @@ MIN_ZERO_KILL_MUTANTS = 2
 MIN_BOUNDARY_EQ_VB = 6
 MAX_SUT_SPAN_LINES = 250
 DELETION_MUTATORS = frozenset({"BlockStatement"})
+NON_BEHAVIORAL_MUTATORS = frozenset({"StringLiteral"})
 RETURN_REPLACE_MUTATORS = frozenset({
     "BooleanLiteral",
     "ArrayDeclaration",
@@ -366,6 +367,7 @@ def parse_stryker_report(
             "vb_killed": 0,
             "ret_covered": 0,
             "ret_survived": 0,
+            "del_assert_kills": 0,
             "S": 0,
             "A": 0,
             "C": 0,
@@ -387,9 +389,12 @@ def parse_stryker_report(
                 continue
             status_reason = str(m.get("statusReason") or "")
             mutator_name = str(m.get("mutatorName") or "")
+            if mutator_name in NON_BEHAVIORAL_MUTATORS:
+                continue
             is_vb = mutator_name not in DELETION_MUTATORS
             is_ret = mutator_name in RETURN_REPLACE_MUTATORS
             kill_bucket = _classify_stryker_kill(status, status_reason, is_vb)
+            del_kill_kind = _classify_stryker_kill(status, status_reason, True) if not is_vb else None
             line_no = ((m.get("location") or {}).get("start") or {}).get("line")
             covered_ids = list(dict.fromkeys(str(x) for x in (m.get("coveredBy") or [])))
             killed_ids = list(dict.fromkeys(str(x) for x in (m.get("killedBy") or [])))
@@ -427,10 +432,15 @@ def parse_stryker_report(
                 stats_by_test[key]["killed"] += 1
                 if is_vb:
                     stats_by_test[key]["vb_killed"] += 1
-                if kill_bucket == "A":
-                    stats_by_test[key]["A"] += 1
+                    if kill_bucket == "A":
+                        stats_by_test[key]["A"] += 1
+                    else:
+                        stats_by_test[key]["C"] += 1
                 else:
-                    stats_by_test[key]["C"] += 1
+                    if del_kill_kind == "A":
+                        stats_by_test[key]["del_assert_kills"] += 1
+                    else:
+                        stats_by_test[key]["C"] += 1
                 if kid not in covered_ids:
                     stats_by_test[key]["covered"] += 1
                     if is_vb:
@@ -470,11 +480,18 @@ def parse_stryker_report(
                 valid_behavioral=st["vb_covered"],
                 ret_valid=st["ret_covered"],
                 ret_survived=st["ret_survived"],
+                del_assert_kills=st["del_assert_kills"],
                 surviving_diffs=s_diffs,
                 rec=rec,
                 test_selector=canonical_key,
             )
-            st_out: dict[str, Any] = {**st, "assert_kill_rate": sac_stats["assert_kill_rate"], "surviving_diffs": sac_stats["surviving_diffs"]}
+            st_out: dict[str, Any] = {
+                **st,
+                "vb_valid": st["vb_covered"],
+                "ret_valid": st["ret_covered"],
+                "assert_kill_rate": sac_stats["assert_kill_rate"],
+                "surviving_diffs": sac_stats["surviving_diffs"],
+            }
             st = st_out
 
         if label is not None:
@@ -578,6 +595,7 @@ def run_repo(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
+    defects_cnt = 0
     errors: list[str] = []
     broken_symlinks = find_broken_symlinks(repo_dir)
     for slice_name, ((sut_file, start, end), group) in chosen:
@@ -634,6 +652,8 @@ def run_repo(
                     fh.write(json.dumps(row) + "\n")
                     fh.flush()
                     emitted += 1
+                    if row.get("label") == "DEFECT":
+                        defects_cnt += 1
 
     if skipped_out is not None and skipped_buf:
         skipped_out.parent.mkdir(parents=True, exist_ok=True)
@@ -647,6 +667,7 @@ def run_repo(
         "ts_records_total": len([r for r in records if r.get("language") == "typescript"]),
         "targets": len(chosen),
         "emitted": emitted,
+        "defects": defects_cnt,
         "skipped_count": len(skipped_buf),
         "errors": errors[:2],
     }
