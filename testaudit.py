@@ -188,7 +188,7 @@ CS_TEST_ATTR = re.compile(
     r"[\[,]\s*(?:\w+\.)*(?:\w*Fact|\w*Theory|\w*TestMethod|TestCaseSource|TestCase|Test)(?:Attribute)?\s*(?=[\](,])"
 )
 CS_METHOD = re.compile(
-    r"^[ \t]*((?:\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]\s*)*)"
+    r"^[ \t]*((?:\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]\s*(?:#[^\n]*\n\s*)*)*)"
     r"((?:(?:public|private|protected|internal|static|async|override|virtual|sealed|unsafe|new|extern|partial)\s+)*)"
     r"(?!(?:return|await|new|throw|else|var|using|yield|case|goto)\b)"
     r"[\w.?\[\],]+(?:<[^;{}()=]*>)?[?\[\]]*\s+"
@@ -266,6 +266,10 @@ def csharp_methods(text: str) -> Iterator[tuple[str, str, int, str]]:
         stripped = rest.lstrip()
         offset = after + len(rest) - len(stripped)
         name = match.group(3)
+        constraint = re.match(r"where\b[^{;=]*(?==>)", stripped)
+        if constraint:
+            offset += constraint.end()
+            stripped = stripped[constraint.end() :]
         if stripped.startswith("=>"):
             end = statement_end(text, offset)
             yield name, match.group(1), match.start(), text[offset:end]

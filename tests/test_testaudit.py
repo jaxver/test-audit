@@ -788,3 +788,16 @@ def test_csharp_non_test_attributes_are_not_counted(tmp_path, capsys, attribute)
     write(tmp_path, "App.Tests/SampleTests.cs", f"public class T\n{{\n    {attribute}\n    public void Runs() {{ }}\n}}\n")
     assert main(["--root", str(tmp_path)]) == 0
     assert "scanned 0 tests in 1 files" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "private static T Named<T>(string id) where T : class =>\n        Find<T>(id);\n\n    [Fact]\n    public void Runs() { }",
+        "#if FAKE\n    [RealFact]\n#else\n    [OtherFact]\n#endif\n    public void Runs() { }",
+    ],
+)
+def test_csharp_test_after_a_constrained_arrow_method_or_inside_if_attributes_is_counted(tmp_path, capsys, body):
+    write(tmp_path, "App.Tests/SampleTests.cs", f"public class T\n{{\n    {body}\n}}\n")
+    assert main(["--root", str(tmp_path)]) == 0
+    assert "scanned 1 tests in 1 files" in capsys.readouterr().out
