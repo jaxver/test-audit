@@ -30,10 +30,10 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from holdout_guard import HoldoutGuard  # noqa: E402
 from rust_schemata import SchemataOutcome, build_rust_env, run_schemata_for_test  # noqa: E402
-from sac_verdict import classify_sac, taint_suspicion_score  # noqa: E402
+from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score  # noqa: E402
 
 RUST_ASSERT_LOG_RE = re.compile(
-    r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches)",
+    r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches|should\s+panic|did\s+not\s+panic|expected\s+panic|panicked\s+at.*tests?/)",
     re.IGNORECASE,
 )
 
@@ -102,14 +102,20 @@ def _select_with_control(
     items: list[tuple[float, str, Any]],
     limit: int,
     seed: str,
+    selection_mode: str = "suspicious",
 ) -> list[tuple[str, Any]]:
     if not items or limit <= 0:
         return []
+    if selection_mode == "random":
+        rng = random.Random(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16))
+        ordered_key = sorted(items, key=lambda x: x[1])
+        picked = ordered_key if len(ordered_key) <= limit else rng.sample(ordered_key, limit)
+        return [("holdout_random", x[2]) for x in picked]
     ordered = sorted(items, key=lambda x: (-x[0], x[1]))
     if len(ordered) <= limit:
         return [("suspicious", x[2]) for x in ordered]
-    n_susp = round(limit * 0.8)
-    if limit >= 3:
+    n_susp = round(limit * 0.85)
+    if limit >= 4:
         n_susp = min(n_susp, limit - 1)
     n_susp = max(0, min(n_susp, len(ordered)))
     selected: list[tuple[str, Any]] = [("suspicious", x[2]) for x in ordered[:n_susp]]
@@ -573,6 +579,7 @@ def run_repo(
     aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
     skipped_out: Path | None = None,
+    selection_mode: str = "suspicious",
 ) -> dict[str, Any]:
     if repo_id in _load_aidev_holdout(aidev_holdout):
         return {"repo_id": repo_id, "skipped": "aidev_holdout_repo", "emitted": 0}
@@ -598,20 +605,21 @@ def run_repo(
         ]
     recent_files = _recent_git_files(repo_dir, n_commits=15)
     scored_recs = [(suspicion_score(r, recent_files), r["test_selector"], r) for r in rust_records]
-    chosen = _select_with_control(scored_recs, limit, seed=f"rust:{repo_id}")
+    chosen = _select_with_control(scored_recs, limit, seed=f"rust:{repo_id}", selection_mode=selection_mode)
 
     results = []
     skipped = []
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def _record_skip(selector: str, reason: str, stats: dict[str, Any] | None = None) -> None:
-        item = {
+    def _record_skip(selector: str, reason: str, stats: dict[str, Any] | None = None, *, slice_name: str = "suspicious", rec: dict[str, Any] | None = None) -> None:
+        item: dict[str, Any] = {
             "repo_id": repo_id,
             "test_selector": selector,
             "language": "rust",
             "reason": reason,
             "stats": stats or {},
         }
+        attach_sac_metadata(item, label=None, reason=reason, stats=stats or {}, sampling_slice=slice_name, rec=rec)
         skipped.append(item)
         if skipped_out is not None:
             skipped_out.parent.mkdir(parents=True, exist_ok=True)
@@ -752,12 +760,13 @@ def run_repo(
                 "stats": stats,
                 "record": rec,
             }
+            attach_sac_metadata(row, label=label, reason=reason, stats=stats, sampling_slice=slice_name, rec=rec)
             with open(out_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
                 fh.flush()
             results.append(row)
         else:
-            _record_skip(rec["test_selector"], reason, stats)
+            _record_skip(rec["test_selector"], reason, stats, slice_name=slice_name, rec=rec)
 
     return {
         "repo_id": repo_id,
@@ -785,6 +794,7 @@ def main() -> None:
     parser.add_argument("--sandbox-docker", action="store_true")
     parser.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE)
     parser.add_argument("--aidev-holdout", type=Path, default=None)
+    parser.add_argument("--selection-mode", choices=("suspicious", "random"), default="suspicious")
     parser.add_argument("--skip-holdout-check", action="store_true")
     args = parser.parse_args()
 
@@ -814,6 +824,7 @@ def main() -> None:
         aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,
         skipped_out=args.skipped_out,
+        selection_mode=args.selection_mode,
     )
     print(json.dumps(summary, indent=2), flush=True)
 

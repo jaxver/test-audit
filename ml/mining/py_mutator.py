@@ -212,6 +212,15 @@ def pytest_nodeid(
     return f"{test}::{test_id}"
 
 
+IMAGE_PY_VENV = Path("/opt/pyminer-venv")
+_TB_FRAME_RE = re.compile(r"^([^\s:]+\.py):(\d+): in ", re.MULTILINE)
+_TEST_FILE_NAME_RE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$", re.IGNORECASE)
+
+
+def _is_image_python(venv: Path, use_image_python: bool) -> bool:
+    return use_image_python or venv == IMAGE_PY_VENV
+
+
 def sandbox_run(
     repo: str,
     test_file: str,
@@ -226,7 +235,9 @@ def sandbox_run(
     repo_subdirs: dict[str, str] | None = None,
     extra_ro_mounts: dict[str, list[str]] | None = None,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
+    use_image_python: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    in_image = _is_image_python(venv, use_image_python)
     subdir = _active_subdir(repo, test_file, repo_subdirs)
     cwd = work / subdir if subdir else work
     # Put mutated work tree src/root strictly FIRST on PYTHONPATH to override editable .pth entries
@@ -281,14 +292,19 @@ def sandbox_run(
         str(cwd),
         "--entrypoint",
         "/usr/bin/timeout",
-        "-v",
-        "/usr:/usr:ro",
-        "-v",
-        "/etc/passwd:/etc/passwd:ro",
-        "-v",
-        "/etc/alternatives:/etc/alternatives:ro",
-        "-v",
-        f"{venv}:{venv}:ro",
+    ]
+    if not in_image:
+        cmd += [
+            "-v",
+            "/usr:/usr:ro",
+            "-v",
+            "/etc/passwd:/etc/passwd:ro",
+            "-v",
+            "/etc/alternatives:/etc/alternatives:ro",
+            "-v",
+            f"{venv}:{venv}:ro",
+        ]
+    cmd += [
         "-v",
         f"{work}:{work}",
         "-v",
@@ -337,7 +353,15 @@ def test_argv(
     ]
 
 
-def _classify_raw(returncode: int, stdout: str, stderr: str) -> str:
+def _is_test_frame(frame_path: str, test_file: str) -> bool:
+    norm = frame_path.replace("\\", "/")
+    norm_t = test_file.replace("\\", "/")
+    if norm_t and (norm == norm_t or norm.endswith("/" + norm_t) or norm_t.endswith("/" + norm) or Path(norm).name == Path(norm_t).name):
+        return True
+    return _TEST_FILE_NAME_RE.search(norm) is not None
+
+
+def _classify_raw(returncode: int, stdout: str, stderr: str, test_file: str = "") -> str:
     text = stdout + stderr
     if returncode == 0:
         return "survived"
@@ -345,12 +369,22 @@ def _classify_raw(returncode: int, stdout: str, stderr: str) -> str:
         return "caught-crash"
     if returncode != 1:
         return "invalid"
-    is_assert = any(mark in text for mark in ("AssertionError", "\nE   assert", "Failed: DID NOT"))
-    return "caught-assert" if is_assert else "caught-crash"
+    if any(mark in text for mark in ("AssertionError", "\nE   assert", "Failed: DID NOT", "DID NOT RAISE", "assertRaises", "pytest.raises")):
+        return "caught-assert"
+    # Check final traceback frame before the `E   ` exception line:
+    # if the exception fired on the test file's own expression/assertion line, classify as oracle kill (A).
+    err_pos = text.find("\nE   ")
+    tb_slice = text[:err_pos] if err_pos != -1 else text
+    frames = _TB_FRAME_RE.findall(tb_slice)
+    if frames:
+        last_file = frames[-1][0]
+        if _is_test_frame(last_file, test_file):
+            return "caught-assert"
+    return "caught-crash"
 
 
-def classify_outcome(proc: subprocess.CompletedProcess[str]) -> str:
-    return _classify_raw(proc.returncode, proc.stdout, proc.stderr)
+def classify_outcome(proc: subprocess.CompletedProcess[str], test_file: str = "") -> str:
+    return _classify_raw(proc.returncode, proc.stdout, proc.stderr, test_file=test_file)
 
 
 _BATCH_DRIVER_SCRIPT = r"""
@@ -431,6 +465,7 @@ def run_batch_mutants(
     repo_subdirs: dict[str, str] | None = None,
     extra_ro_mounts: dict[str, list[str]] | None = None,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
+    use_image_python: bool = False,
 ) -> tuple[dict[int, str], set[str]]:
     """Run all mutants (plus per-file reprint controls) inside ONE offline Docker container.
 
@@ -483,6 +518,7 @@ def run_batch_mutants(
             repo_subdirs=repo_subdirs,
             extra_ro_mounts=extra_ro_mounts,
             docker_image=docker_image,
+            use_image_python=use_image_python,
         )
     finally:
         for target, orig in backups.items():
@@ -504,6 +540,7 @@ def run_batch_mutants(
                 int(item.get("rc", 2)),
                 str(item.get("stdout", "")),
                 str(item.get("stderr", "")),
+                test_file=file_path,
             )
     return outcomes, set(data.get("reprint_failed") or [])
 
@@ -588,13 +625,18 @@ def classify_case_verdict(
         "surviving_diffs": surviving_diffs,
     }
 
+    if summary.get("unresolved_sut"):
+        return None, "unresolved_sut", stats
+
     if summary.get("mock_bypass"):
         if has_mock_evidence(rec):
             return "DEFECT", "MOCK_BYPASS_DEFECT", stats
         return None, "sut_unreached_no_mocks", stats
 
-    if summary.get("sut_resolved") is False and summary.get("other_only_unreferenced") is True:
-        return None, "no_sut_in_test_only_hooks", stats
+    if summary.get("zero_sut"):
+        if has_mock_evidence(rec):
+            return "DEFECT", "MOCK_BYPASS_DEFECT", stats
+        return None, "sut_unreached_no_mocks", stats
 
     # Guard against import/collection-time crash masking (exit code 2 -> invalid)
     if total_kills == 0 and (stats["invalid"] >= 5 or stats["invalid"] > stats["valid"]):
@@ -628,6 +670,7 @@ def run_baseline(
     repo_subdirs: dict[str, str] | None = None,
     extra_ro_mounts: dict[str, list[str]] | None = None,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
+    use_image_python: bool = False,
 ) -> tuple[bool, dict[str, set[int]], str, int]:
     python_bin = str(venv / "bin/python")
     (out / "rc").write_text(
@@ -645,6 +688,7 @@ def run_baseline(
         repo_subdirs=repo_subdirs,
         extra_ro_mounts=extra_ro_mounts,
         docker_image=docker_image,
+        use_image_python=use_image_python,
     )
     passed = proc.returncode == 0 and " passed" in proc.stdout
     executed: dict[str, set[int]] = {}
@@ -664,6 +708,7 @@ def run_baseline(
             repo_subdirs=repo_subdirs,
             extra_ro_mounts=extra_ro_mounts,
             docker_image=docker_image,
+            use_image_python=use_image_python,
         )
 
     cov_json = out / "cov.json"
@@ -706,6 +751,7 @@ def run_case(
     venv_override: Path | None = None,
     work_dir_override: Path | None = None,
     batch_mode: bool = True,
+    use_image_python: bool = False,
 ) -> dict[str, Any]:
     """Run baseline coverage + deterministic AST mutation probe for a single test record."""
     avail = mem_available_gib()
@@ -717,7 +763,8 @@ def run_case(
     test_id = rec["test_id"]
     selector = rec["test_selector"]
     venv = venv_override if venv_override is not None else (v3_root / "ml/mut/venv" / repo)
-    if not (venv / ".ready").is_file():
+    in_image = _is_image_python(venv, use_image_python)
+    if not in_image and not (venv / ".ready").is_file():
         return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "venv not ready"}
 
     work = work_dir_override if work_dir_override is not None else ensure_work_copy(repo, v3_root, scratch, worker_id=worker_id)
@@ -738,6 +785,7 @@ def run_case(
                 repo_subdirs=repo_subdirs,
                 extra_ro_mounts=extra_ro_mounts,
                 docker_image=docker_image,
+                use_image_python=in_image,
             )
         except subprocess.TimeoutExpired:
             return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "baseline timeout"}
@@ -754,47 +802,31 @@ def run_case(
             summary["tail"] = tail
             return summary
 
+        # Include both resolved_sut and 1-hop resolved_sut_callees; never fall back to unrelated stage="other" files
         sut_spans: dict[str, set[int]] = {}
-        for s in rec.get("resolved_sut") or []:
+        for s in list(rec.get("resolved_sut") or []) + list(rec.get("resolved_sut_callees") or []):
             sp = s.get("line_span")
             if s.get("path") and sp and len(sp) == 2:
                 sut_spans.setdefault(s["path"], set()).update(range(int(sp[0]), int(sp[1]) + 1))
+
+        if not sut_spans:
+            summary.update(zero_sut=False, mock_bypass=not executed, sut_resolved=False, unresolved_sut=True)
+            summary["reprint_failed"] = []
+            return summary
 
         sut_hit = {f: lines & sut_spans.get(f, set()) for f, lines in executed.items()}
         sut_hit = {f: lines for f, lines in sut_hit.items() if lines}
         mock_bypass = not executed
         summary.update(
-            zero_sut=bool(sut_spans) and not sut_hit,
+            zero_sut=not sut_hit,
             mock_bypass=mock_bypass,
-            sut_resolved=bool(sut_spans),
+            sut_resolved=True,
+            unresolved_sut=False,
         )
-        if mock_bypass:
+        if mock_bypass or not sut_hit:
             summary["reprint_failed"] = []
             return summary
 
-        if not sut_spans and executed and not has_mock_evidence(rec):
-            try:
-                test_src = (work / file_path).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                test_src = ""
-            referenced = False
-            for f in executed:
-                fp = Path(f)
-                stem = fp.stem
-                if stem and stem != "__init__" and re.search(rf"\b{re.escape(stem)}\b", test_src):
-                    referenced = True
-                    break
-                parent_name = fp.parent.name
-                if parent_name and parent_name not in ("src", "app", "lib", "pkg", "tools", "ci") and re.search(rf"\b{re.escape(parent_name)}\b", test_src):
-                    referenced = True
-                    break
-            if not referenced:
-                summary["other_only_unreferenced"] = True
-                summary["reprint_failed"] = []
-                return summary
-
-        rest = {f: lines - sut_spans.get(f, set()) for f, lines in executed.items()}
-        rest = {f: lines for f, lines in rest.items() if lines}
         rng = random.Random(f"{repo}::{selector}")
         unreadable: dict[str, bool] = {}
 
@@ -852,10 +884,7 @@ def run_case(
             return batches, metas, mid
 
         next_id = 0
-        for stage, pool in (("sut", sut_hit), ("other", rest)):
-            ran = [m for m in summary["mutants"] if m["outcome"] != "invalid"]
-            if stage == "other" and len(ran) >= MIN_MUTANTS and any(m["outcome"] != "survived" for m in ran):
-                break
+        for stage, pool in (("sut", sut_hit),):
             batches, metas, next_id = _prepare_stage_batches(stage, pool, next_id)
             if not metas:
                 continue
@@ -876,6 +905,7 @@ def run_case(
                         repo_subdirs=repo_subdirs,
                         extra_ro_mounts=extra_ro_mounts,
                         docker_image=docker_image,
+                        use_image_python=in_image,
                     )
                 except subprocess.TimeoutExpired:
                     outcomes_map, bad_files = {}, set()
@@ -921,8 +951,9 @@ def run_case(
                                 repo_subdirs=repo_subdirs,
                                 extra_ro_mounts=extra_ro_mounts,
                                 docker_image=docker_image,
+                                use_image_python=in_image,
                             )
-                            unreadable[f] = classify_outcome(ctrl) != "survived"
+                            unreadable[f] = classify_outcome(ctrl, test_file=file_path) != "survived"
                         if unreadable[f]:
                             continue
                         target.write_text(meta["source"], encoding="utf-8")
@@ -938,8 +969,9 @@ def run_case(
                             repo_subdirs=repo_subdirs,
                             extra_ro_mounts=extra_ro_mounts,
                             docker_image=docker_image,
+                            use_image_python=in_image,
                         )
-                        result = classify_outcome(proc)
+                        result = classify_outcome(proc, test_file=file_path)
                     except subprocess.TimeoutExpired:
                         result = "caught-crash"
                     except Exception:

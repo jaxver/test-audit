@@ -159,6 +159,96 @@ fn extract_call_arg(s: &str, marker: &str) -> Option<String> {
     None
 }
 
+fn split_inline_callback_body(stmt: &str) -> Option<Vec<String>> {
+    let trimmed = stmt.trim();
+    if !(trimmed.contains("=> {") || trimmed.contains("=>{")) {
+        return None;
+    }
+    let is_cb_wrapper = trimmed.starts_with("it(")
+        || trimmed.starts_with("it.")
+        || trimmed.starts_with("test(")
+        || trimmed.starts_with("test.")
+        || trimmed.starts_with("beforeEach(")
+        || trimmed.starts_with("beforeAll(");
+    if !is_cb_wrapper {
+        return None;
+    }
+    let open = trimmed.find('{')?;
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    let mut close_opt = None;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            in_str = b;
+        } else if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                close_opt = Some(i);
+                break;
+            }
+        }
+        prev = b;
+    }
+    let close = close_opt?;
+    let tail = trimmed[close + 1..].trim();
+    if !matches!(tail, "" | ")" | ");") {
+        return None;
+    }
+    let body = &trimmed[open + 1..close];
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut p_depth = 0i32;
+    in_str = 0;
+    prev = 0;
+    for (i, &b) in body.as_bytes().iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            p_depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            p_depth = (p_depth - 1).max(0);
+        } else if b == b';' && p_depth == 0 {
+            let piece = body[start..i].trim();
+            if !piece.is_empty() {
+                parts.push(piece.to_string());
+            }
+            start = i + 1;
+        }
+        prev = b;
+    }
+    let rem = body[start..].trim();
+    if !rem.is_empty() {
+        parts.push(rem.to_string());
+    }
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+fn push_logical_stmt(stmts: &mut Vec<String>, raw: &str) {
+    let cleaned = raw.trim().trim_end_matches(';').trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    if let Some(inner) = split_inline_callback_body(cleaned) {
+        for part in inner {
+            stmts.push(part);
+        }
+    } else {
+        stmts.push(cleaned.to_string());
+    }
+}
+
 fn join_logical_statements(src: &str) -> Vec<String> {
     let mut stmts = Vec::new();
     let mut buf = String::new();
@@ -207,12 +297,12 @@ fn join_logical_statements(src: &str) -> Vec<String> {
         }
         if depth <= 0 {
             depth = 0;
-            stmts.push(buf.trim().trim_end_matches(';').trim().to_string());
+            push_logical_stmt(&mut stmts, &buf);
             buf.clear();
         }
     }
     if !buf.trim().is_empty() {
-        stmts.push(buf.trim().trim_end_matches(';').trim().to_string());
+        push_logical_stmt(&mut stmts, &buf);
     }
     stmts
 }
@@ -310,6 +400,7 @@ fn is_mock_setup_expr(s: &str) -> bool {
         "mockImplementation",
         ".Returns(",
         ".ReturnsAsync(",
+        "Substitute.For<",
         "return_value",
         "returning(",
     ]
@@ -632,6 +723,7 @@ pub(super) fn compute_taint_signals(
         .map(str::to_string);
 
     let mut env: HashMap<String, u8> = HashMap::new();
+    let mut mock_callables: HashSet<String> = HashSet::new();
     let mut mock_configured_vals: HashSet<String> = HashSet::new();
     let mut setenv_keys: HashSet<String> = HashSet::new();
     let mut mock_targets_resolved_sut = false;
@@ -729,15 +821,19 @@ pub(super) fn compute_taint_signals(
                             taint |= f;
                         }
                     }
-                    if is_mock_setup_expr(&rhs) {
+                    if is_mock_setup_expr(&rhs) || expr_invokes_mock_callable(&rhs, &mock_callables) {
                         taint |= TAINT_MOCK_VAL;
                     }
                     if taint == 0 && (is_pure_literal_expr(&rhs) || reads_setenv_key(&rhs, &setenv_keys)) {
                         taint |= TAINT_LITERAL;
                     }
                 }
+                let assigns_mock = is_mock_setup_expr(&rhs);
                 for v in vars {
                     let clean = v.rsplit('.').next().unwrap_or(&v).to_string();
+                    if assigns_mock && !clean.is_empty() && !matches!(clean.as_str(), "return_value" | "side_effect") {
+                        mock_callables.insert(clean.clone());
+                    }
                     if taint != 0 {
                         env.insert(clean, taint);
                     }
@@ -768,6 +864,9 @@ pub(super) fn compute_taint_signals(
             if let Some(&f) = env.get(&id) {
                 taint |= f;
             }
+        }
+        if !inline_sut_call && expr_invokes_mock_callable(stmt, &mock_callables) {
+            taint |= TAINT_MOCK_VAL;
         }
 
         let is_env_roundtrip = reads_setenv_key(stmt, &setenv_keys) && !inline_sut_call;
@@ -835,6 +934,38 @@ pub(super) fn compute_taint_signals(
         sut_branch_count,
         test_distinct_sut_calls: distinct_sut_calls.len(),
     }
+}
+
+fn expr_invokes_mock_callable(expr: &str, mock_callables: &HashSet<String>) -> bool {
+    if mock_callables.is_empty() {
+        return false;
+    }
+    let bytes = expr.as_bytes();
+    for m in mock_callables {
+        if m.is_empty() {
+            continue;
+        }
+        let mut pos = 0usize;
+        while let Some(rel) = expr[pos..].find(m.as_str()) {
+            let start = pos + rel;
+            let end = start + m.len();
+            let before_ok = start == 0 || !is_ident_char(bytes[start - 1]);
+            if before_ok {
+                let after = &expr[end..];
+                if after.starts_with('(') {
+                    return true;
+                }
+                if let Some(rest) = after.strip_prefix('.') {
+                    // Explicitly exclude Moq `.Object` wrappers passed into real SUT constructors
+                    if !rest.starts_with("Object") && rest.contains('(') {
+                        return true;
+                    }
+                }
+            }
+            pos = end;
+        }
+    }
+    false
 }
 
 fn reads_setenv_key(expr: &str, setenv_keys: &HashSet<String>) -> bool {

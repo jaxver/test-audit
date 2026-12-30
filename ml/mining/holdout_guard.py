@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import hashlib
 import json
 import os
 import re
@@ -146,9 +147,17 @@ def _record_module_pairs(rec: dict[str, Any]) -> set[tuple[str, str]]:
 
 
 class HoldoutGuard:
-    """Rejects candidates overlapping with holdout (and optionally dev_pool)."""
+    """Rejects candidates overlapping with holdout_v1, holdout_v2 (and optionally dev_pool)."""
 
-    def __init__(self, v3_root: Path = DEFAULT_V3_ROOT, *, print_summary: bool = True) -> None:
+    def __init__(
+        self,
+        v3_root: Path = DEFAULT_V3_ROOT,
+        *,
+        holdout_v2_dir: Path | None = None,
+        v2_manifest_path: Path | None = None,
+        aidev_holdout_v2_path: Path | None = None,
+        print_summary: bool = True,
+    ) -> None:
         self.v3_root = Path(v3_root)
         self.ml_root = self.v3_root / "ml"
         self.repos_root = self.v3_root / "repos"
@@ -162,6 +171,11 @@ class HoldoutGuard:
         self.dev_mod_pairs: set[tuple[str, str]] = set()
         self.known_selectors: set[tuple[str, str]] = set()
         self.known_test_keys: set[tuple[str, str, str]] = set()
+        self.holdout_v2_repos: set[str] = set()
+        self.holdout_v2_mod_pairs: set[tuple[str, str]] = set()
+        self.holdout_v2_selectors: set[tuple[str, str]] = set()
+        self.holdout_v2_test_keys: set[tuple[str, str, str]] = set()
+        self.holdout_v2_code_hashes: set[str] = set()
 
         # Future-proof: load ml/holdout_ids.txt if present
         holdout_txt = self.ml_root / "holdout_ids.txt"
@@ -222,13 +236,63 @@ class HoldoutGuard:
         self.holdout_only_repos = self.holdout_repos - self.dev_repos
         assert len(self.holdout_mod_pairs) > 0, "Holdout module exclusion set is empty!"
 
+        # Load holdout_v2 (sealed 4-language benchmark) when present
+        v2_dir = Path(holdout_v2_dir) if holdout_v2_dir is not None else (self.v3_root / "holdout_v2")
+        v2_pairs = v2_dir / "v2_holdout_pairs.jsonl"
+        if v2_pairs.is_file():
+            self.loaded_sources.append(str(v2_pairs))
+            with open(v2_pairs, encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    rec = row.get("record") or {}
+                    repo = str(row.get("repo_id") or rec.get("repo_id") or "")
+                    if repo:
+                        self.holdout_v2_repos.add(repo)
+                    self.holdout_v2_mod_pairs |= _record_module_pairs({**rec, "repo_id": repo}) if repo else set()
+                    sel = str(row.get("test_selector") or rec.get("test_selector") or "")
+                    if repo and sel:
+                        self.holdout_v2_selectors.add((repo, sel))
+                    fp = str(rec.get("file_path") or "")
+                    tid = str(rec.get("test_id") or "")
+                    if repo and fp and tid:
+                        self.holdout_v2_test_keys.add((repo, fp, tid))
+                    chash = row.get("code_hash")
+                    if not chash:
+                        txt = str(rec.get("test_code_normalized") or "").strip()
+                        if len(txt) >= 40:
+                            chash = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                    if chash:
+                        self.holdout_v2_code_hashes.add(str(chash))
+
+        v2_manifest = (
+            Path(v2_manifest_path)
+            if v2_manifest_path is not None
+            else Path(__file__).resolve().parents[1] / "splits" / "v2_holdout_manifest.json"
+        )
+        if v2_manifest.is_file():
+            self.loaded_sources.append(str(v2_manifest))
+            mdata = json.loads(v2_manifest.read_text(encoding="utf-8"))
+            for repo in mdata.get("repos") or []:
+                self.holdout_v2_repos.add(str(repo))
+
+        if aidev_holdout_v2_path is not None and Path(aidev_holdout_v2_path).is_file():
+            self.loaded_sources.append(str(aidev_holdout_v2_path))
+            for raw in Path(aidev_holdout_v2_path).read_text(encoding="utf-8").splitlines():
+                tok = raw.strip()
+                if tok and not tok.startswith("#"):
+                    self.holdout_v2_repos.add(tok)
+
         if print_summary:
             print(
                 f"[holdout_guard] holdout_ids={len(self.holdout_ids)} "
                 f"holdout_rows={holdout_rows} dev_rows={dev_rows} "
                 f"holdout_only_repos={sorted(self.holdout_only_repos)} "
                 f"holdout_mod_pairs={len(self.holdout_mod_pairs)} "
-                f"dev_mod_pairs={len(self.dev_mod_pairs)}",
+                f"dev_mod_pairs={len(self.dev_mod_pairs)} "
+                f"holdout_v2_repos={len(self.holdout_v2_repos)} "
+                f"holdout_v2_hashes={len(self.holdout_v2_code_hashes)}",
                 flush=True,
             )
 
@@ -237,6 +301,7 @@ class HoldoutGuard:
         rec: dict[str, Any],
         *,
         exclude_dev_modules: bool = True,
+        exclude_holdout_v2: bool = True,
         check_word_sut: bool = True,
     ) -> str | None:
         repo = rec.get("repo_id", "")
@@ -246,6 +311,19 @@ class HoldoutGuard:
         mods = _record_module_pairs(rec)
         if mods & self.holdout_mod_pairs:
             return "holdout_module"
+
+        if exclude_holdout_v2:
+            if repo in self.holdout_v2_repos:
+                return "holdout_v2_repo"
+            if mods & self.holdout_v2_mod_pairs:
+                return "holdout_v2_module"
+            if (repo, rec.get("test_selector", "")) in self.holdout_v2_selectors:
+                return "holdout_v2_test"
+            if (repo, rec.get("file_path", ""), rec.get("test_id", "")) in self.holdout_v2_test_keys:
+                return "holdout_v2_test"
+            txt = str(rec.get("test_code_normalized") or "").strip()
+            if len(txt) >= 40 and hashlib.sha256(txt.encode("utf-8")).hexdigest() in self.holdout_v2_code_hashes:
+                return "holdout_v2_code_hash"
 
         if check_word_sut:
             rel_file = rec.get("file_path", "")

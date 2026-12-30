@@ -15,7 +15,8 @@ from typing import Any
 STRONG_NEG_ASSERT_RATE = 0.70
 
 NEG_ASSERT_RE = re.compile(
-    r"\b(is_none|is_err|is_empty|toBeNull|toBeUndefined|toBeFalsy|toBe\(false\)|toEqual\(\[\]\)|not\.toHaveBeenCalled|is None|== None)\b"
+    r"\b(is_none|is_err|is_empty|toBeNull|toBeUndefined|toBeFalsy|toBe\(false\)|toEqual\(\[\]\)|not\.toHaveBeenCalled|is None|== None|assertIsNone|assertFalse|assertRaises|pytest\.raises|Assert\.Throws|Should\.Throw|should_panic|toThrow)\b"
+    r"|assertEqual\([^,]+,\s*None\)"
 )
 NEG_SEL_RE = re.compile(
     r"(returns_none|no_data|empty|absent|missing|garbage|without|false|no-op|does nothing|prints nothing|no_link)",
@@ -104,6 +105,36 @@ def classify_sac(
     if a >= 1 or c >= 1:
         return None, f"ambiguous_partial_kill_S={s}_A={a}_C={c}", stats
     return None, f"indeterminate_S={s}_A={a}_C={c}_vb={vb}", stats
+
+
+def attach_sac_metadata(
+    row: dict[str, Any],
+    *,
+    label: str | None,
+    reason: str,
+    stats: dict[str, Any],
+    sampling_slice: str,
+    rec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach standardized v2 (S, A, C) metadata to emitted or skipped rows."""
+    row["sampling_slice"] = sampling_slice
+    row["sac_counts"] = {
+        "S": int(stats.get("S", 0) or 0),
+        "A": int(stats.get("A", 0) or 0),
+        "C": int(stats.get("C", 0) or 0),
+        "vb_valid": int(stats.get("vb_valid", stats.get("valid_behavioral", 0)) or 0),
+        "ret_valid": int(stats.get("ret_valid", 0) or 0),
+        "assert_kill_rate": stats.get("assert_kill_rate"),
+    }
+    if label == "DEFECT":
+        row["defect_subtype"] = reason
+    elif label == "OK":
+        row["defect_subtype"] = "OK"
+    else:
+        row["defect_subtype"] = "AMBIGUOUS"
+    if rec is not None:
+        row["record"] = rec
+    return row
 
 
 def taint_suspicion_score(rec: dict[str, Any], recent_files: set[str] | None = None) -> float:

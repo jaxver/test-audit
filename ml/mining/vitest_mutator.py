@@ -31,12 +31,13 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from holdout_guard import HoldoutGuard  # noqa: E402
-from sac_verdict import classify_sac, taint_suspicion_score  # noqa: E402
+from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score  # noqa: E402
 
 STRYKER_ASSERT_RE = re.compile(
-    r"(AssertionError|ChaiError|JestAssertionError|expected\s+.+\s+to\s+|toHaveBeenCalled|toBe|toEqual|toStrictEqual|toContain|toMatch)",
+    r"(AssertionError|ChaiError|JestAssertionError|expected\s+.+\s+to\s+|toHaveBeenCalled|toBe|toEqual|toStrictEqual|toContain|toMatch|toThrow|rejects|did not throw|expected\s+.*\s+to throw)",
     re.IGNORECASE,
 )
+STRYKER_TEST_FRAME_RE = re.compile(r"at\s+[^\n]*\.(test|spec)\.[jt]sx?:\d+", re.IGNORECASE)
 STRYKER_CRASH_RE = re.compile(
     r"(TypeError|ReferenceError|RangeError|SyntaxError|Cannot read propert|is not a function|Timeout)",
     re.IGNORECASE,
@@ -130,14 +131,20 @@ def _select_with_control(
     items: list[tuple[float, str, Any]],
     limit: int,
     seed: str,
+    selection_mode: str = "suspicious",
 ) -> list[tuple[str, Any]]:
     if not items or limit <= 0:
         return []
+    if selection_mode == "random":
+        rng = random.Random(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16))
+        ordered_key = sorted(items, key=lambda x: x[1])
+        picked = ordered_key if len(ordered_key) <= limit else rng.sample(ordered_key, limit)
+        return [("holdout_random", x[2]) for x in picked]
     ordered = sorted(items, key=lambda x: (-x[0], x[1]))
     if len(ordered) <= limit:
         return [("suspicious", x[2]) for x in ordered]
-    n_susp = round(limit * 0.8)
-    if limit >= 3:
+    n_susp = round(limit * 0.85)
+    if limit >= 4:
         n_susp = min(n_susp, limit - 1)
     n_susp = max(0, min(n_susp, len(ordered)))
     selected: list[tuple[str, Any]] = [("suspicious", x[2]) for x in ordered[:n_susp]]
@@ -320,6 +327,10 @@ def _classify_stryker_kill(status: str, status_reason: str, is_vb: bool) -> str:
         return "C"
     if STRYKER_ASSERT_RE.search(status_reason):
         return "A"
+    # If the top stack frame in statusReason is a test file, count as oracle kill (A)
+    first_frame = re.search(r"at\s+[^\n]+", status_reason)
+    if first_frame and STRYKER_TEST_FRAME_RE.search(first_frame.group(0)):
+        return "A"
     if STRYKER_CRASH_RE.search(status_reason):
         return "C"
     # Default conservatively when Stryker omits statusReason on a behavioral kill
@@ -475,17 +486,18 @@ def parse_stryker_report(
                 "verdict_reason": reason,
                 "stats": st,
             }
-            if rec is not None:
-                row["record"] = rec
+            attach_sac_metadata(row, label=label, reason=reason, stats=st, sampling_slice="suspicious", rec=rec)
             out.append(row)
         elif skipped_out is not None:
-            skipped_out.append({
+            srow: dict[str, Any] = {
                 "repo_id": repo_id,
                 "test_selector": canonical_key,
                 "language": "typescript",
                 "reason": reason,
                 "stats": st,
-            })
+            }
+            attach_sac_metadata(srow, label=None, reason=reason, stats=st, sampling_slice="suspicious", rec=rec)
+            skipped_out.append(srow)
     return out
 
 
@@ -508,6 +520,7 @@ def run_repo(
     aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
     skipped_out: Path | None = None,
+    selection_mode: str = "suspicious",
 ) -> dict[str, Any]:
     if repo_id in _load_aidev_holdout(aidev_holdout):
         return {"repo_id": repo_id, "skipped": "aidev_holdout_repo", "emitted": 0}
@@ -561,7 +574,7 @@ def run_repo(
         score = max(suspicion_score(r, recent_files) for r in group)
         scored_targets.append((score, f"{sut_file}:{start}-{end}", ((sut_file, start, end), group)))
 
-    chosen = _select_with_control(scored_targets, limit, seed=f"ts:{repo_id}")
+    chosen = _select_with_control(scored_targets, limit, seed=f"ts:{repo_id}", selection_mode=selection_mode)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
@@ -617,6 +630,7 @@ def run_repo(
             with open(out_path, "a", encoding="utf-8") as fh:
                 for row in rows:
                     row["selection_slice"] = slice_name
+                    row["sampling_slice"] = slice_name
                     fh.write(json.dumps(row) + "\n")
                     fh.flush()
                     emitted += 1
@@ -650,6 +664,7 @@ def main() -> None:
     parser.add_argument("--sandbox-docker", action="store_true")
     parser.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE)
     parser.add_argument("--aidev-holdout", type=Path, default=None)
+    parser.add_argument("--selection-mode", choices=("suspicious", "random"), default="suspicious")
     parser.add_argument("--skip-holdout-check", action="store_true")
     args = parser.parse_args()
 
@@ -673,6 +688,7 @@ def main() -> None:
         aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,
         skipped_out=args.skipped_out,
+        selection_mode=args.selection_mode,
     )
     print(json.dumps(summary, indent=2), flush=True)
 
