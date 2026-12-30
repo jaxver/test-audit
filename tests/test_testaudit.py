@@ -294,19 +294,6 @@ def test_python_perf_test_without_bound_is_flagged(tmp_path):
     assert found == {"test_load_latency": {"py-perf-unbounded"}}
 
 
-def test_python_name_claims_failure_without_negative_assertion_is_flagged(tmp_path):
-    found = py(tmp_path, """
-        def test_route_rejects_unknown_car(client):
-            response = client.post("/cars", json={"id": "x"})
-            assert response.json() == {"id": "x"}
-
-        def test_route_rejects_unknown_driver(client):
-            response = client.post("/drivers", json={"id": "x"})
-            assert response.status_code == 422
-    """)
-    assert found == {"test_route_rejects_unknown_car": {"py-name-claims-failure"}}
-
-
 def test_python_skips_non_test_functions_and_vendored_skills(tmp_path):
     rel = write(tmp_path, ".agents/skills/x/tests/test_v.py", "def test_v():\n    run()\n")
     assert Scanner(tmp_path).scan_file(rel) == []
@@ -670,27 +657,6 @@ def test_python_raising_validators_and_timeouts_count_as_assertions(tmp_path, ca
     assert py(tmp_path, f"import asyncio\n\ndef test_cascade_leaves_valid_state():\n    aggregate = cascade()\n    {call}\n") == {}
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["test_broadcast_failure_does_not_escape_into_ingest", "test_link_failure_never_blocks_the_pr", "test_close_does_not_raise"],
-)
-def test_python_name_declaring_no_throw_is_not_no_assert(tmp_path, name):
-    assert py(tmp_path, f"def {name}():\n    service.ingest(broken_broadcaster())\n") == {}
-
-
-def test_python_named_accept_path_with_raising_sibling_is_clean(tmp_path):
-    assert py(tmp_path, """
-        import pytest
-
-        def test_manifest_rejects_hash_mismatch():
-            with pytest.raises(ManifestError):
-                verify_digest(bad_manifest())
-
-        def test_manifest_accepts_matching_archive_identity():
-            load_archive(matching_manifest())
-    """) == {}
-
-
 def test_python_helper_that_only_ensures_a_file_is_not_an_assertion(tmp_path):
     write(tmp_path, "pkg/tests/metrics_logger.py", "def append_metric(name, value):\n    _ensure_header(name)\n")
     found = py(tmp_path, """
@@ -720,35 +686,11 @@ def test_python_hypothesis_find_counts_as_assertion(tmp_path):
     """) == {}
 
 
-def test_python_not_none_of_a_rejection_message_is_not_weak(tmp_path):
-    assert py(tmp_path, """
-        def test_placeholder_reason_is_rejected():
-            assert reason_problem("tbd") is not None
-    """) == {}
-
-
 def test_python_nonzero_exit_code_and_stderr_are_negative_assertions(tmp_path):
     assert py(tmp_path, """
         def test_main_throttle_chain_exhausts_and_fails(capsys):
             assert run_pi.main() == 3
             assert "throttled" in capsys.readouterr().err
-    """) == {}
-
-
-def test_csharp_named_accept_path_with_raising_sibling_is_clean(tmp_path):
-    assert cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void Assessment_RejectsPartialTrace()
-        {
-            Assert.Throws<ArgumentException>(() => Build(present: 1));
-        }
-
-        [Fact]
-        public void Assessment_AllowsNoTrace()
-        {
-            new Assessment(trace: null);
-        }
-    }
     """) == {}
 
 
@@ -838,16 +780,13 @@ def test_python_methods_patched_on_a_module_instance_still_count(tmp_path):
 def test_report_only_rules_are_reported_but_not_ratcheted(tmp_path, capsys):
     write(tmp_path, "pkg/service.py", "def compute(): ...\n")
     write(tmp_path, "pkg/tests/test_a.py", """
-def test_route_rejects_unknown_car(client):
-    assert client.post("/cars").json() == {"id": "x"}
-
 def test_forwards(monkeypatch):
     monkeypatch.setattr("pkg.service.compute", fake)
     assert fake.calls == [1]
 """)
     write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
     assert main(["--root", str(tmp_path), "--json"]) == 0
-    assert {row["rule"] for row in json.loads(capsys.readouterr().out)} == {"py-name-claims-failure", "py-spy-only"}
+    assert {row["rule"] for row in json.loads(capsys.readouterr().out)} == {"py-spy-only"}
     assert main(["--root", str(tmp_path), "--check"]) == 0
 
 
@@ -1416,9 +1355,6 @@ def test_python_fixture_content_constant_loop_argv_echo_zero_claim_and_stdlib_js
             with pytest.raises(ValueError):
                 run("")
 
-        def test_accepts_secret_without_leaking():
-            run("ok")
-
         def test_stdlib_json_roundtrip():
             assert json.loads(json.dumps({"a": 1})) == {"a": 1}
 
@@ -1429,7 +1365,6 @@ def test_python_fixture_content_constant_loop_argv_echo_zero_claim_and_stdlib_js
     assert "py-fixture-content" in found.get("test_only_checks_fixture_contents", set())
     assert "py-constant-loop" in found.get("test_loops_over_imported_constant", set())
     assert "py-argv-echo" in found.get("test_argv_echo", set())
-    assert "py-zero-assert-claim" in found.get("test_accepts_secret_without_leaking", set())
     assert "py-stdlib-json-roundtrip" in found.get("test_stdlib_json_roundtrip", set())
     assert found.get("test_real_behavior_clean", set()) == set()
 
@@ -1534,14 +1469,6 @@ def test_csharp_advisory_rules_and_clean_negatives(tmp_path):
             }
 
             [Fact]
-            public void Clear_without_seeding()
-            {
-                var vm = new SampleViewModel();
-                vm.ExecuteClear();
-                Assert.Empty(vm.Items);
-            }
-
-            [Fact]
             public async Task Timing_without_bound()
             {
                 var elapsed = await MeasureAsync();
@@ -1590,7 +1517,6 @@ def test_csharp_advisory_rules_and_clean_negatives(tmp_path):
         """,
     )
     assert "cs-render-frame-only" in found.get("Render_frame_via_helper", set())
-    assert "cs-clear-without-seed" in found.get("Clear_without_seeding", set())
     assert "cs-timing-unbounded" in found.get("Timing_without_bound", set())
     assert "cs-reflection-only" in found.get("Reflection_only_check", set())
     assert "cs-compute-count-with-outcome" in found.get("Compute_count_with_outcome", set())
@@ -1744,23 +1670,6 @@ def test_python_fixture_directory_scans_are_not_no_production_call(tmp_path):
     assert found == {}
 
 
-def test_python_name_claims_failure_skips_positive_outcomes_and_conditional_fail_clauses(tmp_path):
-    found = py(tmp_path, """
-        def test_refused_evidence_value_accepts_scalars():
-            value = make_refused_value(42)
-            assert value.payload == 42
-
-        def test_replace_atomically_succeeds_when_dir_open_fails():
-            out = replace_file("a", "b")
-            assert out.written == 2
-
-        def test_persist_keeps_database_when_file_replace_fails():
-            state = persist_record("x")
-            assert state.rows == 1
-    """)
-    assert found == {}
-
-
 def test_python_getter_tautology_flags_keyword_echo_and_allows_computed_and_accept_guards(tmp_path):
     write(tmp_path, "pkg/models.py", "class Item:\n    def __init__(self, a, b): self.a, self.b = a, b\nclass Validated:\n    def __init__(self, x): self.x = x\n")
     found = py(tmp_path, """
@@ -1775,10 +1684,6 @@ def test_python_getter_tautology_flags_keyword_echo_and_allows_computed_and_acce
         def test_checks_computed():
             item = Item(a=1, b="x")
             assert item.total == 2
-
-        def test_item_accepts_sparse_input():
-            item = Item(a=9, b="sparse")
-            assert item.a == 9
 
         def test_validated_rejects_bad():
             with pytest.raises(ValueError):

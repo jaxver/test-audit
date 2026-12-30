@@ -11,9 +11,8 @@ project) that holds one, followed transitively to a fixed depth.
 Rules:
 
 * ``py-no-assert`` / ``cs-no-assert``: nothing can fail the test. A test whose called function also
-  sits inside a raising assertion in a sibling test, or whose name says accepts/allows next to a raising
-  sibling, is a guard accept path; a name that declares no-throw (``does_not_raise``, ``never_blocks``) is
-  the spec. Calls to ``validate*``, ``wait_for(..., timeout)`` and ``hypothesis.find`` count as assertions.
+  sits inside a raising assertion in a sibling test is a guard accept path. Calls to ``validate*``,
+  ``wait_for(..., timeout)`` and ``hypothesis.find`` count as assertions. Test names are never read.
 * ``py-weak-only`` / ``cs-null-only``: every assertion is a non-null, type or non-empty check.
 * ``py-wiring-only``: every assertion is a mock call assertion on a patch of the repository's own code.
 * ``py-internal-mocks``: three or more distinct patches of the repository's own functions or classes. A
@@ -29,7 +28,6 @@ Rules:
   names ``attr``, so the assertion holds whatever the code does.
 * ``py-xfail-non-strict``: an xfail that passes whether or not the bug is fixed.
 * ``py-perf-unbounded``: a timing test that prints or records a duration and compares nothing.
-* ``py-name-claims-failure`` (report only, not ratcheted): the name says rejects/raises/fails, the body has no negative assertion.
 * ``cs-read-call-count``: Moq ``Verify`` of a positive call count (excluding ``Times.Never``) on a read
   method (``Get``/``List``/``Load``...).
 * ``cs-compute-count-with-outcome`` (report only): an exact Moq count on a build or refresh call
@@ -92,7 +90,6 @@ HINTS = {
     "py-unknown-mock-attr": "the code under test never names this attribute; assert on the method it really calls or use spec=",
     "py-xfail-non-strict": "make the xfail strict=True with a reason naming its issue, or delete it",
     "py-perf-unbounded": "assert a time bound, or move the measurement to a benchmark harness",
-    "py-name-claims-failure": "assert the refusal (pytest.raises, error code, status) or rename the test",
     "cs-no-assert": "assert the outcome the name promises, or delete the test",
     "cs-null-only": "assert values or behaviour instead of NotNull/IsType on constructed objects, or delete the test",
     "cs-read-call-count": "drop the call count on the read method and assert the state the reload shows",
@@ -117,7 +114,6 @@ HINTS = {
     "py-fixture-content": "the test only asserts on fixture/manifest data without exercising production logic",
     "py-constant-loop": "the test loops over an imported constant and restates it, or only checks imported symbols are truthy",
     "py-argv-echo": "the test only echoes literal CLI arguments back from parse_args without testing behaviour",
-    "py-zero-assert-claim": "test name promises a rejection/exclusion/required contract but body has no assertion",
     "py-stdlib-json-roundtrip": "plain stdlib json round-trip or sys.modules branch; test repository logic directly",
     "py-subsumed-test": "test setup, action, and assertions are subsumed by another test in this file",
     "cs-subsumed-test": "test setup, action, and assertions are subsumed by another test in this file",
@@ -128,7 +124,6 @@ HINTS = {
     "py-property-fuzz-seeds": "seed examples into a round-trip checker; promote to a property-based test over generated inputs",
     "cs-null-only-advisory": "assert values or behaviour instead of NotNull/IsType on constructed objects, or delete the test",
     "cs-render-frame-only": "render check only asserts non-null/true frame; assert rendered content or behaviour",
-    "cs-clear-without-seed": "test asserts collection is empty after clear/reset without populating it first",
     "cs-timing-unbounded": "timing test logs elapsed duration without asserting a time bound",
     "cs-reflection-only": "test inspects types/properties via reflection without exercising behaviour",
     "cs-source-grep": "the test greps a source/XAML file; test the behaviour, or move a real ban into a lint",
@@ -136,16 +131,16 @@ HINTS = {
 }
 
 REPORT_ONLY = frozenset({
-    "py-spy-only", "py-injected-fake-echo", "py-name-claims-failure", "py-duplicate-body", "cs-duplicate-body",
+    "py-spy-only", "py-injected-fake-echo", "py-duplicate-body", "cs-duplicate-body",
     "py-mock-payload-echo",
     "cs-compute-count-with-outcome",
     "py-weak-assertion-in-test", "py-read-call-count", "py-wrapper-spy", "py-const-pin",
     "py-internal-patch-ext", "py-mock-port-args", "py-json-roundtrip-echo", "py-forwarding-spy",
-    "py-fixture-content", "py-constant-loop", "py-argv-echo", "py-zero-assert-claim", "py-stdlib-json-roundtrip",
+    "py-fixture-content", "py-constant-loop", "py-argv-echo", "py-stdlib-json-roundtrip",
     "py-subsumed-test", "cs-subsumed-test",
     "py-property-invariance", "py-property-reference-oracle", "py-property-scalar-grammar",
     "py-property-backend-toggle", "py-property-fuzz-seeds",
-    "cs-null-only-advisory", "cs-render-frame-only", "cs-clear-without-seed",
+    "cs-null-only-advisory", "cs-render-frame-only",
     "cs-timing-unbounded", "cs-reflection-only", "cs-source-grep", "cs-ui-existence-only",
     "py-getter-tautology",
 })
@@ -158,8 +153,8 @@ CATEGORIES = {
     "py-spy-only": "no-outcome", "py-wiring-only": "no-outcome",
     "py-json-roundtrip-echo": "no-outcome", "py-forwarding-spy": "no-outcome",
     "py-fixture-content": "no-outcome", "py-constant-loop": "no-outcome",
-    "py-argv-echo": "no-outcome", "py-zero-assert-claim": "no-outcome", "py-stdlib-json-roundtrip": "no-outcome",
-    "cs-getter-tautology": "no-outcome", "cs-clear-without-seed": "no-outcome",
+    "py-argv-echo": "no-outcome", "py-stdlib-json-roundtrip": "no-outcome",
+    "cs-getter-tautology": "no-outcome",
     "py-getter-tautology": "no-outcome",
     "cs-render-frame-only": "no-outcome", "cs-reflection-only": "no-outcome", "cs-ui-existence-only": "no-outcome",
     "py-weak-only": "weak-assertion", "cs-null-only": "weak-assertion", "cs-null-only-advisory": "weak-assertion",
@@ -167,7 +162,6 @@ CATEGORIES = {
     "py-weak-assertion-in-test": "weak-assertion", "py-read-call-count": "weak-assertion",
     "py-wrapper-spy": "weak-assertion", "py-const-pin": "weak-assertion",
     "py-perf-unbounded": "weak-assertion", "cs-timing-unbounded": "weak-assertion",
-    "py-name-claims-failure": "weak-assertion",
     "py-internal-mocks": "over-mocked", "py-internal-patch-ext": "over-mocked", "py-mock-port-args": "over-mocked",
     "py-duplicate-body": "overlap", "cs-duplicate-body": "overlap",
     "py-subsumed-test": "overlap", "cs-subsumed-test": "overlap",
@@ -206,11 +200,6 @@ UNITTEST_RAISES = frozenset({"assertRaises", "assertRaisesRegex", "assertWarns",
 TIMERS = frozenset({"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "timeit"})
 RECORDERS = frozenset({"print", "record_property", "emit_metric", "record_metric"})
 PERF_WORDS = re.compile(r"perf|latency|benchmark|throughput|load_cost|scaling|timing")
-FAILURE_NAME = re.compile(r"(?:^|_)(?:rejects?|rejected|raises|refuses?|refused|fails|denies|denied|forbids|forbidden)(?:_|$)")
-POSITIVE_OUTCOME_NAME = re.compile(
-    r"(?:^|_)(?:accepts?|allows?|permits?|succeeds?|keeps?|preserves?|recovers?|tolerates?|survives?)(?:_|$)"
-)
-CONDITIONAL_FAIL_CLAUSE = re.compile(r"(?:^|_)(?:when|if|after|while|on)_[a-z0-9_]*_fails?(?:_|$)")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 NEGATIVE_WORDS = re.compile(
     r"error|invalid|reject|refus|denied|deny|fail|forbid|block|conflict|violation|problem|exit|returncode|status|"
@@ -231,11 +220,6 @@ BOUNDARY = re.compile(
     re.IGNORECASE,
 )
 PY_BUILTIN_CALLS = frozenset(dir(builtins))
-NO_THROW_NAME = re.compile(
-    r"(?:does_?not|doesnt|never|no)_(?:raise|throw|escape|crash|block|fail|break|poison)|swallow|survives|tolerat",
-    re.IGNORECASE,
-)
-ACCEPT_NAME = re.compile(r"(?:^|_)(?:accepts?|allows?|permits?)(?:_|$)|(?:Accepts?|Allows?|Permits?)(?=[A-Z_]|$)")
 RAISING_CALL = re.compile(r"^(?:assert|expect|validate)")
 TIMEOUT_WAITS = frozenset({"wait_for", "wait_until"})
 SPY_NAME = re.compile(r"(?:^|_)(?:calls|captured|recorded|received|invocations|spy)$", re.IGNORECASE)
@@ -315,26 +299,16 @@ CS_LEXEME = re.compile(
     re.DOTALL,
 )
 
-PY_TYPE_CONTRACT_NAME = re.compile(
-    r"(?:^|_)(?:type|types|schema|schemas|contract|signature|interface|protocol|"
-    r"isinstance|hasattr|callable|shape|fields|annotation|annotations)(?:_|$)",
-    re.IGNORECASE,
-)
 PY_READ_MOCK_VERB = re.compile(
     r"(?:^|_)(?:get|list|load|fetch|read|find|query|lookup|resolve|check|probe|open|batch_get|peek|search)(?:_|$)",
     re.IGNORECASE,
 )
-PY_NEG_WRAPPER_NAME = re.compile(r"(?:^|_)(?:no|never|rejects?|reuses?|denied|denies)(?:_|$)")
 PY_WRAPPER_PROC_VAR = re.compile(r"proc|sock|thread|child", re.IGNORECASE)
 PY_CONST_PIN_WORDS = re.compile(r"timeout|interval|deadline|ttl|limit|budget|retries|window", re.IGNORECASE)
 PY_PORT_NAME = re.compile(r"store|repositor|repo\b|service|manager|ledger|outbox|registry", re.IGNORECASE)
 PY_NOT_PORT_NAME = re.compile(
     r"client|session|http|request|process|socket|driver|clock|sleep|popen|response|ws\b|websocket|logger",
     re.IGNORECASE,
-)
-PY_ZERO_CLAIM_NAME = re.compile(
-    r"(?:^|_)(?:is_required|required_on|must_be_required|without_(?:exposing|leaking|revealing)|"
-    r"not_exposed|redact|hides?|masks?)(?:_|$)"
 )
 PY_PROP_UTILITY_CALLS = frozenset({
     "len", "float", "int", "str", "list", "dict", "set", "tuple", "sorted", "isinstance", "repr", "round",
@@ -352,10 +326,8 @@ CS_ASSERTS_CALL = re.compile(r"\bAssert\.(\w+)\s*\(")
 CS_COMPUTE_METHOD = re.compile(
     r"^(?:Build|Refresh|Compute|Calculate|Evaluate|Recompute|Rebuild|Project|Optimi[sz]e|Simulate|Search)[A-Z]\w*"
 )
-CS_COMPUTE_EXCLUDE = re.compile(r"Burst|Locally|Coalesc|Throttl|Idempot", re.IGNORECASE)
 CS_RENDER_RE = re.compile(r"CaptureRenderedFrame|RenderTargetBitmap|CaptureFrame|TakeScreenshot|RenderToBitmap")
 CS_RENDER_STRONG = re.compile(r"Assert\.(?:Equal|InRange|Contains|NotEqual|Same)\b")
-CS_CLEAR_NAME = re.compile(r"Clear|Reset|Remov|Discard", re.IGNORECASE)
 CS_CLEAR_ACT = re.compile(r"\bawait\b|\.Execute|\.Invoke|\.Load|\.Refresh|\.Apply")
 CS_TIMING_SIG = re.compile(r"Measure\w*Async|\bStopwatch\b|\bElapsed|Timing")
 CS_TIMING_OUT = re.compile(r"WriteLine|Console\.|ITestOutputHelper|_output")
@@ -1512,8 +1484,6 @@ class Scanner:
         return False
 
     def python_getter_tautology(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, method: str, raise_targets: set[str]) -> bool:
-        if ACCEPT_NAME.search(method):
-            return False
         stmts = list(fn.body)
         if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
             stmts = stmts[1:]
@@ -1745,7 +1715,6 @@ class Scanner:
         raise_targets: set[str] = set()
         for _, _, summary in tests:
             raise_targets |= summary.raise_targets
-        has_raising_sibling = any(summary.raises for _, _, summary in tests)
         sig_counts: dict[tuple[str, int, tuple[str, ...]], int] = {}
         sigs: list[tuple[str, int, tuple[str, ...]]] = []
         for name, fn, _ in tests:
@@ -1765,19 +1734,15 @@ class Scanner:
             if summary.xfail_loose:
                 rules.append("py-xfail-non-strict")
             if summary.asserts == 0:
-                accept = (
-                    bool((summary.calls - PY_BUILTIN_CALLS) & raise_targets)
-                    or bool(NO_THROW_NAME.search(method))
-                    or (has_raising_sibling and bool(ACCEPT_NAME.search(method)))
-                )
-                if summary.timer and (summary.records or PERF_WORDS.search(method) or PERF_WORDS.search(path)):
+                accept = bool((summary.calls - PY_BUILTIN_CALLS) & raise_targets)
+                if summary.timer and (summary.records or PERF_WORDS.search(path)):
                     rules.append("py-perf-unbounded")
                 elif not accept:
                     rules.append("py-no-assert")
             else:
                 if summary.timer and summary.records and not summary.ordering and summary.strong == 0:
                     rules.append("py-perf-unbounded")
-                elif summary.weak and not (summary.strong or summary.raises or summary.wiring or FAILURE_NAME.search(method)):
+                elif summary.weak and not (summary.strong or summary.raises or summary.wiring):
                     rules.append("py-weak-only")
                 if summary.wiring and summary.wiring == summary.asserts and summary.internal_wiring:
                     rules.append("py-wiring-only")
@@ -1787,9 +1752,6 @@ class Scanner:
                     rules.append(fake_finding)
                 elif summary.patches and summary.spy >= summary.asserts and not self._is_cli_arg_forwarding_spy(fn, fn_nodes=fn_nodes):
                     rules.append("py-spy-only")
-                cleaned_method = CONDITIONAL_FAIL_CLAUSE.sub("_", method)
-                if FAILURE_NAME.search(cleaned_method) and not POSITIVE_OUTCOME_NAME.search(method) and not summary.negative and not summary.raises:
-                    rules.append("py-name-claims-failure")
             if len(set(summary.internal_targets)) >= 3:
                 rules.append("py-internal-mocks")
             owner_name = sig[0]
@@ -1880,7 +1842,6 @@ class Scanner:
         raise_targets: set[str] = set()
         for _, _, summary in summaries:
             raise_targets |= summary.raise_targets
-        has_raising_sibling = any(summary.raises for _, _, summary in summaries)
         found: list[Finding] = []
         raw = self._cs_raw(path)
         bodies: set[str] = set()
@@ -1898,7 +1859,7 @@ class Scanner:
             if csharp_getter_tautology(raw_body, body):
                 rules.append("cs-getter-tautology")
             if summary.asserts == 0:
-                accept = bool(summary.calls & raise_targets) or (has_raising_sibling and bool(ACCEPT_NAME.search(name)))
+                accept = bool(summary.calls & raise_targets)
                 if not accept:
                     rules.append("cs-no-assert")
             elif summary.weak and not (summary.strong or summary.raises or summary.wiring):
@@ -1999,7 +1960,6 @@ class Scanner:
         all_nodes: list[ast.AST] | None = None,
     ) -> list[Finding]:
         out: list[Finding] = []
-        method = name.split("::")[-1]
         direct_stmts = _iter_direct_stmts(fn)
         asserts = [s for s in direct_stmts if isinstance(s, ast.Assert)]
         if all_nodes is None:
@@ -2013,7 +1973,7 @@ class Scanner:
         def add(rule: str, line: int = fn.lineno, hint: str | None = None) -> None:
             out.append(Finding(module.path, name, line, rule, hint or HINTS[rule], category=CATEGORIES.get(rule)))
 
-        if (summary.strong or summary.raises) and asserts and not PY_TYPE_CONTRACT_NAME.search(method):
+        if (summary.strong or summary.raises) and asserts:
             other_asserts = [
                 a
                 for a in asserts
@@ -2067,9 +2027,6 @@ class Scanner:
                     if re.search(r"\bnot\b", txt):
                         suppressed = True
                         break
-                    if re.search(r"==\s*\(?0\b|\(0, 0\)|: 0\}", txt) and PY_NEG_WRAPPER_NAME.search(method):
-                        suppressed = True
-                        break
                 if not suppressed:
                     add("py-wrapper-spy", rec_asserts[0].lineno)
 
@@ -2090,7 +2047,7 @@ class Scanner:
         if summary.asserts and self._py_is_json_roundtrip_echo(fn, all_nodes, asserts):
             add("py-json-roundtrip-echo")
 
-        if summary.asserts and not self._is_cli_arg_forwarding_spy(fn, fn_nodes=all_nodes) and not PY_NEG_WRAPPER_NAME.search(method):
+        if summary.asserts and not self._is_cli_arg_forwarding_spy(fn, fn_nodes=all_nodes):
             if self._py_is_forwarding_spy(fn, all_nodes, asserts, local_defs):
                 add("py-forwarding-spy")
 
@@ -2102,10 +2059,6 @@ class Scanner:
 
         if len(asserts) >= 2 and self._py_is_argv_echo(all_nodes, asserts):
             add("py-argv-echo")
-
-        if summary.asserts == 0 and not summary.raises and "py-no-assert" not in existing_rules:
-            if PY_ZERO_CLAIM_NAME.search(method) and not re.search(r"(?:^|_)(?:no|do_not)_block", method):
-                add("py-zero-assert-claim")
 
         if summary.asserts and self._py_is_stdlib_json_roundtrip(all_nodes, asserts):
             add("py-stdlib-json-roundtrip")
@@ -2729,8 +2682,6 @@ class Scanner:
         return wrappers
 
     def _cs_compute_count_expanded(self, name: str, body: str) -> bool:
-        if CS_COMPUTE_EXCLUDE.search(name):
-            return False
         for m in re.finditer(r"\.Verify\s*\(", body):
             span = call_span(body, m.end() - 1)
             mm = re.search(r"=>\s*\w+\s*\.\s*(\w+)", span)
@@ -2758,13 +2709,9 @@ class Scanner:
         chain_asserts = CS_ASSERTS_CALL.findall(chain)
         if CS_RENDER_RE.search(chain) and chain_asserts and len(chain_asserts) <= 2 and all(a in {"NotNull", "True"} for a in chain_asserts) and not CS_RENDER_STRONG.search(chain):
             rules.append("cs-render-frame-only")
-        if CS_CLEAR_NAME.search(name) and "Constructor" not in name and len(asserts) == 1:
-            empty_targets = re.findall(r"Assert\.Empty\(\s*([\w.]+)\s*\)", body)
-            if len(empty_targets) == 1 and len(re.findall(r"\b" + re.escape(empty_targets[0].split(".")[-1]) + r"\b", body)) == 1 and CS_CLEAR_ACT.search(body):
-                rules.append("cs-clear-without-seed")
         if CS_TIMING_SIG.search(body) and CS_TIMING_OUT.search(body) and asserts and "InRange" not in asserts and all(a in CS_TIMING_ALLOWED for a in asserts) and not CS_TIMING_BOUND.search(body):
             rules.append("cs-timing-unbounded")
-        if CS_REFL_REFINED.search(chain) and not CS_REFL_EXCL.search(name) and not CS_REFL_EXCL.search(chain) and not CS_REFL_BEHAVIOR.search(body) and CS_ASSERTS_CALL.search(chain) and not CS_REFL_SUT_NEW.search(body):
+        if CS_REFL_REFINED.search(chain) and not CS_REFL_EXCL.search(chain) and not CS_REFL_BEHAVIOR.search(body) and CS_ASSERTS_CALL.search(chain) and not CS_REFL_SUT_NEW.search(body):
             rules.append("cs-reflection-only")
         if _cs_is_source_grep(body, same_file_helpers, asserts):
             rules.append("cs-source-grep")
