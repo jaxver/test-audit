@@ -29,7 +29,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from holdout_guard import HoldoutGuard  # noqa: E402
-from rust_schemata import SchemataOutcome, build_rust_env, panic_in_test_span, run_schemata_for_test  # noqa: E402
+from rust_schemata import (  # noqa: E402
+    SchemataOutcome,
+    build_rust_env,
+    crate_package_name,
+    detect_crate_root,
+    panic_in_test_span,
+    run_schemata_for_test,
+)
 from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score  # noqa: E402
 
 RUST_ASSERT_LOG_RE = re.compile(
@@ -230,6 +237,7 @@ def collect_llvm_cov_lines(
     build_jobs: int = 2,
     sandbox_docker: bool = False,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
+    package_name: str | None = None,
 ) -> dict[str, set[int]] | None:
     """Return {rel_path: covered_lines} via mandatory cargo llvm-cov, or None on failure."""
     if not has_cargo_subcommand("llvm-cov"):
@@ -237,6 +245,7 @@ def collect_llvm_cov_lines(
             "cargo-llvm-cov is mandatory for Rust mutation mining. Install with: "
             "rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked"
         )
+    pkg_args = ["-p", package_name] if package_name else []
     with tempfile.TemporaryDirectory(prefix="rscov_") as tmp:
         cov_out = Path(tmp) / "cov.json"
         _clean_prof_files(repo_dir)
@@ -244,6 +253,7 @@ def collect_llvm_cov_lines(
         cmd = [
             "cargo",
             "llvm-cov",
+            *pkg_args,
             "--no-clean",
             "--json",
             "--output-path",
@@ -274,6 +284,7 @@ def collect_llvm_cov_lines(
             cmd_lib = [
                 "cargo",
                 "llvm-cov",
+                *pkg_args,
                 "--no-clean",
                 "--lib",
                 "--json",
@@ -342,8 +353,12 @@ def build_cargo_mutants_cmd(
     jobs: int = 1,
     list_only: bool = False,
     in_place: bool = False,
+    package_name: str | None = None,
 ) -> list[str]:
-    cmd = ["cargo", "mutants", "--file", sut_file, "--json"]
+    cmd = ["cargo", "mutants"]
+    if package_name:
+        cmd += ["-p", package_name]
+    cmd += ["--file", sut_file, "--json"]
     if fn_name:
         short = fn_name.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
         if short and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", short):
@@ -401,6 +416,12 @@ def parse_outcomes(
     outcomes_dir = outcomes_path.parent
     test_file = str((rec or {}).get("file_path") or "")
     test_span = (rec or {}).get("span")
+    sut_spans_by_file: dict[str, set[int]] = {}
+    for s_entry in list((rec or {}).get("resolved_sut") or []) + list((rec or {}).get("resolved_sut_callees") or []):
+        sp = s_entry.get("line_span")
+        spath = str(s_entry.get("path") or "").replace("\\", "/")
+        if sp and len(sp) == 2 and spath:
+            sut_spans_by_file.setdefault(spath, set()).update(range(int(sp[0]), int(sp[1]) + 1))
     for item in outcomes:
         scenario = item.get("scenario")
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
@@ -409,6 +430,15 @@ def parse_outcomes(
         mfile = str(m.get("file", "")).replace("\\", "/")
         line = ((m.get("span") or {}).get("start") or {}).get("line")
         if line is None or line not in covered_lines.get(mfile, set()):
+            filtered_out += 1
+            continue
+        sp_set = sut_spans_by_file.get(mfile)
+        if not sp_set:
+            for spath, svals in sut_spans_by_file.items():
+                if spath.endswith("/" + mfile) or mfile.endswith("/" + spath):
+                    sp_set = svals
+                    break
+        if sp_set and line not in sp_set:
             filtered_out += 1
             continue
         summ = item.get("summary", "")
@@ -672,8 +702,13 @@ def run_repo(
                 sfh.write(json.dumps(item) + "\n")
                 sfh.flush()
 
+    root_toml = repo_dir / "Cargo.toml"
+    is_workspace = root_toml.is_file() and "[workspace]" in root_toml.read_text(encoding="utf-8", errors="replace")
+
     for slice_name, rec in chosen:
         sut_file = rec["sut_file_path"]
+        root_info = detect_crate_root(repo_dir, sut_file) if is_workspace else None
+        pkg_name = crate_package_name(root_info[0]) if root_info else None
         fn_sym = None
         if rec.get("resolved_sut"):
             primary = [s for s in rec["resolved_sut"] if s.get("path") == sut_file]
@@ -682,7 +717,7 @@ def run_repo(
 
         if list_only:
             cmd = build_cargo_mutants_cmd(
-                sut_file, fn_sym, rec["test_selector"], "/tmp", jobs=1, list_only=True
+                sut_file, fn_sym, rec["test_selector"], "/tmp", jobs=1, list_only=True, package_name=pkg_name
             )
             p = _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=180, sandbox_docker=sandbox_docker, docker_image=docker_image)
             mutants = []
@@ -708,6 +743,7 @@ def run_repo(
             build_jobs=build_jobs,
             sandbox_docker=sandbox_docker,
             docker_image=docker_image,
+            package_name=pkg_name,
         )
         if covered is None:
             _record_skip(rec["test_selector"], "llvm_cov_failed")
@@ -740,7 +776,7 @@ def run_repo(
         used_schemata = False
         if use_schemata:
             list_cmd = build_cargo_mutants_cmd(
-                sut_file, fn_sym, rec["test_selector"], "/tmp", jobs=1, list_only=True
+                sut_file, fn_sym, rec["test_selector"], "/tmp", jobs=1, list_only=True, package_name=pkg_name
             )
             lp = _run_cmd(list_cmd, repo_dir, build_jobs=build_jobs, timeout_sec=180, sandbox_docker=sandbox_docker, docker_image=docker_image)
             listed: list[dict[str, Any]] = []
@@ -791,6 +827,7 @@ def run_repo(
                     jobs=jobs,
                     list_only=False,
                     in_place=in_place,
+                    package_name=pkg_name,
                 )
                 mounts = [(Path(tmp), "/mutout", False)] if sandbox_docker else None
                 _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=900, sandbox_docker=sandbox_docker, docker_image=docker_image, extra_mounts=mounts)
