@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Stream/query curated hao-li/AIDev tables for permissive Rust & TypeScript repos.
+
+Downloads ONLY the small curated tables:
+  - repository.parquet (~1.5 MB)
+  - pull_request.parquet (~362 MB)
+Explicitly refuses pr_commit_details.parquet (12.4 GB).
+Streams joins via DuckDB with memory_limit='512MB' and threads=2.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import resource
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from huggingface_hub import hf_hub_download
+
+REPO_ID = "hao-li/AIDev"
+ALLOWED_TABLES = ("repository.parquet", "pull_request.parquet")
+FORBIDDEN_TABLES = {"pr_commit_details.parquet"}
+PERMISSIVE_LICENSES = (
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "Unlicense",
+)
+DEFAULT_OUT = Path("/tmp/ta-scratch-mining/aidev")
+
+
+def download_curated(cache_dir: Path, filename: str) -> Path:
+    if filename in FORBIDDEN_TABLES or filename not in ALLOWED_TABLES:
+        raise ValueError(f"Refusing to download non-curated table: {filename}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = hf_hub_download(
+        repo_id=REPO_ID,
+        filename=filename,
+        repo_type="dataset",
+        local_dir=str(cache_dir),
+    )
+    return Path(path)
+
+
+def describe_columns(con: duckdb.DuckDBPyConnection, parquet_path: Path) -> list[str]:
+    rows = con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(parquet_path)]).fetchall()
+    return [r[0] for r in rows]
+
+
+def pick_col(cols: list[str], candidates: tuple[str, ...]) -> str | None:
+    lower = {c.lower(): c for c in cols}
+    for cand in candidates:
+        if cand.lower() in lower:
+            return lower[cand.lower()]
+    return None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build permissive Rust/TS repo catalog from AIDev")
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--memory-limit", default="512MB")
+    parser.add_argument("--threads", type=int, default=2)
+    args = parser.parse_args()
+
+    t0 = time.time()
+    cache_dir = args.out_dir / "cache"
+    repo_pq = download_curated(cache_dir, "repository.parquet")
+    pr_pq = download_curated(cache_dir, "pull_request.parquet")
+    print(
+        f"[aidev] downloaded repository.parquet ({repo_pq.stat().st_size / 1e6:.2f} MB), "
+        f"pull_request.parquet ({pr_pq.stat().st_size / 1e6:.2f} MB)",
+        flush=True,
+    )
+
+    con = duckdb.connect(":memory:")
+    con.execute(f"SET memory_limit='{args.memory_limit}';")
+    con.execute(f"SET threads={int(args.threads)};")
+
+    repo_cols = describe_columns(con, repo_pq)
+    pr_cols = describe_columns(con, pr_pq)
+    print(f"[aidev] repo cols: {repo_cols}", flush=True)
+    print(f"[aidev] pr cols: {pr_cols}", flush=True)
+
+    r_id = pick_col(repo_cols, ("id", "repo_id"))
+    r_url = pick_col(repo_cols, ("url", "html_url", "repo_url"))
+    r_name = pick_col(repo_cols, ("full_name", "name"))
+    r_lang = pick_col(repo_cols, ("language",))
+    r_lic = pick_col(repo_cols, ("license", "license_spdx"))
+    r_stars = pick_col(repo_cols, ("stars", "stargazers_count"))
+    pr_repo_id = pick_col(pr_cols, ("repo_id",))
+    pr_repo_url = pick_col(pr_cols, ("repo_url",))
+    pr_state = pick_col(pr_cols, ("state",))
+    pr_merged = pick_col(pr_cols, ("merged_at", "merged"))
+
+    if not r_lang or not r_lic:
+        print(f"[error] missing required language/license columns in {repo_cols}", file=sys.stderr)
+        sys.exit(2)
+
+    if pr_repo_id and r_id:
+        join_key_repo = f"r.{r_id}"
+        join_key_pr = f"p.{pr_repo_id}"
+    elif pr_repo_url and r_url:
+        join_key_repo = f"r.{r_url}"
+        join_key_pr = f"p.{pr_repo_url}"
+    else:
+        print(f"[error] cannot join repo ({repo_cols}) and pr ({pr_cols})", file=sys.stderr)
+        sys.exit(2)
+
+    merged_expr = (
+        f"COUNT(*) FILTER (WHERE p.{pr_merged} IS NOT NULL)"
+        if pr_merged and pr_merged.endswith("_at")
+        else (f"COUNT(*) FILTER (WHERE p.{pr_merged} = true)" if pr_merged else (
+            f"COUNT(*) FILTER (WHERE lower(p.{pr_state}) = 'closed')" if pr_state else "0"
+        ))
+    )
+    stars_expr = f"COALESCE(r.{r_stars}, 0)" if r_stars else "0"
+    name_expr = f"r.{r_name}" if r_name else join_key_repo
+    url_expr = f"r.{r_url}" if r_url else "NULL"
+    id_expr = f"r.{r_id}" if r_id else "NULL"
+
+    lic_placeholders = ", ".join(f"'{lic}'" for lic in PERMISSIVE_LICENSES)
+    lic_lower = ", ".join(f"'{lic.lower()}'" for lic in PERMISSIVE_LICENSES)
+
+    query = f"""
+        WITH pr_agg AS (
+            SELECT
+                {join_key_pr.replace('p.', '')} AS join_key,
+                COUNT(*) AS pr_count,
+                {merged_expr.replace('p.', '')} AS merged_pr_count
+            FROM read_parquet(?)
+            GROUP BY 1
+        )
+        SELECT
+            {id_expr} AS repo_id,
+            {name_expr} AS full_name,
+            {url_expr} AS url,
+            r.{r_lang} AS language,
+            r.{r_lic} AS license,
+            {stars_expr} AS stars,
+            COALESCE(pa.pr_count, 0) AS pr_count,
+            COALESCE(pa.merged_pr_count, 0) AS merged_pr_count
+        FROM read_parquet(?) r
+        LEFT JOIN pr_agg pa ON {join_key_repo} = pa.join_key
+        WHERE lower(r.{r_lang}) IN ('rust', 'typescript')
+          AND (r.{r_lic} IN ({lic_placeholders}) OR lower(r.{r_lic}) IN ({lic_lower}))
+        ORDER BY pr_count DESC, stars DESC
+    """
+
+    rows = con.execute(query, [str(pr_pq), str(repo_pq)]).fetchall()
+    cols = ["repo_id", "full_name", "url", "language", "license", "stars", "pr_count", "merged_pr_count"]
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    rust_path = args.out_dir / "rust_repos.jsonl"
+    ts_path = args.out_dir / "ts_repos.jsonl"
+    rust_n = ts_n = 0
+    rust_with_prs = ts_with_prs = 0
+    sample_rust: list[dict[str, Any]] = []
+    sample_ts: list[dict[str, Any]] = []
+
+    with open(rust_path, "w", encoding="utf-8") as rf, open(ts_path, "w", encoding="utf-8") as tf:
+        for row in rows:
+            rec = dict(zip(cols, row))
+            lang = str(rec["language"]).lower()
+            if lang == "rust":
+                rf.write(json.dumps(rec) + "\n")
+                rust_n += 1
+                if rec["pr_count"] > 0:
+                    rust_with_prs += 1
+                if len(sample_rust) < 5:
+                    sample_rust.append(rec)
+            elif lang == "typescript":
+                tf.write(json.dumps(rec) + "\n")
+                ts_n += 1
+                if rec["pr_count"] > 0:
+                    ts_with_prs += 1
+                if len(sample_ts) < 5:
+                    sample_ts.append(rec)
+
+    rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    summary = {
+        "source": REPO_ID,
+        "tables_queried": list(ALLOWED_TABLES),
+        "rust_repos": rust_n,
+        "rust_repos_with_prs": rust_with_prs,
+        "ts_repos": ts_n,
+        "ts_repos_with_prs": ts_with_prs,
+        "top_rust": sample_rust,
+        "top_ts": sample_ts,
+        "peak_rss_mib": round(rss_mib, 1),
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    summary_path = args.out_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(
+        f"[aidev] rust={rust_n} (with_prs={rust_with_prs}) ts={ts_n} (with_prs={ts_with_prs}) "
+        f"peak_rss={rss_mib:.0f}MiB elapsed={summary['elapsed_s']}s",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

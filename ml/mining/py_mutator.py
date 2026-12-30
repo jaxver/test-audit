@@ -1,0 +1,559 @@
+"""Deterministic covered-line Python AST mutator with isolated Docker sandbox.
+
+Strictly read-only with respect to v3/ml/ and v3/repos/:
+- Copies each repository lazily into /tmp/ta-scratch-mining/work/<repo>.
+- Mounts v3/ml/mut/venv/<repo> strictly read-only (:ro).
+- Never mutates v3/ml/mut/work or any primary workspace file.
+- Caps Docker container RAM at 1024 MiB, 2 CPUs, 256 PIDs, no network.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import os
+import random
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+DEFAULT_V3_ROOT = Path(os.environ.get("TEST_AUDIT_CORPUS_ROOT", "."))
+DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
+
+STAGE_CAP = 16
+MIN_MUTANTS = 5
+MEM_FLOOR_GIB = 4.0
+
+_COMPARE_OP_SWAPS: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    ast.Eq: ast.NotEq,
+    ast.NotEq: ast.Eq,
+    ast.Lt: ast.LtE,
+    ast.LtE: ast.Lt,
+    ast.Gt: ast.GtE,
+    ast.GtE: ast.Gt,
+    ast.Is: ast.IsNot,
+    ast.IsNot: ast.Is,
+    ast.In: ast.NotIn,
+    ast.NotIn: ast.In,
+}
+
+DELETABLE = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Raise, ast.Delete, ast.Expr)
+
+
+def mem_available_gib() -> float:
+    with open("/proc/meminfo", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1024 * 1024)
+    return 999.0
+
+
+def is_production(rel: str) -> bool:
+    parts = rel.split("/")
+    name = parts[-1]
+    return not (
+        {"tests", "test", ".venv", "venv"} & set(parts)
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+    )
+
+
+def body_lines(tree: ast.AST) -> set[int]:
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for stmt in node.body:
+                end = getattr(stmt, "end_lineno", None) or stmt.lineno
+                # Skip pure string literal docstrings
+                if (
+                    stmt is node.body[0]
+                    and isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    continue
+                lines.update(range(stmt.lineno, end + 1))
+    return lines
+
+
+def candidates(tree: ast.AST, lines: set[int]) -> list[tuple[int, str, int]]:
+    """Return (walk_index, operator, line) for deterministic AST mutants on covered lines."""
+    out: list[tuple[int, str, int]] = []
+    for idx, node in enumerate(ast.walk(tree)):
+        line = getattr(node, "lineno", None)
+        if line not in lines:
+            continue
+        if isinstance(node, ast.Compare) and node.ops and type(node.ops[0]) in _COMPARE_OP_SWAPS:
+            out.append((idx, "relational-flip", line))
+        if isinstance(node, ast.BoolOp):
+            out.append((idx, "boolean-flip", line))
+        if isinstance(node, (ast.If, ast.While, ast.IfExp)):
+            out.append((idx, "negate-condition", line))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            out.append((idx, "remove-not", line))
+        if isinstance(node, ast.Return) and node.value is not None:
+            if not (isinstance(node.value, ast.Constant) and node.value.value is None):
+                out.append((idx, "return-constant", line))
+        if isinstance(node, DELETABLE) and not (
+            isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        ):
+            out.append((idx, "delete-statement", line))
+    return out
+
+
+def apply_mutant(tree: ast.AST, idx: int, op: str) -> tuple[str, str, str]:
+    """Apply mutation operator at walk index; return (mutated_src, before, after)."""
+    new = copy.deepcopy(tree)
+    node = list(ast.walk(new))[idx]
+    before = ast.unparse(node).split("\n")[0][:160]
+    if op == "relational-flip":
+        node.ops[0] = _COMPARE_OP_SWAPS[type(node.ops[0])]()  # type: ignore[attr-defined]
+    elif op == "boolean-flip":
+        node.op = ast.Or() if isinstance(node.op, ast.And) else ast.And()  # type: ignore[attr-defined]
+    elif op == "negate-condition":
+        node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)  # type: ignore[attr-defined]
+    elif op == "return-constant":
+        val = node.value  # type: ignore[attr-defined]
+        if isinstance(val, ast.Constant) and isinstance(val.value, bool):
+            node.value = ast.Constant(value=not val.value)  # type: ignore[attr-defined]
+        elif (
+            isinstance(val, ast.Constant)
+            and isinstance(val.value, (int, float))
+            and not isinstance(val.value, bool)
+        ):
+            node.value = ast.Constant(value=0 if val.value != 0 else 1)  # type: ignore[attr-defined]
+        else:
+            node.value = ast.Constant(value=None)  # type: ignore[attr-defined]
+    else:
+        replacement: ast.AST = node.operand if op == "remove-not" else ast.Pass()  # type: ignore[attr-defined]
+        replaced = False
+        for parent in ast.walk(new):
+            for field, value in ast.iter_fields(parent):
+                if value is node:
+                    setattr(parent, field, replacement)
+                    replaced = True
+                elif isinstance(value, list) and node in value:
+                    value[value.index(node)] = replacement
+                    replaced = True
+        if not replaced:
+            raise RuntimeError(f"Failed to replace AST node for op={op}")
+        node = replacement
+    ast.fix_missing_locations(new)
+    return ast.unparse(new), before, ast.unparse(node).split("\n")[0][:160]
+
+
+def clean_pycache(work: Path) -> None:
+    for cache in work.rglob("__pycache__"):
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def ensure_work_copy(repo: str, v3_root: Path, scratch: Path) -> Path:
+    work = scratch / "work" / repo
+    marker = work / ".mining_ready"
+    if marker.is_file():
+        return work
+    src = v3_root / "repos" / repo
+    if not src.is_dir():
+        raise FileNotFoundError(f"Repository source missing: {src}")
+    if work.exists():
+        shutil.rmtree(work)
+    work.parent.mkdir(parents=True, exist_ok=True)
+    # Use cp -a to preserve git/file layout while isolating from v3/repos and v3/ml/mut/work
+    subprocess.run(["cp", "-a", str(src), str(work)], check=True)
+    marker.write_text("ok\n", encoding="utf-8")
+    return work
+
+
+def pytest_nodeid(
+    repo: str,
+    file_path: str,
+    test_id: str,
+    repo_subdirs: dict[str, str] | None = None,
+) -> str:
+    test = file_path
+    subdir = (repo_subdirs or {}).get(repo)
+    if subdir:
+        prefix = subdir.strip("/") + "/"
+        test = test.removeprefix(prefix)
+    return f"{test}::{test_id}"
+
+
+def sandbox_run(
+    repo: str,
+    test_file: str,
+    argv: list[str],
+    out: Path,
+    work: Path,
+    venv: Path,
+    *,
+    timeout_sec: int = 90,
+    mem_mb: int = 1024,
+    cpus: int = 2,
+    repo_subdirs: dict[str, str] | None = None,
+    extra_ro_mounts: dict[str, list[str]] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    subdir = (repo_subdirs or {}).get(repo)
+    cwd = work / subdir if subdir else work
+    paths = [cwd, cwd / "src"]
+    parent = (work / test_file).parent
+    while parent != work and work in parent.parents:
+        paths += [parent, parent / "src"]
+        parent = parent.parent
+    env = {
+        "HOME": "/tmp/home",
+        "PATH": f"{venv}/bin:/usr/bin",
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": ":".join(str(p) for p in paths if p.is_dir()),
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:exec,mode=1777",
+        "--memory",
+        f"{mem_mb}m",
+        "--memory-swap",
+        f"{mem_mb}m",
+        "--pids-limit",
+        "256",
+        "--cpus",
+        str(cpus),
+        "-u",
+        f"{os.getuid()}:{os.getgid()}",
+        "-w",
+        str(cwd),
+        "--entrypoint",
+        "/usr/bin/timeout",
+        "-v",
+        "/usr:/usr:ro",
+        "-v",
+        "/etc/passwd:/etc/passwd:ro",
+        "-v",
+        "/etc/alternatives:/etc/alternatives:ro",
+        "-v",
+        f"{venv}:{venv}:ro",
+        "-v",
+        f"{work}:{work}",
+        "-v",
+        f"{out}:/out",
+    ]
+    for mount_path in (extra_ro_mounts or {}).get(repo, []):
+        mp = Path(mount_path)
+        if mp.exists():
+            cmd += ["-v", f"{mp}:{mp}:ro"]
+    for k, v in env.items():
+        cmd += ["-e", f"{k}={v}"]
+    return subprocess.run(
+        [*cmd, "postgres:17", "-k", "5", str(timeout_sec), *argv],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout_sec + 30,
+    )
+
+
+def test_argv(
+    repo: str,
+    file_path: str,
+    test_id: str,
+    python_bin: str,
+    extra: tuple[str, ...] = (),
+    repo_subdirs: dict[str, str] | None = None,
+) -> list[str]:
+    return [
+        python_bin,
+        *extra,
+        "-m",
+        "pytest",
+        "-o",
+        "addopts=",
+        "-p",
+        "no:cov",
+        "-p",
+        "no:cacheprovider",
+        "-q",
+        "-x",
+        "-rfE",
+        "--tb=short",
+        "--no-header",
+        pytest_nodeid(repo, file_path, test_id, repo_subdirs=repo_subdirs),
+    ]
+
+
+def classify_outcome(proc: subprocess.CompletedProcess[str]) -> str:
+    text = proc.stdout + proc.stderr
+    if proc.returncode == 0:
+        return "survived"
+    if proc.returncode in (124, 137):
+        return "caught-crash"
+    if proc.returncode != 1:
+        return "invalid"
+    is_assert = any(mark in text for mark in ("AssertionError", "\nE   assert", "Failed: DID NOT"))
+    return "caught-assert" if is_assert else "caught-crash"
+
+
+def classify_case_verdict(summary: dict[str, Any]) -> tuple[str | None, str, dict[str, Any]]:
+    """Return (label_or_None, reason, stats) for a run_case() summary."""
+    if not summary.get("runnable"):
+        return None, "not_runnable", {"valid": 0, "caught_assert": 0, "caught_crash": 0, "survived": 0}
+
+    mutants = summary.get("mutants") or []
+    valid = [m for m in mutants if m["outcome"] != "invalid"]
+    caught_assert = sum(m["outcome"] == "caught-assert" for m in valid)
+    caught_crash = sum(m["outcome"] == "caught-crash" for m in valid)
+    survived = sum(m["outcome"] == "survived" for m in valid)
+    stats = {
+        "valid": len(valid),
+        "caught_assert": caught_assert,
+        "caught_crash": caught_crash,
+        "survived": survived,
+        "invalid": len(mutants) - len(valid),
+        "kill_rate": (caught_assert + caught_crash) / len(valid) if valid else None,
+        "strict_ok": len(valid) >= MIN_MUTANTS and caught_assert == len(valid),
+    }
+
+    if summary.get("mock_bypass"):
+        return "DEFECT", "MOCK_BYPASS_DEFECT", stats
+    if len(valid) >= MIN_MUTANTS and (caught_assert + caught_crash) == 0:
+        return "DEFECT", f"0_of_{len(valid)}_mutants_caught", stats
+    if len(valid) >= MIN_MUTANTS and caught_assert >= 1:
+        return "OK", f"{caught_assert}_assert_killed_of_{len(valid)}", stats
+    return None, f"indeterminate_valid={len(valid)}_assert={caught_assert}_crash={caught_crash}", stats
+
+
+def run_baseline(
+    repo: str,
+    file_path: str,
+    test_id: str,
+    work: Path,
+    venv: Path,
+    out: Path,
+    *,
+    timeout_sec: int = 90,
+    repo_subdirs: dict[str, str] | None = None,
+    extra_ro_mounts: dict[str, list[str]] | None = None,
+) -> tuple[bool, dict[str, set[int]], str]:
+    python_bin = str(venv / "bin/python")
+    (out / "rc").write_text(
+        f"[run]\npatch = subprocess\nparallel = true\ndata_file = /out/cov\ninclude = {work}/*\n",
+        encoding="utf-8",
+    )
+    proc = sandbox_run(
+        repo,
+        file_path,
+        test_argv(repo, file_path, test_id, python_bin, ("-m", "coverage", "run", "--rcfile=/out/rc"), repo_subdirs=repo_subdirs),
+        out,
+        work,
+        venv,
+        timeout_sec=timeout_sec,
+        repo_subdirs=repo_subdirs,
+        extra_ro_mounts=extra_ro_mounts,
+    )
+    passed = proc.returncode == 0 and " passed" in proc.stdout
+    executed: dict[str, set[int]] = {}
+    if not passed:
+        return False, executed, (proc.stdout + proc.stderr)[-600:]
+
+    for step in (["combine"], ["json", "-o", "/out/cov.json"]):
+        sandbox_run(
+            repo,
+            file_path,
+            [python_bin, "-m", "coverage", step[0], "--rcfile=/out/rc", "-q", *step[1:]],
+            out,
+            work,
+            venv,
+            timeout_sec=45,
+            repo_subdirs=repo_subdirs,
+            extra_ro_mounts=extra_ro_mounts,
+        )
+
+    cov_json = out / "cov.json"
+    work_resolved = work.resolve()
+    subdir = (repo_subdirs or {}).get(repo)
+    if cov_json.is_file():
+        files = json.loads(cov_json.read_text(encoding="utf-8")).get("files") or {}
+        for name, info in files.items():
+            path = Path(name)
+            if not path.is_absolute():
+                path = (work / subdir / name) if subdir else (work / name)
+            resolved = path.resolve()
+            if work_resolved not in resolved.parents:
+                continue
+            rel = str(resolved.relative_to(work_resolved))
+            if not is_production(rel) or not resolved.is_file():
+                continue
+            try:
+                tree = ast.parse(resolved.read_text(encoding="utf-8", errors="replace"))
+            except SyntaxError:
+                continue
+            lines = set(info.get("executed_lines") or []) & body_lines(tree)
+            if lines:
+                executed[rel] = lines
+    return True, executed, (proc.stdout + proc.stderr)[-600:]
+
+
+def run_case(
+    rec: dict[str, Any],
+    *,
+    v3_root: Path = DEFAULT_V3_ROOT,
+    scratch: Path = DEFAULT_SCRATCH,
+    timeout_sec: int = 90,
+    stage_cap: int = STAGE_CAP,
+    repo_subdirs: dict[str, str] | None = None,
+    extra_ro_mounts: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """Run baseline coverage + deterministic AST mutation probe for a single test record."""
+    avail = mem_available_gib()
+    if avail < MEM_FLOOR_GIB:
+        raise MemoryError(f"Host MemAvailable={avail:.2f} GiB below safety floor {MEM_FLOOR_GIB:.2f} GiB")
+
+    repo = rec["repo_id"]
+    file_path = rec["file_path"]
+    test_id = rec["test_id"]
+    selector = rec["test_selector"]
+    venv = v3_root / "ml/mut/venv" / repo
+    if not (venv / ".ready").is_file():
+        return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "venv not ready"}
+
+    work = ensure_work_copy(repo, v3_root, scratch)
+    python_bin = str(venv / "bin/python")
+    clean_pycache(work)
+
+    with tempfile.TemporaryDirectory(prefix="pymut_") as tmp:
+        out = Path(tmp)
+        try:
+            passed, executed, tail = run_baseline(
+                repo,
+                file_path,
+                test_id,
+                work,
+                venv,
+                out,
+                timeout_sec=timeout_sec,
+                repo_subdirs=repo_subdirs,
+                extra_ro_mounts=extra_ro_mounts,
+            )
+        except subprocess.TimeoutExpired:
+            return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "baseline timeout"}
+
+        summary: dict[str, Any] = {
+            "case": f"{repo}::{selector}",
+            "runnable": passed,
+            "mutants": [],
+            "executed_files": sorted(executed),
+            "executed_line_count": sum(len(v) for v in executed.values()),
+        }
+        if not passed:
+            summary["tail"] = tail
+            return summary
+
+        sut_spans: dict[str, set[int]] = {}
+        for s in rec.get("resolved_sut") or []:
+            sp = s.get("line_span")
+            if s.get("path") and sp and len(sp) == 2:
+                sut_spans.setdefault(s["path"], set()).update(range(int(sp[0]), int(sp[1]) + 1))
+
+        sut_hit = {f: lines & sut_spans.get(f, set()) for f, lines in executed.items()}
+        sut_hit = {f: lines for f, lines in sut_hit.items() if lines}
+        mock_bypass = not executed
+        summary.update(
+            zero_sut=bool(sut_spans) and not sut_hit,
+            mock_bypass=mock_bypass,
+            sut_resolved=bool(sut_spans),
+        )
+        if mock_bypass:
+            summary["reprint_failed"] = []
+            return summary
+
+        rest = {f: lines - sut_spans.get(f, set()) for f, lines in executed.items()}
+        rest = {f: lines for f, lines in rest.items() if lines}
+        rng = random.Random(f"{repo}::{selector}")
+        unreadable: dict[str, bool] = {}
+
+        for stage, pool in (("sut", sut_hit), ("other", rest)):
+            ran = [m for m in summary["mutants"] if m["outcome"] != "invalid"]
+            if stage == "other" and len(ran) >= MIN_MUTANTS and any(m["outcome"] != "survived" for m in ran):
+                break
+            trees: dict[str, ast.AST] = {}
+            for f in sorted(pool):
+                try:
+                    trees[f] = ast.parse((work / f).read_text(encoding="utf-8", errors="replace"))
+                except SyntaxError:
+                    continue
+            every = [(f, *c) for f, tree in trees.items() for c in candidates(tree, pool[f])]
+            for f, idx, op, line in rng.sample(every, min(stage_cap, len(every))):
+                target = work / f
+                original = target.read_bytes()
+                try:
+                    if f not in unreadable:
+                        target.write_text(ast.unparse(trees[f]), encoding="utf-8")
+                        clean_pycache(work)
+                        ctrl = sandbox_run(
+                            repo,
+                            file_path,
+                            test_argv(repo, file_path, test_id, python_bin, repo_subdirs=repo_subdirs),
+                            out,
+                            work,
+                            venv,
+                            timeout_sec=timeout_sec,
+                            repo_subdirs=repo_subdirs,
+                            extra_ro_mounts=extra_ro_mounts,
+                        )
+                        unreadable[f] = classify_outcome(ctrl) != "survived"
+                    if unreadable[f]:
+                        continue
+                    source, before, after = apply_mutant(trees[f], idx, op)
+                    target.write_text(source, encoding="utf-8")
+                    clean_pycache(work)
+                    proc = sandbox_run(
+                        repo,
+                        file_path,
+                        test_argv(repo, file_path, test_id, python_bin, repo_subdirs=repo_subdirs),
+                        out,
+                        work,
+                        venv,
+                        timeout_sec=timeout_sec,
+                        repo_subdirs=repo_subdirs,
+                        extra_ro_mounts=extra_ro_mounts,
+                    )
+                    result = classify_outcome(proc)
+                except subprocess.TimeoutExpired:
+                    result = "caught-crash"
+                    before = ""
+                    after = ""
+                except Exception:
+                    result = "invalid"
+                    before = ""
+                    after = ""
+                finally:
+                    target.write_bytes(original)
+                summary["mutants"].append(
+                    {
+                        "stage": stage,
+                        "file": f,
+                        "line": line,
+                        "op": op,
+                        "before": before,
+                        "after": after,
+                        "outcome": result,
+                    }
+                )
+        summary["reprint_failed"] = sorted(f for f, bad in unreadable.items() if bad)
+        return summary
