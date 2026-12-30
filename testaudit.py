@@ -13,6 +13,8 @@ Rules:
 * ``py-no-assert`` / ``cs-no-assert``: nothing can fail the test. A test whose called function also
   sits inside a raising assertion in a sibling test is a guard accept path. Calls to ``validate*``,
   ``wait_for(..., timeout)`` and ``hypothesis.find`` count as assertions. Test names are never read.
+* ``py-cannot-fail`` (report only): an assertion no behaviour can break (``len(x) >= 0``, ``x or True``,
+  ``a or not a``, ``isinstance(x, type(x))``, a non-empty tuple, a truthy literal outside a reached marker).
 * ``py-weak-only`` / ``cs-null-only``: every assertion is a non-null, type or non-empty check.
 * ``py-wiring-only``: every assertion is a mock call assertion on a patch of the repository's own code.
 * ``py-internal-mocks``: three or more distinct patches of the repository's own functions or classes. A
@@ -80,6 +82,7 @@ GIT_LOCATION_VARS = {
 }
 
 HINTS = {
+    "py-cannot-fail": "this assertion is true whatever the code does; assert the value the test name promises",
     "py-no-assert": "assert the outcome the name promises, or delete the test",
     "py-weak-only": "assert the exact value instead of non-null, type or non-empty, or delete the test",
     "py-wiring-only": "assert the observable result or persisted state instead of mock calls on own code",
@@ -131,7 +134,7 @@ HINTS = {
 }
 
 REPORT_ONLY = frozenset({
-    "py-spy-only", "py-injected-fake-echo", "py-duplicate-body", "cs-duplicate-body",
+    "py-cannot-fail", "py-spy-only", "py-injected-fake-echo", "py-duplicate-body", "cs-duplicate-body",
     "py-mock-payload-echo",
     "cs-compute-count-with-outcome",
     "py-weak-assertion-in-test", "py-read-call-count", "py-wrapper-spy", "py-const-pin",
@@ -169,6 +172,7 @@ CATEGORIES = {
     "py-property-scalar-grammar": "property-candidate", "py-property-backend-toggle": "property-candidate",
     "py-property-fuzz-seeds": "property-candidate",
     "py-unknown-mock-attr": "hygiene", "py-xfail-non-strict": "hygiene",
+    "py-cannot-fail": "no-outcome",
 }
 EXCLUDED_PREFIXES = (".agents/skills/",)
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "bin", "obj", "__pycache__", ".agents", "artifacts"})
@@ -529,6 +533,77 @@ def is_weak_test(test: ast.expr) -> bool:
     return False
 
 
+def is_always_true(test: ast.expr) -> bool:
+    """True when no value of the code under test can make ``assert test`` fail."""
+    if isinstance(test, ast.Constant):
+        return bool(test.value)
+    if isinstance(test, ast.Tuple):
+        return bool(test.elts)
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        if any(isinstance(v, ast.Constant) and v.value for v in test.values):
+            return True
+        return any(_negates(a, b) for a in test.values for b in test.values)
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        left, op, right = test.left, test.ops[0], test.comparators[0]
+        if isinstance(op, (ast.Lt, ast.LtE)):
+            left, right = right, left
+            op = ast.Gt() if isinstance(op, ast.Lt) else ast.GtE()
+        if isinstance(left, ast.Call) and call_name(left) == "len":
+            text = ast.unparse(right)
+            return (isinstance(op, ast.GtE) and text == "0") or (isinstance(op, ast.Gt) and text == "-1")
+        return False
+    if isinstance(test, ast.Call) and call_name(test) == "isinstance" and len(test.args) == 2:
+        value, kind = test.args
+        return (
+            isinstance(kind, ast.Call)
+            and call_name(kind) == "type"
+            and len(kind.args) == 1
+            and ast.dump(kind.args[0]) == ast.dump(value)
+        )
+    return False
+
+
+def _negates(a: ast.expr, b: ast.expr) -> bool:
+    if isinstance(a, ast.UnaryOp) and isinstance(a.op, ast.Not):
+        return ast.dump(a.operand) == ast.dump(b)
+    if isinstance(a, ast.Compare) and isinstance(b, ast.Compare) and len(a.ops) == len(b.ops) == 1:
+        opposite = (type(a.ops[0]), type(b.ops[0])) in {(ast.Is, ast.IsNot), (ast.Eq, ast.NotEq), (ast.In, ast.NotIn)}
+        return (
+            opposite
+            and ast.dump(a.left) == ast.dump(b.left)
+            and ast.dump(a.comparators[0]) == ast.dump(b.comparators[0])
+        )
+    return False
+
+
+def cannot_fail_line(nodes: list[ast.AST]) -> int | None:
+    """Line of the first assertion that cannot fail, if any."""
+    # A literal ``assert True`` beside another way to fail is a reached marker.
+    marker_ok = any(
+        isinstance(n, ast.Raise)
+        or (isinstance(n, ast.Call) and call_name(n) == "fail")
+        or (isinstance(n, ast.Assert) and isinstance(n.test, ast.Constant) and not n.test.value)
+        for n in nodes
+    )
+    lines = []
+    for node in nodes:
+        test = None
+        if isinstance(node, ast.Assert):
+            test = node.test
+        elif isinstance(node, ast.Call) and node.args:
+            name = call_name(node)
+            if name == "assertTrue":
+                test = node.args[0]
+            elif name in {"assertGreaterEqual", "assertGreater"} and len(node.args) >= 2:
+                op = ast.GtE() if name == "assertGreaterEqual" else ast.Gt()
+                test = ast.Compare(left=node.args[0], ops=[op], comparators=[node.args[1]])
+        if test is None or (marker_ok and isinstance(test, ast.Constant)):
+            continue
+        if is_always_true(test):
+            lines.append(node.lineno)
+    return min(lines, default=None)
+
+
 def is_negative_expr(node: ast.AST) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.Not):
@@ -858,7 +933,7 @@ class Scanner:
         if path not in self._modules:
             try:
                 tree = ast.parse((self.root / path).read_text(encoding="utf-8-sig", errors="replace"))
-            except (OSError, SyntaxError, ValueError):
+            except (SyntaxError, ValueError):
                 self._modules[path] = None
             else:
                 self._modules[path] = PythonModule(self, path, tree)
@@ -888,10 +963,7 @@ class Scanner:
 
     def tokens(self, path: str) -> frozenset[str]:
         if path not in self._tokens:
-            try:
-                text = (self.root / path).read_text(encoding="utf-8-sig", errors="replace")
-            except OSError:
-                text = ""
+            text = (self.root / path).read_text(encoding="utf-8-sig", errors="replace")
             self._tokens[path] = frozenset(re.findall(r"\w+", text))
         return self._tokens[path]
 
@@ -1790,6 +1862,9 @@ class Scanner:
                             break
             for rule in dict.fromkeys(rules):
                 found.append(Finding(path, name, fn.lineno, rule, HINTS[rule], category=CATEGORIES.get(rule)))
+            if (line := cannot_fail_line(fn_nodes)) is not None:
+                rule = "py-cannot-fail"
+                found.append(Finding(path, name, line, rule, HINTS[rule], category=CATEGORIES.get(rule)))
             found.extend(self._py_advisory_findings(module, name, fn, summary, set(rules), all_nodes=fn_nodes))
             if "py-no-production-call" not in rules and "py-source-grep" not in rules:
                 found.extend(self._py_property_findings(module, name, fn, all_nodes=fn_nodes))
