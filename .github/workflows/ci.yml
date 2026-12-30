@@ -32,7 +32,7 @@ jobs:
         run: pytest
 
       - name: Lint
-        run: ruff check testaudit.py testaudit_evidence.py tests
+        run: ruff check testaudit.py tools tests
 
       - name: Run REUSE lint
         run: pipx run reuse lint

@@ -1,4 +1,4 @@
-"""Unit and integration tests for testaudit_evidence."""
+"""Tests for tools/mutation_evidence.py, the offline mutation ground-truth helper."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from testaudit import Finding
-from testaudit_evidence import (
+from mutation_evidence import (
     SCHEMA_VERSION,
     attach_evidence,
     classify_test,
@@ -16,6 +15,8 @@ from testaudit_evidence import (
     merge_evidence,
     run_scratch_mutations,
 )
+
+from testaudit import Finding
 
 
 def _write_json(path: Path, payload: dict) -> Path:
@@ -25,7 +26,7 @@ def _write_json(path: Path, payload: dict) -> Path:
 
 
 def test_stdlib_only_imports() -> None:
-    src = Path(__file__).resolve().parent.parent / "testaudit_evidence.py"
+    src = Path(__file__).resolve().parent.parent / "tools" / "mutation_evidence.py"
     tree = ast.parse(src.read_text(encoding="utf-8"))
     imported: set[str] = set()
     for node in ast.walk(tree):

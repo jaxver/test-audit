@@ -177,20 +177,6 @@ def test_python_weak_helper_keeps_test_weak(tmp_path):
     assert found == {"test_renders": {"py-weak-only"}}
 
 
-def test_python_wiring_only_on_internal_patch_is_flagged(tmp_path):
-    write(tmp_path, "pkg/service.py", "def save(x):\n    return x\n\ndef handle(x):\n    save(x)\n")
-    found = py(tmp_path, """
-        from unittest.mock import patch
-        from pkg.service import handle
-
-        def test_handle_saves():
-            with patch("pkg.service.save") as save:
-                handle(1)
-            save.assert_called_once_with(1)
-    """)
-    assert found == {"test_handle_saves": {"py-wiring-only"}}
-
-
 def test_python_wiring_on_boundary_patch_is_clean(tmp_path):
     write(tmp_path, "pkg/service.py", "import subprocess\n\ndef handle(x):\n    subprocess.run(x)\n")
     assert py(tmp_path, """
@@ -202,20 +188,6 @@ def test_python_wiring_on_boundary_patch_is_clean(tmp_path):
                 handle(["ls"])
             run.assert_called_once_with(["ls"])
     """) == {}
-
-
-def test_python_internal_mock_heavy_is_flagged(tmp_path):
-    write(tmp_path, "pkg/service.py", "def a(): ...\ndef b(): ...\ndef c(): ...\ndef handle(): return a(), b(), c()\n")
-    found = py(tmp_path, """
-        from pkg import service
-
-        def test_handle(monkeypatch):
-            monkeypatch.setattr(service, "a", lambda: 1)
-            monkeypatch.setattr(service, "b", lambda: 2)
-            monkeypatch.setattr("pkg.service.c", lambda: 3)
-            assert service.handle() == (1, 2, 3)
-    """)
-    assert found == {"test_handle": {"py-internal-mocks"}}
 
 
 def test_python_boundary_patches_are_not_internal_mocks(tmp_path):
@@ -231,20 +203,6 @@ def test_python_boundary_patches_are_not_internal_mocks(tmp_path):
             monkeypatch.setattr("pkg.service.requests.get", fake_get)
             assert service.handle() == 1
     """) == {}
-
-
-def test_python_assert_not_called_on_unknown_attribute_is_flagged(tmp_path):
-    write(tmp_path, "pkg/service.py", "def start(store):\n    store.register_run_link(1)\n")
-    found = py(tmp_path, """
-        from unittest.mock import Mock
-        from pkg.service import start
-
-        def test_start_skips_link():
-            store = Mock()
-            start(store)
-            store.add_run_link.assert_not_called()
-    """)
-    assert found == {"test_start_skips_link": {"py-unknown-mock-attr"}}
 
 
 def test_python_assert_not_called_on_known_attribute_is_clean(tmp_path):
@@ -276,24 +234,6 @@ def test_python_non_strict_xfail_is_flagged(tmp_path):
     assert found == {"test_ratio": {"py-xfail-non-strict"}}
 
 
-def test_python_perf_test_without_bound_is_flagged(tmp_path):
-    found = py(tmp_path, """
-        import time
-
-        def test_load_latency():
-            start = time.perf_counter()
-            load()
-            print("took", time.perf_counter() - start)
-            assert load() is not None
-
-        def test_load_latency_bound():
-            start = time.perf_counter()
-            load()
-            assert time.perf_counter() - start < 0.5
-    """)
-    assert found == {"test_load_latency": {"py-perf-unbounded"}}
-
-
 def test_python_skips_non_test_functions_and_vendored_skills(tmp_path):
     rel = write(tmp_path, ".agents/skills/x/tests/test_v.py", "def test_v():\n    run()\n")
     assert Scanner(tmp_path).scan_file(rel) == []
@@ -303,161 +243,8 @@ def test_python_skips_non_test_functions_and_vendored_skills(tmp_path):
 CS_HEADER = "using Xunit;\nnamespace App.Tests;\npublic class SampleTests\n{\n"
 
 
-def test_csharp_constructor_not_null_only_is_flagged(tmp_path):
-    found = cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void Constructor_InitializesChildren()
-        {
-            var vm = new DashboardViewModel();
-            Assert.NotNull(vm.Left);
-            Assert.NotNull(vm.Right);
-        }
-
-        [Fact]
-        public void Loads_Value()
-        {
-            var vm = new DashboardViewModel();
-            Assert.Equal(3, vm.Count);
-        }
-    }
-    """)
-    assert found == {"Constructor_InitializesChildren": {"cs-null-only"}}
-
-
-def test_csharp_no_assert_is_flagged(tmp_path):
-    found = cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void Logs_Nothing()
-        {
-            var logger = new Logger();
-            logger.Write("x");
-        }
-    }
-    """)
-    assert found == {"Logs_Nothing": {"cs-no-assert"}}
-
-
-def test_csharp_helper_assertions_in_other_file_count(tmp_path):
-    write(tmp_path, "App.Tests/ContractTestHelpers.cs", """
-        using Xunit;
-        namespace App.Tests;
-        public static class ContractTestHelpers
-        {
-            public static void AssertPreserved(object a, object b)
-            {
-                Assert.Equal(a, b);
-            }
-
-            public static T RoundTrip<T>(T value) => Check(value);
-
-            private static T Check<T>(T value)
-            {
-                Assert.NotStrictEqual(default, value);
-                return value;
-            }
-        }
-    """)
-    found = cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void Recorded_list_round_trips()
-        {
-            ContractTestHelpers.AssertPreserved(Load("a"), Load("a"));
-        }
-
-        [Fact]
-        public void Generic_round_trip() => ContractTestHelpers.RoundTrip<string>("x");
-
-        [AvaloniaFact]
-        public void Gate_holds() => Gate("a");
-
-        private static void Gate(string name)
-        {
-            if (name != "a") throw new Xunit.Sdk.XunitException("gate");
-        }
-    }
-    """)
-    assert found == {}
-
-
-def test_csharp_helper_with_only_not_null_stays_weak(tmp_path):
-    found = cs(tmp_path, CS_HEADER + """
-        [AvaloniaFact]
-        public void Logs_seeded() => Render(new LogsView());
-
-        private static void Render(object view)
-        {
-            Assert.NotNull(view);
-            Assert.NotNull(Capture(view));
-        }
-    }
-    """)
-    assert found == {"Logs_seeded": {"cs-null-only"}}
-
-
-def test_csharp_accept_path_and_record_exception_are_clean(tmp_path):
-    assert cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void Trace_rejects_partial()
-        {
-            Assert.Throws<ArgumentException>(() => TraceRule.Check(1));
-        }
-
-        [Fact]
-        public void Trace_allows_none()
-        {
-            TraceRule.Check(0);
-        }
-
-        [Fact]
-        public void Dispose_is_safe()
-        {
-            var error = Record.Exception(() => new Owner().Dispose());
-            Assert.Null(error);
-        }
-    }
-    """) == {}
-
-
-def test_csharp_read_call_count_is_flagged_but_write_verify_is_clean(tmp_path):
-    found = cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public async Task Delete_reloads()
-        {
-            await vm.DeleteAsync();
-            api.Verify(a => a.DeleteCategoryAsync("p", "c", 4), Times.Once);
-            api.Verify(a => a.ListPartCategoriesAsync(It.IsAny<string>()), Times.Exactly(2));
-            Assert.Empty(vm.Categories);
-        }
-
-        [Fact]
-        public async Task Delete_posts_revision()
-        {
-            await vm.DeleteAsync();
-            api.Verify(a => a.DeleteCategoryAsync("p", "c", 4), Times.Once);
-        }
-    }
-    """)
-    assert found == {"Delete_reloads": {"cs-read-call-count"}}
-
-
-def test_csharp_strings_and_comments_do_not_confuse_the_parser(tmp_path):
-    found = cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void Text_with_braces()
-        {
-            var s = "Assert.Equal(1, 1) }";
-            var r = \"\"\"
-                { Assert.True(true); }
-                \"\"\";
-            Use(s, r);
-        }
-    }
-    """)
-    assert found == {"Text_with_braces": {"cs-no-assert"}}
-
-
 def setup_repo(root: Path) -> None:
-    write(root, "pkg/tests/test_a.py", "def test_one():\n    run(1)\n\ndef test_two():\n    run(2)\n")
+    write(root, "pkg/tests/test_a.py", "def test_one():\n    assert len(run(1)) >= 0\n\ndef test_two():\n    assert len(run(2)) >= 0\n")
 
 
 def test_check_mode_fails_on_new_findings_and_names_the_fix(tmp_path, capsys):
@@ -466,7 +253,7 @@ def test_check_mode_fails_on_new_findings_and_names_the_fix(tmp_path, capsys):
     code = main(["--root", str(tmp_path), "--check"])
     out = capsys.readouterr().out
     assert code == 1
-    assert "py-no-assert" in out and "Remedy:" in out
+    assert "py-cannot-fail" in out and "Remedy:" in out
 
 
 def test_update_baseline_refuses_to_add_without_flag_and_only_shrinks(tmp_path, capsys):
@@ -475,12 +262,12 @@ def test_update_baseline_refuses_to_add_without_flag_and_only_shrinks(tmp_path, 
     write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
     assert main(["--root", str(tmp_path), "--update-baseline"]) == 2
     assert main(["--root", str(tmp_path), "--update-baseline", "--allow-new"]) == 0
-    assert json.loads(baseline.read_text())["files"] == {"pkg/tests/test_a.py::py-no-assert": 2}
+    assert json.loads(baseline.read_text())["files"] == {"pkg/tests/test_a.py::py-cannot-fail": 2}
     assert main(["--root", str(tmp_path), "--check"]) == 0
-    write(tmp_path, "pkg/tests/test_a.py", "def test_one():\n    run(1)\n")
+    write(tmp_path, "pkg/tests/test_a.py", "def test_one():\n    assert len(run(1)) >= 0\n")
     assert main(["--root", str(tmp_path), "--check"]) == 1
     assert main(["--root", str(tmp_path), "--update-baseline"]) == 0
-    assert json.loads(baseline.read_text())["files"] == {"pkg/tests/test_a.py::py-no-assert": 1}
+    assert json.loads(baseline.read_text())["files"] == {"pkg/tests/test_a.py::py-cannot-fail": 1}
     capsys.readouterr()
 
 
@@ -488,64 +275,8 @@ def test_report_mode_emits_json(tmp_path, capsys):
     setup_repo(tmp_path)
     assert main(["--root", str(tmp_path), "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
-    assert {(row["test"], row["rule"]) for row in rows} == {("test_one", "py-no-assert"), ("test_two", "py-no-assert")}
+    assert {(row["test"], row["rule"]) for row in rows} == {("test_one", "py-cannot-fail"), ("test_two", "py-cannot-fail")}
     assert all(row["hint"] for row in rows)
-
-
-def test_mock_payload_field_echoes_are_advisory(tmp_path):
-    found = py(tmp_path, """
-        from datetime import datetime
-        from unittest.mock import Mock
-
-        def test_echoes_fixture(client, store):
-            payload = [{"id": 3, "name": "title", "at": datetime.now()}]
-            store.list_items = Mock(return_value=payload)
-            response = client.get("/items")
-            rows = response.json()
-            assert response.status_code == 200
-            assert isinstance(rows, list)
-            assert len(rows) == 1
-            assert rows[0]["id"] == 3
-            assert rows[0]["name"] == "title"
-            store.list_items.assert_called_once()
-
-        def test_not_just_an_echo(client, store):
-            store.list_items = Mock(return_value=[{"id": 3, "secret": "hidden"}])
-            rows = client.get("/items").json()
-            assert rows[0]["id"] == 3
-            assert "secret" not in rows[0]
-    """)
-    assert found == {"test_echoes_fixture": {"py-mock-payload-echo"}}
-
-
-def test_csharp_exact_compute_count_with_a_state_assertion_is_advisory(tmp_path):
-    found = cs(tmp_path, """
-        public class TimetableTests
-        {
-            [Fact]
-            public void RendersRoutes()
-            {
-                var view = ReadView();
-                Assert.Equal(8, view.RouteCount);
-                planner.Verify(p => p.BuildRoutes(), Times.Exactly(1));
-            }
-
-            [Fact]
-            public void DoesNotRecomputeAfterCancellation()
-            {
-                Cancel();
-                planner.Verify(p => p.BuildRoutes(), Times.Never);
-            }
-
-            [Fact]
-            public void BudgetIsNotExceeded()
-            {
-                ReadView();
-                planner.Verify(p => p.BuildRoutes(), Times.Exactly(1));
-            }
-        }
-    """)
-    assert found == {"RendersRoutes": {"cs-compute-count-with-outcome"}}
 
 
 def test_report_scans_tracked_unicode_path_without_writing_baseline(tmp_path, capsys):
@@ -575,52 +306,6 @@ def test_report_rejects_an_explicit_file_outside_the_root(tmp_path):
     with pytest.raises(SystemExit) as exc:
         main(["--root", str(root), "../test_outside.py"])
     assert exc.value.code == 2
-
-
-def test_injected_fake_call_history_can_be_ratcheted(tmp_path):
-    write(tmp_path, "pkg/service.py", "adapter = object()\ndef render(value): ...\n")
-    found = py(tmp_path, """
-        from pkg import service
-
-        class FakeAdapter:
-            pass
-
-        def test_calls_only(monkeypatch):
-            adapter = FakeAdapter()
-            monkeypatch.setattr(service, "adapter", adapter)
-            service.render(3)
-            assert adapter.render_calls[-1] == (3, adapter.DEFAULT_FORMAT)
-
-        def test_checks_an_outcome(monkeypatch):
-            adapter = FakeAdapter()
-            monkeypatch.setattr(service, "adapter", adapter)
-            assert service.render(3) == "three"
-            assert adapter.render_calls[-1] == (3, adapter.DEFAULT_FORMAT)
-    """)
-    assert found == {"test_calls_only": {"py-injected-fake-calls-only"}}
-
-
-def test_injected_fake_echo_report_does_not_flag_transformed_data(tmp_path):
-    write(tmp_path, "pkg/service.py", "adapter = object()\ndef read(): ...\n")
-    found = py(tmp_path, """
-        from pkg import service
-
-        class FakeAdapter:
-            def __init__(self, read_result):
-                self.read_result = read_result
-
-        def test_echo(monkeypatch):
-            adapter = FakeAdapter(read_result={"id": 3})
-            monkeypatch.setattr(service, "adapter", adapter)
-            assert service.read() == {"id": 3}
-            assert adapter.read_calls == [()]
-
-        def test_transforms(monkeypatch):
-            adapter = FakeAdapter(read_result={"id": 3})
-            monkeypatch.setattr(service, "adapter", adapter)
-            assert service.read() == {"id": "3"}
-    """)
-    assert found == {"test_echo": {"py-injected-fake-echo"}}
 
 
 def test_python_fixture_named_like_a_test_is_not_a_test(tmp_path):
@@ -766,30 +451,6 @@ def test_python_repeated_patch_of_one_function_counts_once(tmp_path):
     """) == {}
 
 
-def test_python_methods_patched_on_a_module_instance_still_count(tmp_path):
-    found = internal_mocks(tmp_path, """
-        def test_handle(monkeypatch):
-            monkeypatch.setattr(service.store, "load", lambda: 1)
-            monkeypatch.setattr(service.store, "save", lambda: 2)
-            monkeypatch.setattr(service, "a", lambda: 3)
-            assert service.handle()[0] == 3
-    """)
-    assert found == {"test_handle": {"py-internal-mocks"}}
-
-
-def test_report_only_rules_are_reported_but_not_ratcheted(tmp_path, capsys):
-    write(tmp_path, "pkg/service.py", "def compute(): ...\n")
-    write(tmp_path, "pkg/tests/test_a.py", """
-def test_forwards(monkeypatch):
-    monkeypatch.setattr("pkg.service.compute", fake)
-    assert fake.calls == [1]
-""")
-    write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
-    assert main(["--root", str(tmp_path), "--json"]) == 0
-    assert {row["rule"] for row in json.loads(capsys.readouterr().out)} == {"py-spy-only"}
-    assert main(["--root", str(tmp_path), "--check"]) == 0
-
-
 def test_python_cli_arg_forwarding_spy_is_not_flagged(tmp_path):
     write(tmp_path, "pkg/cli.py", "def run(**kwargs): return kwargs\ndef main(argv): return run()\n")
     write(tmp_path, "pkg/tests/test_cli.py", """
@@ -828,40 +489,6 @@ def test_python_source_text_grep_is_flagged(tmp_path):
     assert found == {"test_menu_is_bound": {"py-source-grep"}, "test_script_order": {"py-source-grep"}}
 
 
-def test_python_test_that_calls_no_repository_code_is_flagged(tmp_path):
-    write(tmp_path, "pkg/tracks.py", "def find_track(name): ...\n")
-    found = py(tmp_path, """
-        import json
-        from pathlib import Path
-
-        import pytest
-
-        from pkg.tracks import find_track
-
-        FIXTURE = {"silverstone": 1}
-
-        def _load():
-            return json.loads((Path(__file__).parent / "fixtures" / "cars.json").read_text())
-
-        def test_dict_lookup():
-            assert FIXTURE.get("silverstone") == 1
-
-        def test_fixture_content():
-            assert _load()["cars"] == [1]
-
-        @pytest.mark.parametrize("name", ["silverstone"])
-        def test_real_lookup(name):
-            assert find_track(name) == 1
-
-        def test_fixture_from_conftest(store):
-            assert store.get("x") == 1
-
-        def test_unknown_name():
-            assert compute(1) == 2
-    """)
-    assert found == {"test_dict_lookup": {"py-no-production-call"}, "test_fixture_content": {"py-no-production-call"}}
-
-
 def test_python_subprocess_and_class_state_count_as_repository_code(tmp_path):
     found = py(tmp_path, """
         import subprocess
@@ -879,184 +506,6 @@ def test_python_subprocess_and_class_state_count_as_repository_code(tmp_path):
                 assert self.value == 1
     """)
     assert found == {}
-
-
-def test_python_assertion_restating_a_module_constant_is_flagged(tmp_path):
-    write(tmp_path, "pkg/policy.py", "FLUSH_TIMEOUT_SECONDS = 30.0\nNAMES = ('a', 'b')\n")
-    found = py(tmp_path, """
-        from pkg import policy
-        from pkg.policy import FLUSH_TIMEOUT_SECONDS, NAMES
-
-        def test_pinned():
-            assert FLUSH_TIMEOUT_SECONDS == 30.0
-            assert policy.NAMES == ("a", "b")
-
-        def test_uses_constant():
-            assert run(timeout=FLUSH_TIMEOUT_SECONDS) == "ok"
-    """)
-    assert found == {"test_pinned": {"py-constant-restated"}}
-
-
-def test_python_exact_duplicate_test_body_is_flagged_once(tmp_path):
-    found = py(tmp_path, """
-        def test_first():
-            result = parse("a")
-            assert result == 1
-
-        def test_second():
-            result = parse("a")
-            assert result == 1
-
-        def test_other_input():
-            result = parse("b")
-            assert result == 1
-    """)
-    assert found == {"test_second": {"py-duplicate-body"}}
-
-
-def test_python_canned_mock_value_echoed_back_is_flagged(tmp_path):
-    found = py(tmp_path, """
-        from unittest.mock import AsyncMock
-
-        def test_logs(client):
-            test_client, manager = client
-            canned = [{"run_id": "r1", "level": "INFO"}]
-            manager.get_run_logs = AsyncMock(return_value=canned)
-            response = test_client.get("/api/scrapers/r1/logs")
-            assert response.status_code == 200
-            assert response.json()[0]["level"] == "INFO"
-
-        def test_computed(client):
-            test_client, manager = client
-            manager.load.return_value = {"laps": [80.0, 82.0]}
-            response = test_client.get("/api/average")
-            assert response.json()["average"] == 81.0
-    """)
-    assert found == {"test_logs": {"py-mock-echo"}}
-
-
-def test_csharp_exact_duplicate_test_body_is_flagged_once(tmp_path):
-    found = cs(tmp_path, """
-        public class SampleTests
-        {
-            [Fact]
-            public void First()
-            {
-                var vm = new ViewModel();
-                Assert.Equal(1, vm.Count);
-            }
-
-            [Fact]
-            public void Second()
-            {
-                var vm   = new ViewModel();
-                Assert.Equal(1, vm.Count);
-            }
-
-            [Theory]
-            [InlineData("a")]
-            public void Detects(string url)
-            {
-                Assert.Equal(url, Detect(url));
-            }
-
-            [Theory]
-            [InlineData("b")]
-            public void DetectsOther(string url)
-            {
-                Assert.Equal(url, Detect(url));
-            }
-        }
-    """)
-    assert found == {"Second": {"cs-duplicate-body"}}
-
-
-def test_csharp_record_getter_tautology_is_flagged(tmp_path):
-    found = cs(tmp_path, """
-        public class SampleTests
-        {
-            [Fact]
-            public void Request_KeepsValues()
-            {
-                var context = new Context { Id = "c-1" };
-                var request = new NavigationRequest("run-1", Fuel: 42.5, true, Context: context);
-                Assert.Equal("run-1", request.RunId);
-                Assert.Equal(42.5, request.Fuel);
-                Assert.True(request.Recommended);
-                Assert.Same(context, request.Context);
-            }
-
-            [Fact]
-            public void Request_Computes()
-            {
-                var request = new NavigationRequest("run-1", 42.5, true);
-                Assert.Equal(85.0, request.DoubleFuel);
-            }
-
-            [Fact]
-            public void Dialog_PrefersTheGivenModel()
-            {
-                var dialog = new Dialog(models, preferredModelId: "model-2") { SelectedSetupId = "s-1" };
-                Assert.Equal("model-2", dialog.SelectedModelId);
-                dialog.SelectedSetupId = "s-2";
-                Assert.Equal("s-1", dialog.SelectedSetupId);
-            }
-        }
-    """)
-    assert found == {"Request_KeepsValues": {"cs-getter-tautology"}}
-
-
-def test_python_repository_lints_and_contract_reads_are_not_no_production_call(tmp_path):
-    found = py(tmp_path, """
-        from pathlib import Path
-
-        ROOT = Path(__file__).resolve().parents[2]
-        FIXTURES = Path(__file__).parent / "fixtures"
-
-        def test_every_view_binds_its_buttons():
-            for view in (ROOT / "Views").glob("*.xaml"):
-                assert "Click=" not in view.read_text()
-
-        def test_workflow_pins_python():
-            assert "setup-python" not in (ROOT / ".github" / "ci.yml").read_text()
-
-        def test_fixture_holds_rows():
-            assert "ROW" in (FIXTURES / "page.html").read_text()
-    """)
-    assert found == {"test_fixture_holds_rows": {"py-no-production-call"}}
-
-
-def test_python_constant_restated_through_a_local_module_alias(tmp_path):
-    write(tmp_path, "pkg/policy.py", "RETRIES = 2\n")
-    found = py(tmp_path, """
-        import pkg.policy as delivery
-
-        def test_pinned():
-            policy = delivery
-            assert policy.RETRIES == 2
-    """)
-    assert found == {"test_pinned": {"py-constant-restated"}}
-
-
-def test_python_source_drift_check_comparing_derived_values_is_not_a_grep(tmp_path):
-    found = py(tmp_path, """
-        import re
-        from pathlib import Path
-
-        ROOT = Path(__file__).resolve().parents[2]
-
-        def test_routes_match_the_launcher():
-            source = (ROOT / "App" / "Preview.cs").read_text()
-            launcher = (ROOT / "tools" / "launch.ps1").read_text()
-            assert set(re.findall(r'"(\\w+)"', source)) == set(re.findall(r'"(\\w+)"', launcher))
-
-        def test_view_greps():
-            xaml = (ROOT / "App" / "View.xaml").read_text()
-            assert xaml.count("<Row/>") >= 8
-            assert re.search(r"Grid\\.Row", xaml)
-            assert "IsEnabled" not in xaml
-    """)
-    assert found == {"test_view_greps": {"py-source-grep"}}
 
 
 def test_python_guard_defined_in_the_test_file_and_schema_fixtures_count_as_code(tmp_path):
@@ -1105,535 +554,6 @@ def test_python_rule_pattern_live_socket_and_parsed_config_count_as_code(tmp_pat
     assert found == {}
 
 
-def test_csharp_expression_bodied_test_with_a_lambda_block_reads_the_whole_block(tmp_path):
-    found = cs(tmp_path, """
-        public class SampleTests
-        {
-            [Fact]
-            public Task First()
-                => Host.RunAsync(async () =>
-                {
-                    var harness = new Harness();
-                    Assert.Equal(1, harness.Count);
-                });
-
-            [Fact]
-            public Task Second()
-                => Host.RunAsync(async () =>
-                {
-                    var harness = new Harness();
-                    Assert.Equal(2, harness.Total);
-                });
-        }
-    """)
-    assert found == {}
-
-
-def test_python_weak_assertion_in_test_points_to_weak_line_and_skips_type_contracts(tmp_path):
-    write(tmp_path, "pkg/app.py", "def build():\n    return {'ok': True}\n")
-    write(
-        tmp_path,
-        "tests/test_app.py",
-        textwrap.dedent(
-            """
-            from pkg.app import build
-
-            def test_mixed_weak_and_strong():
-                result = build()
-                extra = "probe"
-                assert callable(extra)
-                assert result == {"ok": True}
-
-            def test_schema_type_contract():
-                result = build()
-                assert isinstance(result, dict)
-                assert result["ok"] is True
-            """
-        ).lstrip(),
-    )
-    findings = Scanner(tmp_path).scan_file("tests/test_app.py")
-    weak_findings = [f for f in findings if f.rule == "py-weak-assertion-in-test"]
-    assert len(weak_findings) == 1
-    assert weak_findings[0].test == "test_mixed_weak_and_strong"
-    assert weak_findings[0].line == 6
-    assert weak_findings[0].category == "weak-assertion"
-
-
-def test_python_read_call_count_and_clean_write_count(tmp_path):
-    write(tmp_path, "pkg/svc.py", "def run(repo):\n    return repo.get_item()\n")
-    found = py(
-        tmp_path,
-        """
-        from unittest.mock import Mock
-        from pkg.svc import run
-
-        def test_reads_item_and_checks_count():
-            repo = Mock()
-            repo.get_item.return_value = 42
-            assert run(repo) == 42
-            repo.get_item.assert_called_once()
-
-        def test_writes_item_and_checks_count():
-            repo = Mock()
-            repo.save_item.return_value = 42
-            assert run(repo) == 42
-            repo.save_item.assert_called_once()
-        """,
-    )
-    assert "py-read-call-count" in found.get("test_reads_item_and_checks_count", set())
-    assert "py-read-call-count" not in found.get("test_writes_item_and_checks_count", set())
-
-
-def test_python_wrapper_spy_and_negative_suppression(tmp_path):
-    write(tmp_path, "pkg/pipeline.py", "def step(x):\n    return x + 1\n")
-    found = py(
-        tmp_path,
-        """
-        from pkg import pipeline
-
-        def test_wrapper_records_calls(monkeypatch):
-            seen = []
-            orig = pipeline.step
-            def wrapped(x):
-                seen.append(x)
-                return orig(x)
-            monkeypatch.setattr(pipeline, "step", wrapped)
-            assert pipeline.step(3) == 4
-            assert seen == [3]
-
-        def test_wrapper_asserts_never_called(monkeypatch):
-            seen = []
-            orig = pipeline.step
-            def wrapped(x):
-                seen.append(x)
-                return orig(x)
-            monkeypatch.setattr(pipeline, "step", wrapped)
-            assert pipeline.step(3) == 4
-            assert not seen
-        """,
-    )
-    assert "py-wrapper-spy" in found.get("test_wrapper_records_calls", set())
-    assert "py-wrapper-spy" not in found.get("test_wrapper_asserts_never_called", set())
-
-
-def test_python_const_pin_and_clean_non_policy_constant(tmp_path):
-    write(tmp_path, "pkg/limits.py", "DEFAULT_TIMEOUT = 15\ndef compute(n):\n    return n + 1\n")
-    found = py(
-        tmp_path,
-        """
-        from pkg.limits import compute
-
-        def test_pins_timeout():
-            assert compute(1) == 2
-            timeout = 15
-            assert timeout == 15
-
-        def test_checks_computed_sum():
-            assert compute(14) == 15
-        """,
-    )
-    assert "py-const-pin" in found.get("test_pins_timeout", set())
-    assert "py-const-pin" not in found.get("test_checks_computed_sum", set())
-
-
-def test_python_internal_patch_ext_and_clean_boundary_patches(tmp_path):
-    write(tmp_path, "pkg/a.py", "def f():\n    return 1\n")
-    found = py(
-        tmp_path,
-        """
-        import importlib
-
-        mod = importlib.import_module("pkg.a")
-
-        def test_local_imports_three_patches(monkeypatch):
-            monkeypatch.setattr(mod, "one", lambda: 10)
-            monkeypatch.setattr(mod, "two", lambda: 20)
-            monkeypatch.setattr(mod, "three", lambda: 30)
-            assert mod.f() == 1
-
-        def test_local_imports_fault_patches(monkeypatch):
-            monkeypatch.setattr(mod, "one", lambda: None)
-            monkeypatch.setattr(mod, "two", lambda: False)
-            monkeypatch.setattr(mod, "three", lambda: 0)
-            assert mod.f() == 1
-        """,
-    )
-    assert "py-internal-patch-ext" in found.get("test_local_imports_three_patches", set())
-    assert "py-internal-patch-ext" not in found.get("test_local_imports_fault_patches", set())
-
-
-def test_python_mock_port_args_and_clean_spec_mock(tmp_path):
-    write(tmp_path, "pkg/svc.py", "def dispatch(repo, client):\n    repo.save(1)\n    client.send(1)\n")
-    found = py(
-        tmp_path,
-        """
-        from unittest.mock import Mock
-        from pkg.svc import dispatch
-
-        class RepoPort:
-            def save(self, x):
-                pass
-
-        def test_unspec_port_mock_checked():
-            order_repo = Mock()
-            dispatch(order_repo, Mock())
-            order_repo.save.assert_called_once_with(1)
-
-        def test_spec_port_and_client_clean():
-            order_repo = Mock(spec=RepoPort)
-            http_client = Mock()
-            dispatch(order_repo, http_client)
-            order_repo.save.assert_called_once_with(1)
-            http_client.send.assert_called_once_with(1)
-        """,
-    )
-    assert "py-mock-port-args" in found.get("test_unspec_port_mock_checked", set())
-    assert "py-mock-port-args" not in found.get("test_spec_port_and_client_clean", set())
-
-
-def test_python_json_roundtrip_echo_and_forwarding_spy(tmp_path):
-    write(tmp_path, "pkg/ws.py", "import json\ndef send(ws, msg):\n    ws.send_text(json.dumps(msg))\n")
-    found = py(
-        tmp_path,
-        """
-        import json
-        from unittest.mock import Mock
-        from pkg.ws import send
-
-        def test_json_echoes_input():
-            ws = Mock()
-            payload = {"kind": "ping", "seq": 7}
-            send(ws, payload)
-            out = json.loads(ws.send_text.call_args[0][0])
-            assert out["kind"] == "ping"
-            assert out["seq"] == 7
-
-        def test_forwarding_spy_only(monkeypatch):
-            seen = []
-            monkeypatch.setattr("pkg.ws.send", lambda ws, msg: seen.append(msg))
-            item = {"kind": "ping"}
-            send(None, item)
-            assert seen == [item]
-        """,
-    )
-    assert "py-json-roundtrip-echo" in found.get("test_json_echoes_input", set())
-    assert "py-forwarding-spy" in found.get("test_forwarding_spy_only", set())
-
-
-def test_python_fixture_content_constant_loop_argv_echo_zero_claim_and_stdlib_json(tmp_path):
-    write(tmp_path, "pkg/core.py", "KEYS = ('a', 'b')\ndef run(x):\n    return x\n")
-    found = py(
-        tmp_path,
-        """
-        import argparse
-        import json
-        import pytest
-        from pkg.core import KEYS, run
-
-        def load_fixture_rows():
-            return [{"id": 1}, {"id": 2}, {"id": 3}]
-
-        def test_only_checks_fixture_contents():
-            rows = load_fixture_rows()
-            assert len(rows) == 3
-            assert rows[0]["id"] == 1
-            assert rows[1]["id"] == 2
-
-        def test_loops_over_imported_constant():
-            for k in KEYS:
-                assert isinstance(k, str)
-
-        def test_argv_echo():
-            parser = argparse.ArgumentParser()
-            parser.add_argument("--mode")
-            parser.add_argument("--tag")
-            args = parser.parse_args(["--mode", "fast", "--tag", "v1"])
-            assert args.mode == "fast"
-            assert args.tag == "v1"
-
-        def test_rejects_bad_secret():
-            with pytest.raises(ValueError):
-                run("")
-
-        def test_stdlib_json_roundtrip():
-            assert json.loads(json.dumps({"a": 1})) == {"a": 1}
-
-        def test_real_behavior_clean():
-            assert run(5) == 5
-        """,
-    )
-    assert "py-fixture-content" in found.get("test_only_checks_fixture_contents", set())
-    assert "py-constant-loop" in found.get("test_loops_over_imported_constant", set())
-    assert "py-argv-echo" in found.get("test_argv_echo", set())
-    assert "py-stdlib-json-roundtrip" in found.get("test_stdlib_json_roundtrip", set())
-    assert found.get("test_real_behavior_clean", set()) == set()
-
-
-def test_python_subsumed_test_sets_related_test_and_preserves_distinct_boundaries(tmp_path):
-    write(tmp_path, "pkg/calc.py", "def score(x):\n    return x * 2\n")
-    write(
-        tmp_path,
-        "tests/test_overlap.py",
-        textwrap.dedent(
-            """
-            from pkg.calc import score
-
-            def test_full_behavior():
-                res = score(5)
-                assert res == 10
-                assert res > 0
-
-            def test_subset_behavior():
-                res = score(5)
-                assert res == 10
-
-            def test_distinct_boundary():
-                res = score(0)
-                assert res == 0
-            """
-        ).lstrip(),
-    )
-    findings = Scanner(tmp_path).scan_file("tests/test_overlap.py")
-    sub = [f for f in findings if f.rule == "py-subsumed-test"]
-    assert len(sub) == 1
-    assert sub[0].test == "test_subset_behavior"
-    assert sub[0].related_test == "test_full_behavior"
-    assert sub[0].category == "overlap"
-
-
-def test_python_property_candidates_and_clean_hard_negatives(tmp_path):
-    write(
-        tmp_path,
-        "pkg/norm.py",
-        "def norm(x):\n    return str(x).strip().lower()\ndef parse_val(s):\n    return int(s)\n",
-    )
-    found = py(
-        tmp_path,
-        """
-        import json
-        from pkg.norm import norm, parse_val
-
-        class FakeStore:
-            def __init__(self, backend_error=False):
-                pass
-
-        def test_invariance_candidate():
-            assert norm("ABC") == norm(" abc ")
-
-        def test_reference_oracle_candidate():
-            sample = {"a": 1}
-            assert norm(sample) == json.dumps(sample)
-
-        def test_scalar_grammar_candidate():
-            assert parse_val("10") == 10
-            assert parse_val("20") == 20
-
-        def test_backend_toggle_candidate():
-            store = FakeStore(backend_error=True)
-            assert norm("X") == "x"
-
-        def test_fuzz_seed_candidate():
-            norm.check_round_trip("abc")
-
-        def test_io_is_not_property(tmp_path):
-            p = tmp_path / "f.txt"
-            p.write_text("10")
-            assert parse_val(p.read_text()) == 10
-        """,
-    )
-    assert "py-property-invariance" in found.get("test_invariance_candidate", set())
-    assert "py-property-reference-oracle" in found.get("test_reference_oracle_candidate", set())
-    assert "py-property-scalar-grammar" in found.get("test_scalar_grammar_candidate", set())
-    assert "py-property-backend-toggle" in found.get("test_backend_toggle_candidate", set())
-    assert "py-property-fuzz-seeds" in found.get("test_fuzz_seed_candidate", set())
-    assert not any(r.startswith("py-property-") for r in found.get("test_io_is_not_property", set()))
-
-
-def test_csharp_advisory_rules_and_clean_negatives(tmp_path):
-    found = cs(
-        tmp_path,
-        """
-        public class AdvisoryTests
-        {
-            private void RenderHelper(Window w)
-            {
-                using var frame = w.CaptureRenderedFrame();
-                Assert.NotNull(frame);
-            }
-
-            [Fact]
-            public void Render_frame_via_helper()
-            {
-                var w = new Window();
-                RenderHelper(w);
-            }
-
-            [Fact]
-            public async Task Timing_without_bound()
-            {
-                var elapsed = await MeasureAsync();
-                _output.WriteLine($"{elapsed}");
-                Assert.NotEmpty(results);
-            }
-
-            [Fact]
-            public void Reflection_only_check()
-            {
-                var prop = typeof(SampleDto).GetProperty("Name");
-                Assert.NotNull(prop);
-            }
-
-            [Fact]
-            public void Compute_count_with_outcome()
-            {
-                var mock = new Mock<IEngine>();
-                var svc = new Service(mock.Object);
-                var ok = svc.Run();
-                Assert.True(ok);
-                mock.Verify(x => x.ComputePlan(), Times.Once);
-            }
-
-            [Fact]
-            public void Source_grep_rule()
-            {
-                var src = File.ReadAllText("App.cs");
-                Assert.Contains("OnClick", src);
-            }
-
-            [Fact]
-            public void Ui_existence_find_control_only()
-            {
-                var btn = view.FindControl<Button>("SaveButton");
-                Assert.NotNull(btn);
-            }
-
-            [Fact]
-            public void Ui_find_descendant_is_clean()
-            {
-                var el = view.FindDescendant<TextBlock>();
-                Assert.NotNull(el);
-            }
-        }
-        """,
-    )
-    assert "cs-render-frame-only" in found.get("Render_frame_via_helper", set())
-    assert "cs-timing-unbounded" in found.get("Timing_without_bound", set())
-    assert "cs-reflection-only" in found.get("Reflection_only_check", set())
-    assert "cs-compute-count-with-outcome" in found.get("Compute_count_with_outcome", set())
-    assert "cs-source-grep" in found.get("Source_grep_rule", set())
-    assert "cs-ui-existence-only" in found.get("Ui_existence_find_control_only", set())
-    assert "cs-ui-existence-only" not in found.get("Ui_find_descendant_is_clean", set())
-
-
-def test_cli_evidence_and_run_mutations_preserve_blocking_check(tmp_path, capsys):
-    write(tmp_path, "pkg/mathx.py", "def double(x):\n    return x * 2\n")
-    write(
-        tmp_path,
-        "tests/test_mathx.py",
-        textwrap.dedent(
-            """
-            from pkg.mathx import double
-
-            def test_double_ok():
-                assert double(3) == 6
-
-            def test_double_weak():
-                assert double(3) is not None
-            """
-        ).lstrip(),
-    )
-    ev_path = tmp_path / "evidence.json"
-    ev_path.write_text(
-        json.dumps(
-            {
-                "schema": "test-audit-evidence/1",
-                "attribution": "all-killers",
-                "scope": {"selected_tests": ["tests/test_mathx.py::test_double_weak"]},
-                "tests": {
-                    "tests/test_mathx.py::test_double_weak": {
-                        "selected": True,
-                        "kills": 1,
-                        "unique_kills": 1,
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    rc = main(["--root", str(tmp_path), "--evidence", str(ev_path), "--json"])
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert len(payload["findings"]) == 1
-    assert payload["findings"][0]["evidence"]["state"] == "unique-kill"
-
-    rc_mut = main(
-        [
-            "--root",
-            str(tmp_path),
-            "--run-mutations",
-            "--mutate-target",
-            "pkg/mathx.py",
-            "--mutate-max",
-            "2",
-            "--json",
-        ]
-    )
-    assert rc_mut == 0
-    payload_mut = json.loads(capsys.readouterr().out)
-    assert isinstance(payload_mut["summary"], str)
-    assert len(payload_mut["findings"]) == 1
-    assert payload_mut["findings"][0]["evidence"]["state"] in {"selected-no-kill", "kills", "unique-kill", "not-run"}
-
-    baseline_path = tmp_path / ".test-audit-baseline.json"
-    assert main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--update-baseline", "--allow-new"]) == 0
-    capsys.readouterr()
-    assert main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--check"]) == 0
-
-    with pytest.raises(SystemExit) as exc:
-        main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--check", "--evidence", str(ev_path)])
-    assert exc.value.code == 2
-
-    bad_ev = tmp_path / "bad_ev.json"
-    bad_ev.write_text('{"outcomes": [1]}', encoding="utf-8")
-    assert main(["--root", str(tmp_path), "--evidence", str(bad_ev), "--json"]) == 2
-    capsys.readouterr()
-
-
-def test_csharp_assert_single_is_not_flagged_as_null_only(tmp_path):
-    found = cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void OpeningAgainKeepsSingleTab()
-        {
-            var layout = Open();
-            layout.OpenRaceDashboardCommand.Execute(null);
-            Assert.Single(layout.WorkbookTabs, tab => tab.Name == "Race dashboard");
-        }
-
-        [Fact]
-        public void ClonePreservesSingleMarker()
-        {
-            var clone = model.Clone();
-            Assert.Single(clone.RefusedEvidence);
-        }
-    }
-    """)
-    assert found == {}
-
-
-def test_csharp_times_never_on_read_method_is_not_read_call_count(tmp_path):
-    found = cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public async Task UnavailablePaneNeverReadsRunPlans()
-        {
-            var pane = await OpenAsync();
-            Assert.True(pane.IsUnavailable);
-            api.Verify(service => service.ListRunPlansAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        }
-    }
-    """)
-    assert found == {}
-
-
 def test_python_mutable_globals_and_sha256_pins_are_not_constant_restated(tmp_path):
     write(tmp_path, "pkg/grants.py", "_GRANTS = {}\ndef issue(k):\n    _GRANTS[k] = 1\n")
     write(tmp_path, "pkg/runner.py", "CSV_PATH = \"\"\ndef run():\n    global CSV_PATH\n    CSV_PATH = \"\"\n")
@@ -1670,32 +590,6 @@ def test_python_fixture_directory_scans_are_not_no_production_call(tmp_path):
     assert found == {}
 
 
-def test_python_getter_tautology_flags_keyword_echo_and_allows_computed_and_accept_guards(tmp_path):
-    write(tmp_path, "pkg/models.py", "class Item:\n    def __init__(self, a, b): self.a, self.b = a, b\nclass Validated:\n    def __init__(self, x): self.x = x\n")
-    found = py(tmp_path, """
-        import pytest
-        from pkg.models import Item, Validated
-
-        def test_echoes_args():
-            item = Item(a=1, b="x")
-            assert item.a == 1
-            assert item.b == "x"
-
-        def test_checks_computed():
-            item = Item(a=1, b="x")
-            assert item.total == 2
-
-        def test_validated_rejects_bad():
-            with pytest.raises(ValueError):
-                Validated(x=-1)
-
-        def test_validated_keeps_good():
-            v = Validated(x=1)
-            assert v.x == 1
-    """)
-    assert found == {"test_echoes_args": {"py-getter-tautology"}}
-
-
 def test_scan_of_many_files_matches_scanning_each_alone(tmp_path):
     """Trees are dropped after each file; a cache keyed on id() then answers for another function."""
     paths = []
@@ -1724,25 +618,6 @@ def test_unittest_assert_true_is_judged_like_a_plain_assert(tmp_path):
                 self.assertTrue(isinstance(run(), list))
     """)
     assert found == {"test_type_only": {"py-weak-only"}}
-
-
-def test_csharp_method_group_in_a_raising_sibling_marks_the_guard_accept_path(tmp_path):
-    assert cs(tmp_path, CS_HEADER + """
-        [Fact]
-        public void First()
-        {
-            var item = Build();
-            item.Validate();
-        }
-
-        [Fact]
-        public void Second()
-        {
-            var item = Broken();
-            Assert.Throws<InvalidOperationException>(item.Validate);
-        }
-    }
-    """) == {}
 
 
 def test_unreadable_source_is_a_tool_error_not_a_silent_skip(tmp_path, monkeypatch, capsys):
@@ -1811,3 +686,25 @@ def test_unittest_assertion_that_cannot_fail_is_flagged(tmp_path, assertion):
 def test_python_assertion_that_can_fail_is_clean(tmp_path, body):
     found = py(tmp_path, f"def test_value():\n    {body}\n")
     assert "py-cannot-fail" not in found.get("test_value", set())
+
+
+def test_report_only_findings_are_reported_but_never_block(tmp_path, capsys):
+    write(tmp_path, "pkg/tests/test_a.py", """
+        def test_one():
+            run(1)
+
+        def test_two():
+            assert run(2) is not None
+    """)
+    write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
+    assert main(["--root", str(tmp_path), "--check"]) == 0
+    capsys.readouterr()
+    assert main(["--root", str(tmp_path), "--json"]) == 0
+    assert {row["rule"] for row in json.loads(capsys.readouterr().out)} == {"py-no-assert", "py-weak-only"}
+
+
+def test_issubclass_is_a_complete_check(tmp_path):
+    assert py(tmp_path, """
+        def test_error_is_an_import_error():
+            assert issubclass(MissingDependency, ImportError)
+    """) == {}

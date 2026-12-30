@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "test-audit"
 version = "0.1.0"
-description = "Evidence-led static test review tool for Python and C#"
+description = "Flags tests that cannot catch a bug"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -22,7 +22,10 @@ test = ["pytest>=8"]
 test-audit = "testaudit:main"
 
 [tool.setuptools]
-py-modules = ["testaudit", "testaudit_evidence"]
+py-modules = ["testaudit"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "FURB167", "PLW1510", "SIM114", "FLY", "EXE"]
