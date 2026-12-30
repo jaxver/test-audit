@@ -7,12 +7,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::Node;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DumpRecord {
     pub repo_id: String,
     pub test_id: String,
+    pub test_selector: String,
     pub language: String,
     pub file_path: String,
     pub span: [usize; 2],
@@ -22,6 +23,8 @@ pub struct DumpRecord {
     pub module_ids: Vec<String>,
     pub module_id: String,
     pub module_resolved: bool,
+    pub sut_file_path: Option<String>,
+    pub sut_line_span: Option<[usize; 2]>,
     pub static_signals: StaticSignals,
 }
 
@@ -30,6 +33,7 @@ pub struct SutEntry {
     pub path: String,
     pub symbol: String,
     pub code: String,
+    pub line_span: [usize; 2],
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -51,7 +55,7 @@ struct PySourceFile {
 }
 
 impl PySourceFile {
-    fn load(root: &Path, rel: &str, need_rules_ast: bool) -> Result<Option<Rc<PySourceFile>>, ToolError> {
+    fn load(root: &Path, rel: &str) -> Result<Option<Rc<PySourceFile>>, ToolError> {
         let full = root.join(rel);
         let bytes = fs::read(&full).map_err(|e| ToolError(format!("{}: {}", rel, e)))?;
         let text_owned = String::from_utf8_lossy(&bytes).into_owned();
@@ -62,7 +66,6 @@ impl PySourceFile {
         let comment_ranges = collect_node_ranges(roots, "comment");
         let docstring_ranges = collect_py_docstring_ranges(roots);
         let module = Rc::new(PythonModule::new(rel.to_string(), ast.clone()));
-        let _ = need_rules_ast;
         let _ = tree;
         Ok(Some(Rc::new(PySourceFile { path: rel.to_string(), src, ast, module, comment_ranges, docstring_ranges })))
     }
@@ -210,6 +213,7 @@ struct PySymbol {
     path: String,
     symbol: String,
     code: String,
+    line_span: [usize; 2],
     is_class: bool,
     class_name: Option<String>,
 }
@@ -233,15 +237,15 @@ impl PyProdIndex {
         let mut index = PyProdIndex { symbols: Vec::new(), modules: HashMap::new() };
         for path in files {
             if !path.ends_with(".py") || is_non_production_py(path) { continue; }
-            let sf = match PySourceFile::load(root, path, false)? { Some(s) => s, None => continue };
+            let sf = match PySourceFile::load(root, path)? { Some(s) => s, None => continue };
             index.add_module(&sf);
         }
         Ok(index)
     }
 
-    fn add_symbol(&mut self, path: &str, symbol: String, code: String, is_class: bool, class_name: Option<String>) -> usize {
+    fn add_symbol(&mut self, path: &str, symbol: String, code: String, line_span: [usize; 2], is_class: bool, class_name: Option<String>) -> usize {
         let id = self.symbols.len();
-        self.symbols.push(PySymbol { path: path.to_string(), symbol, code, is_class, class_name });
+        self.symbols.push(PySymbol { path: path.to_string(), symbol, code, line_span, is_class, class_name });
         id
     }
 
@@ -252,18 +256,21 @@ impl PyProdIndex {
             match &node.kind {
                 PyKind::FunctionDef { name, .. } => {
                     let code = strip_python_comments(&sf.src, node.start_byte, node.end_byte, &sf.comment_ranges);
-                    let id = self.add_symbol(&sf.path, name.clone(), code, false, None);
+                    let start_line = match &node.kind { PyKind::FunctionDef { full_start_line, .. } => *full_start_line, _ => node.line };
+                    let id = self.add_symbol(&sf.path, name.clone(), code, [start_line, node.end_line.max(start_line)], false, None);
                     mod_syms.top.entry(name.clone()).or_insert(id);
                 }
                 PyKind::ClassDef { name, body: cbody, .. } => {
-                    let full_start = match &node.kind { PyKind::FunctionDef { .. } => node.start_byte, _ => node.start_byte };
+                    let full_start = node.start_byte;
                     let cls_code = strip_python_comments(&sf.src, full_start, node.end_byte, &sf.comment_ranges);
-                    let class_id = self.add_symbol(&sf.path, name.clone(), cls_code, true, Some(name.clone()));
+                    let cls_start = match &node.kind { PyKind::ClassDef { full_start_line, .. } => *full_start_line, _ => node.line };
+                    let class_id = self.add_symbol(&sf.path, name.clone(), cls_code, [cls_start, node.end_line.max(cls_start)], true, Some(name.clone()));
                     let mut methods = HashMap::new();
                     for item in cbody {
                         if let PyKind::FunctionDef { name: mname, .. } = &item.kind {
                             let mcode = strip_python_comments(&sf.src, item.start_byte, item.end_byte, &sf.comment_ranges);
-                            let mid = self.add_symbol(&sf.path, format!("{}.{}", name, mname), mcode, false, Some(name.clone()));
+                            let mstart = match &item.kind { PyKind::FunctionDef { full_start_line, .. } => *full_start_line, _ => item.line };
+                            let mid = self.add_symbol(&sf.path, format!("{}.{}", name, mname), mcode, [mstart, item.end_line.max(mstart)], false, Some(name.clone()));
                             methods.entry(mname.clone()).or_insert(mid);
                         }
                     }
@@ -466,7 +473,7 @@ impl<'a> PyHelperCollector<'a> {
 
     fn load(&mut self, rel: &str) -> Option<Rc<PySourceFile>> {
         if let Some(v) = self.cache.get(rel) { return v.clone(); }
-        let loaded = PySourceFile::load(self.root, rel, false).ok().flatten();
+        let loaded = PySourceFile::load(self.root, rel).ok().flatten();
         self.cache.insert(rel.to_string(), loaded.clone());
         loaded
     }
@@ -484,7 +491,7 @@ impl<'a> PyHelperCollector<'a> {
                 if let Some(f) = v { out.push(f.clone()); }
                 continue;
             }
-            let loaded = PySourceFile::load(self.root, &cand, false).ok().flatten();
+            let loaded = PySourceFile::load(self.root, &cand).ok().flatten();
             self.conftest_cache.insert(cand, loaded.clone());
             if let Some(f) = loaded { out.push(f); }
         }
@@ -614,13 +621,10 @@ impl<'a> PyHelperCollector<'a> {
                     }
                 }
             }
-            let _ = cur_bind_unused();
         }
         out
     }
 }
-
-fn cur_bind_unused() -> () {}
 
 fn test_file_conftest_pairs<'a>(
     _path: &str,
@@ -743,7 +747,7 @@ fn py_call_analysis(
                 }
                 for id in ids {
                     if let Some(sym) = index.symbols.get(id) {
-                        if !is_non_production_py(&sym.path) && !resolved.contains(&id) {
+                        if !is_non_production_py(&sym.path) {
                             resolved.push(id);
                         }
                     }
@@ -839,18 +843,39 @@ fn resolve_py_call_class(
     None
 }
 
-fn build_sut_entries(index: &PyProdIndex, ids: &[usize]) -> Vec<SutEntry> {
+fn build_sut_entries(index: &PyProdIndex, ids: &[usize]) -> (Vec<SutEntry>, HashMap<(String, String), usize>) {
     let mut map: HashMap<(String, String), SutEntry> = HashMap::new();
+    let mut counts: HashMap<(String, String), usize> = HashMap::new();
     for id in ids {
         if let Some(sym) = index.symbols.get(*id) {
-            map.entry((sym.path.clone(), sym.symbol.clone())).or_insert_with(|| SutEntry {
-                path: sym.path.clone(), symbol: sym.symbol.clone(), code: sym.code.clone(),
+            let key = (sym.path.clone(), sym.symbol.clone());
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            map.entry(key).or_insert_with(|| SutEntry {
+                path: sym.path.clone(), symbol: sym.symbol.clone(), code: sym.code.clone(), line_span: sym.line_span,
             });
         }
     }
     let mut out: Vec<SutEntry> = map.into_values().collect();
     out.sort_by(|a, b| (a.path.as_str(), a.symbol.as_str()).cmp(&(b.path.as_str(), b.symbol.as_str())));
-    out
+    (out, counts)
+}
+
+fn sut_fields(resolved: &[SutEntry], counts: &HashMap<(String, String), usize>, module_id: &str, module_resolved: bool) -> (Option<String>, Option<[usize; 2]>) {
+    if !module_resolved {
+        return (None, None);
+    }
+    let file = Some(module_id.to_string());
+    let mut best: Option<(&SutEntry, usize)> = None;
+    for e in resolved.iter().filter(|e| e.path == module_id) {
+        let c = *counts.get(&(e.path.clone(), e.symbol.clone())).unwrap_or(&0);
+        let replace = match best {
+            None => true,
+            Some((b, bc)) => c > bc || (c == bc && e.symbol < b.symbol),
+        };
+        if replace { best = Some((e, c)); }
+    }
+    let span = best.map(|(e, _)| e.line_span);
+    (file, span)
 }
 
 fn module_fields(resolved: &[SutEntry], file_path: &str) -> (Vec<String>, String, bool) {
@@ -959,6 +984,7 @@ struct CsSymbol {
     path: String,
     symbol: String,
     code: String,
+    line_span: [usize; 2],
 }
 
 struct CsClassDecl {
@@ -981,9 +1007,9 @@ struct CsIndex {
 impl CsIndex {
     fn new() -> Self { CsIndex { symbols: Vec::new(), decls: Vec::new(), classes: HashMap::new(), simple_map: HashMap::new() } }
 
-    fn add_symbol(&mut self, path: &str, symbol: String, code: String) -> usize {
+    fn add_symbol(&mut self, path: &str, symbol: String, code: String, line_span: [usize; 2]) -> usize {
         let id = self.symbols.len();
-        self.symbols.push(CsSymbol { path: path.to_string(), symbol, code });
+        self.symbols.push(CsSymbol { path: path.to_string(), symbol, code, line_span });
         id
     }
 
@@ -1096,26 +1122,18 @@ fn walk_tree_nodes<'a>(root: Node<'a>) -> Vec<Node<'a>> {
 }
 
 fn cs_attr_names(method: Node, src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for n in walk_tree_nodes(method) {
-        if n.kind() == "attribute" {
-            let name_node = n.child_by_field_name("name");
-            if let Some(nn) = name_node {
-                let txt = node_text(&nn, src);
-                let last = txt.split('.').last().unwrap_or(txt);
-                let simple = last.split('<').next().unwrap_or(last);
-                out.push(simple.to_string());
-                if let Some(stripped) = simple.strip_suffix("Attribute") {
-                    out.push(stripped.to_string());
-                }
-            }
-        }
-    }
-    out
+    crate::csharp::method_attribute_names(method, src)
 }
 
 fn is_test_attr(attrs: &[String]) -> bool {
-    attrs.iter().any(|a| matches!(a.as_str(), "Fact" | "Theory" | "Test" | "TestCase" | "TestMethod" | "AvaloniaFact" | "AvaloniaTheory"))
+    attrs.iter().any(|a| crate::csharp::is_test_attr_name(a))
+}
+
+fn cs_line_span(n: Node) -> [usize; 2] {
+    let start = n.start_position().row + 1;
+    let end_pos = n.end_position();
+    let end = if end_pos.column == 0 && end_pos.row > n.start_position().row { end_pos.row } else { end_pos.row + 1 };
+    [start, end.max(start)]
 }
 
 fn cs_test_signal_counts(method: Node, src: &str) -> (usize, usize, usize, bool) {
@@ -1321,6 +1339,7 @@ struct CsTestRaw {
     namespace: String,
     usings: Vec<String>,
     test_id: String,
+    test_selector: String,
     span: [usize; 2],
     normalized: String,
     inlined_helpers: Vec<String>,
@@ -1411,14 +1430,14 @@ fn process_cs_type(
     tests: &mut Vec<CsTestRaw>,
 ) {
     let name = match type_node.child_by_field_name("name") { Some(n) => node_text(&n, src).to_string(), None => return };
-    let display = match outer { Some(o) => format!("{}.{}", o, name), None => name.clone() };
+    let display = match outer { Some(o) => format!("{}+{}", o, name), None => name.clone() };
     let full = if ns.is_empty() { display.clone() } else { format!("{}.{}", ns, display) };
     let class_code = strip_cs_comments(src, type_node.start_byte(), type_node.end_byte(), comment_ranges);
     // ensure entry/decl
     let class_symbol_id = {
         let entry = index.ensure_class(&full, &name, ns);
         if entry.class_symbol_id.is_none() {
-            let id = index.add_symbol(path, display.clone(), class_code);
+            let id = index.add_symbol(path, display.clone(), class_code, cs_line_span(type_node));
             let entry = index.classes.get_mut(&full).unwrap();
             entry.class_symbol_id = Some(id);
             Some(id)
@@ -1454,7 +1473,7 @@ fn finish_cs_type_body(
     comment_ranges: &[(usize, usize)],
     ns: &str,
     display: &str,
-    _full: &str,
+    full: &str,
     _simple: &str,
     decl_id: usize,
     usings: &[String],
@@ -1556,7 +1575,7 @@ fn finish_cs_type_body(
     for (m, mname, _attrs, is_test) in method_infos {
         if mname.is_empty() { continue; }
         let code = strip_cs_comments(src, m.start_byte(), m.end_byte(), comment_ranges);
-        let sym_id = index.add_symbol(path, format!("{}.{}", display, mname), code);
+        let sym_id = index.add_symbol(path, format!("{}.{}", display, mname), code, cs_line_span(m));
         index.decls[decl_id].methods.entry(mname.clone()).or_default().push(sym_id);
         if !is_test { continue; }
         // test record
@@ -1623,6 +1642,7 @@ fn finish_cs_type_body(
             namespace: ns.to_string(),
             usings: usings.to_vec(),
             test_id: format!("{}::{}", simple_display_class(display), mname),
+            test_selector: format!("{}.{}", full, mname),
             span: [start_line, end_line.max(start_line)],
             normalized: norm,
             inlined_helpers: inlined,
@@ -1642,17 +1662,12 @@ fn strip_cs_comments(src: &str, start: usize, end: usize, comments: &[(usize, us
     slice_without(src, start, end, comments)
 }
 
-fn parse_csharp_tree(src: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    let lang = tree_sitter_c_sharp::LANGUAGE;
-    if parser.set_language(&lang.into()).is_err() { return None; }
-    parser.parse(src, None)
-}
-
-fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String>) -> Vec<SutEntry> {
+fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String>) -> (Vec<SutEntry>, HashMap<(String, String), usize>) {
     let mut ids: Vec<usize> = Vec::new();
-    let add_ids = |v: Vec<usize>, out: &mut Vec<usize>| {
+    let mut id_counts: HashMap<usize, usize> = HashMap::new();
+    let mut add_ids = |v: Vec<usize>, out: &mut Vec<usize>| {
         for id in v {
+            *id_counts.entry(id).or_insert(0) += 1;
             if !out.contains(&id) { out.push(id); }
         }
     };
@@ -1716,17 +1731,20 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
         }
     }
     let mut map: HashMap<(String, String), SutEntry> = HashMap::new();
+    let mut counts: HashMap<(String, String), usize> = HashMap::new();
     for id in ids {
         if let Some(sym) = index.symbols.get(id) {
             if test_files.contains(&sym.path) || is_non_production_cs(&sym.path) { continue; }
-            map.entry((sym.path.clone(), sym.symbol.clone())).or_insert_with(|| SutEntry {
-                path: sym.path.clone(), symbol: sym.symbol.clone(), code: sym.code.clone(),
+            let key = (sym.path.clone(), sym.symbol.clone());
+            *counts.entry(key.clone()).or_insert(0) += *id_counts.get(&id).unwrap_or(&0);
+            map.entry(key).or_insert_with(|| SutEntry {
+                path: sym.path.clone(), symbol: sym.symbol.clone(), code: sym.code.clone(), line_span: sym.line_span,
             });
         }
     }
     let mut out: Vec<SutEntry> = map.into_values().collect();
     out.sort_by(|a, b| (a.path.as_str(), a.symbol.as_str()).cmp(&(b.path.as_str(), b.symbol.as_str())));
-    out
+    (out, counts)
 }
 
 // ---------------- top-level record building ----------------
@@ -1741,7 +1759,7 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
     // Python files
     for path in &all_files {
         if !path.ends_with(".py") || !is_python_test_file(path) { continue; }
-        let sf = match PySourceFile::load(root, path, true)? { Some(x) => x, None => continue };
+        let sf = match PySourceFile::load(root, path)? { Some(x) => x, None => continue };
         let entries = py_test_entries(&sf);
         if entries.is_empty() { continue; }
         let mut scanner = Scanner::new(root);
@@ -1779,12 +1797,14 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
                 }
             }
             let resolved_ids = py_call_analysis(root, &sf, &fn_node, &helper_nodes, &py_index);
-            let resolved_sut = build_sut_entries(&py_index, &resolved_ids);
+            let (resolved_sut, sut_counts) = build_sut_entries(&py_index, &resolved_ids);
             let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, path);
+            let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
             let rules = rules_by_test.get(&test_id).cloned().unwrap_or_default();
             let signals = simple_signals_python(&fn_node, &helper_nodes.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), rules);
             records.push(DumpRecord {
                 repo_id: repo_id.to_string(),
+                test_selector: format!("{}::{}", path, test_id),
                 test_id,
                 language: "python".into(),
                 file_path: path.clone(),
@@ -1795,6 +1815,8 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
                 module_ids,
                 module_id,
                 module_resolved,
+                sut_file_path,
+                sut_line_span,
                 static_signals: signals,
             });
         }
@@ -1809,19 +1831,22 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
         let bytes = fs::read(&full).map_err(|e| ToolError(format!("{}: {}", path, e)))?;
         let text_owned = String::from_utf8_lossy(&bytes).into_owned();
         let src = text_owned.strip_prefix('\u{feff}').unwrap_or(&text_owned).to_string();
-        let tree = match parse_csharp_tree(&src) { Some(t) => t, None => continue };
+        let tree = match crate::csharp::parse_tree(&src) { Some(t) => t, None => continue };
         let rootnode = tree.root_node();
         let usings = cs_usings(rootnode, &src);
         let comments = collect_node_ranges(rootnode, "comment");
         process_cs_container(rootnode, &src, path, &comments, String::new(), &usings, &mut cs_index, &mut cs_tests);
     }
+    cs_tests.retain(|t| crate::csharp::is_csharp_test_file(&t.file_path));
     let cs_test_files: HashSet<String> = cs_tests.iter().map(|t| t.file_path.clone()).collect();
     for raw in &cs_tests {
-        let resolved_sut = resolve_cs_test(raw, &cs_index, &cs_test_files);
+        let (resolved_sut, sut_counts) = resolve_cs_test(raw, &cs_index, &cs_test_files);
         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, &raw.file_path);
+        let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
         records.push(DumpRecord {
             repo_id: repo_id.to_string(),
             test_id: raw.test_id.clone(),
+            test_selector: raw.test_selector.clone(),
             language: "csharp".into(),
             file_path: raw.file_path.clone(),
             span: raw.span,
@@ -1831,6 +1856,8 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
             module_ids,
             module_id,
             module_resolved,
+            sut_file_path,
+            sut_line_span,
             static_signals: StaticSignals {
                 assertions: raw.assertions,
                 mock_setups: raw.mock_setups,
@@ -1906,6 +1933,37 @@ mod tests {
         assert!(rec.resolved_sut.iter().any(|s| s.path == "App/Calculator.cs" && s.symbol == "Calculator.Add"));
         assert!(rec.module_resolved);
         assert_eq!(rec.module_id, "App/Calculator.cs");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dump_pairs_selector_line_spans_and_sut_summary() {
+        let root = temp_repo("dump-selector");
+        write_file(&root, "pkg/service.py", "def helper(x):\n    return x\n\nclass Calc:\n    def add(self, a, b):\n        return a + b\n    def sub(self, a, b):\n        return a - b\n");
+        write_file(&root, "pkg/tests/test_calc.py", "from pkg.service import Calc, helper\n\nclass TestCalc:\n    def test_add(self):\n        c = Calc()\n        assert c.add(1, 2) == 3\n        assert c.add(2, 3) == 5\n        assert helper(1) == 1\n");
+        write_file(&root, "App/Calculator.cs", "namespace App;\npublic class Calculator\n{\n    public int Add(int a, int b) => a + b;\n    public int Sub(int a, int b) => a - b;\n}\n");
+        write_file(&root, "App.Tests/CalcTests.cs", "using App;\nnamespace App.Tests;\npublic class Outer\n{\n    public class Inner\n    {\n        [Fact]\n        public void AddWorks()\n        {\n            var c = new Calculator();\n            Assert.Equal(3, c.Add(1, 2));\n            Assert.Equal(5, c.Add(2, 3));\n        }\n    }\n}\n");
+        let records = build_records(&root, "repo").unwrap();
+        let py = records.iter().find(|r| r.test_id == "TestCalc::test_add").expect("py record");
+        assert_eq!(py.test_selector, "pkg/tests/test_calc.py::TestCalc::test_add");
+        assert_eq!(py.sut_file_path.as_deref(), Some("pkg/service.py"));
+        assert_eq!(py.sut_line_span, Some([5, 6]));
+        let add = py.resolved_sut.iter().find(|s| s.symbol == "Calc.add").expect("add symbol");
+        assert_eq!(add.line_span, [5, 6]);
+        assert!(!py.test_code_normalized.contains(&py.test_id));
+        assert!(!py.test_code_normalized.contains(&py.test_selector));
+        for h in &py.inlined_helpers {
+            assert!(!h.contains(&py.test_id));
+            assert!(!h.contains(&py.test_selector));
+        }
+        let cs = records.iter().find(|r| r.test_id == "Outer+Inner::AddWorks").expect("cs record");
+        assert_eq!(cs.test_selector, "App.Tests.Outer+Inner.AddWorks");
+        assert_eq!(cs.sut_file_path.as_deref(), Some("App/Calculator.cs"));
+        assert_eq!(cs.sut_line_span, Some([4, 4]));
+        let cs_add = cs.resolved_sut.iter().find(|s| s.symbol == "Calculator.Add").expect("cs add symbol");
+        assert_eq!(cs_add.line_span, [4, 4]);
+        assert!(!cs.test_code_normalized.contains(&cs.test_id));
+        assert!(!cs.test_code_normalized.contains(&cs.test_selector));
         let _ = fs::remove_dir_all(&root);
     }
 }

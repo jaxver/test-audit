@@ -74,6 +74,7 @@ mod tests {
         DumpRecord {
             repo_id: "demo".into(),
             test_id: format!("test_{}", i),
+            test_selector: format!("tests/test_{}.py::test_{}", i, i),
             language: "python".into(),
             file_path: format!("tests/test_{}.py", i),
             span: [1, 2],
@@ -83,6 +84,8 @@ mod tests {
             module_ids: vec![format!("tests/test_{}.py", i)],
             module_id: format!("tests/test_{}.py", i),
             module_resolved: false,
+            sut_file_path: None,
+            sut_line_span: None,
             static_signals: crate::dump::StaticSignals { assertions: 1, mock_setups: 0, mock_verifies: 0, cannot_fail: false, rules: vec![] },
         }
     }
