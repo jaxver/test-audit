@@ -130,7 +130,7 @@ const PY_BUILTIN_CALLS: &[&str] = &[
     "super", "tuple", "type", "vars", "zip",
 ];
 
-const EXTERNAL_ROOTS: &[&str] = &[
+pub(crate) const EXTERNAL_ROOTS: &[&str] = &[
     "__future__", "_abc", "_aix_support", "_ast", "_asyncio", "_bisect", "_blake2", "_bz2", "_codecs",
     "_codecs_cn", "_codecs_hk", "_codecs_iso2022", "_codecs_jp", "_codecs_kr", "_codecs_tw", "_collections",
     "_collections_abc", "_compat_pickle", "_compression", "_contextvars", "_crypt", "_csv", "_ctypes",

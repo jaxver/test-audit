@@ -50,8 +50,11 @@ The Python reference does not implement these two features; their contract is `S
 - Normalised code removes comment byte ranges and Python docstring statements, and replaces
   every occurrence of the original test method name with `test_fn`. Whitespace left where a
   comment or docstring was removed is preserved rather than reformatted.
-- Python SUT resolution follows imports (absolute and relative), class constructors assigned
-  to variables in the test, and methods on those variables. C# resolution follows usings,
+- Python SUT resolution follows imports (absolute and relative), `__init__.py` re-exports,
+  class constructors assigned to variables or `self.x`, methods on those, and the calls made by
+  setup methods, fixtures and helpers the test reaches. A module outside the test's own parent
+  directories resolves through the repo's import roots (`src/`, directories above packages),
+  and only when one root is the closest. C# resolution follows usings,
   field/property types, `new T(...)` inferred assignments in field initialisers,
   constructors, `[SetUp]` methods and test bodies, partial-class method tables, static calls
   and expression-bodied members.

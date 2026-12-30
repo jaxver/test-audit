@@ -1,7 +1,7 @@
 use crate::discover::discover_all_files;
 use crate::pyast::*;
 use crate::pyparse::{ast_from_tree, parse_python_tree};
-use crate::rules::{is_python_test_file, PythonModule, Scanner, ToolError};
+use crate::rules::{is_python_test_file, PythonModule, Scanner, ToolError, EXTERNAL_ROOTS};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -171,25 +171,54 @@ fn strip_python_comments(sf_src: &str, start: usize, end: usize, comments: &[(us
     slice_without(sf_src, start, end, comments)
 }
 
-fn resolve_py_module(root: &Path, from_path: &str, dotted_name: &str) -> Option<String> {
+fn py_module_in(root: &Path, base: &str, rel: &str) -> Option<String> {
+    let stem = if base.is_empty() { rel.to_string() } else { format!("{}/{}", base, rel) };
+    [format!("{}.py", stem), format!("{}/__init__.py", stem)].into_iter().find(|c| root.join(c).is_file())
+}
+
+fn resolve_py_module(root: &Path, source_roots: &[String], from_path: &str, dotted_name: &str) -> Option<String> {
     let rel = dotted_name.trim_start_matches('.').replace('.', "/");
-    let mut bases: Vec<String> = Vec::new();
     if dotted_name.starts_with('.') {
-        bases.push(String::new());
-    } else {
-        let parts: Vec<&str> = from_path.split('/').collect();
-        let dirparts = &parts[..parts.len().saturating_sub(1)];
-        for i in (0..=dirparts.len()).rev() {
-            bases.push(dirparts[..i].join("/"));
+        return py_module_in(root, "", &rel);
+    }
+    let dirs: Vec<&str> = from_path.split('/').collect();
+    let dirs = &dirs[..dirs.len().saturating_sub(1)];
+    if let Some(hit) = (0..=dirs.len()).rev().find_map(|i| py_module_in(root, &dirs[..i].join("/"), &rel)) {
+        return Some(hit);
+    }
+    if EXTERNAL_ROOTS.contains(&rel.split('/').next().unwrap_or("")) {
+        return None;
+    }
+    // Outside the test's own directories only an unambiguous closest import root counts.
+    let hits: Vec<(usize, String)> = source_roots.iter().filter_map(|base| {
+        let shared = base.split('/').zip(dirs.iter()).take_while(|(a, b)| a == *b).count();
+        py_module_in(root, base, &rel).map(|hit| (shared, hit))
+    }).collect();
+    let closest = hits.iter().map(|h| h.0).max()?;
+    let mut best = hits.into_iter().filter(|h| h.0 == closest);
+    match (best.next(), best.next()) {
+        (Some((_, hit)), None) => Some(hit),
+        _ => None,
+    }
+}
+
+/// Directories a test run would put on sys.path: above each outermost package, and every src/.
+fn py_source_roots(root: &Path, files: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in files.iter().filter(|p| p.ends_with(".py") && !is_non_production_py(p)) {
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut depth = parts.len() - 1;
+        while depth > 0 && root.join(parts[..depth].join("/")).join("__init__.py").is_file() {
+            depth -= 1;
+        }
+        let src = parts[..parts.len() - 1].iter().position(|part| *part == "src").map(|i| i + 1);
+        for d in [Some(depth), src].into_iter().flatten().filter(|d| *d > 0) {
+            out.push(parts[..d].join("/"));
         }
     }
-    for base in bases {
-        let stem = if base.is_empty() { rel.clone() } else { format!("{}/{}", base, rel) };
-        for cand in [format!("{}.py", stem), format!("{}/__init__.py", stem)] {
-            if root.join(&cand).is_file() { return Some(cand); }
-        }
-    }
-    None
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn is_non_production_py(path: &str) -> bool {
@@ -223,18 +252,20 @@ struct PyClassSyms {
 }
 
 struct PyModuleSyms {
+    imports: HashMap<String, String>,
     top: HashMap<String, usize>,
     classes: HashMap<String, PyClassSyms>,
 }
 
 struct PyProdIndex {
+    source_roots: Vec<String>,
     symbols: Vec<PySymbol>,
     modules: HashMap<String, PyModuleSyms>,
 }
 
 impl PyProdIndex {
     fn build(root: &Path, files: &[String]) -> Result<Self, ToolError> {
-        let mut index = PyProdIndex { symbols: Vec::new(), modules: HashMap::new() };
+        let mut index = PyProdIndex { source_roots: py_source_roots(root, files), symbols: Vec::new(), modules: HashMap::new() };
         for path in files {
             if !path.ends_with(".py") || is_non_production_py(path) { continue; }
             let sf = match PySourceFile::load(root, path)? { Some(s) => s, None => continue };
@@ -250,7 +281,7 @@ impl PyProdIndex {
     }
 
     fn add_module(&mut self, sf: &PySourceFile) {
-        let mut mod_syms = PyModuleSyms { top: HashMap::new(), classes: HashMap::new() };
+        let mut mod_syms = PyModuleSyms { imports: py_import_bindings(&sf.module), top: HashMap::new(), classes: HashMap::new() };
         let body = match &sf.ast.kind { PyKind::Module { body } => body, _ => return };
         for node in body {
             match &node.kind {
@@ -284,12 +315,16 @@ impl PyProdIndex {
     }
 
     fn resolve_dotted(&self, root: &Path, from_path: &str, full: &str) -> Vec<usize> {
+        self.resolve_dotted_at(root, from_path, full, 0)
+    }
+
+    fn resolve_dotted_at(&self, root: &Path, from_path: &str, full: &str, hops: usize) -> Vec<usize> {
         let clean = full.trim_start_matches('.');
         if clean.is_empty() { return Vec::new(); }
         let parts: Vec<&str> = clean.split('.').collect();
         for k in (1..=parts.len()).rev() {
             let prefix = parts[..k].join(".");
-            let Some(path) = resolve_py_module(root, from_path, &prefix) else { continue; };
+            let Some(path) = resolve_py_module(root, &self.source_roots, from_path, &prefix) else { continue; };
             let Some(ms) = self.modules.get(&path) else { continue; };
             if k == parts.len() { continue; }
             let rem = &parts[k..];
@@ -305,6 +340,10 @@ impl PyProdIndex {
                         }
                     }
                 }
+            }
+            if let Some(target) = ms.imports.get(first).filter(|_| hops < 4 && !ms.top.contains_key(first)) {
+                let full = std::iter::once(target.as_str()).chain(rem[1..].iter().copied()).collect::<Vec<_>>().join(".");
+                return self.resolve_dotted_at(root, &path, &full, hops + 1);
             }
             // if path matched but symbol not found, don't fall back to shorter package guesses here
             return Vec::new();
@@ -462,14 +501,19 @@ fn py_test_entries(file: &Rc<PySourceFile>) -> Vec<(String, Rc<PyNode>, Option<R
     out
 }
 
+const PY_SETUP_METHODS: &[&str] = &["setUp", "setUpClass", "asyncSetUp", "setup", "setup_method", "setup_class"];
+
+type PyScope = (Rc<PySourceFile>, Rc<PyNode>);
+
 struct PyHelperCollector<'a> {
+    source_roots: Vec<String>,
     root: &'a Path,
     cache: HashMap<String, Option<Rc<PySourceFile>>>,
     conftest_cache: HashMap<String, Option<Rc<PySourceFile>>>,
 }
 
 impl<'a> PyHelperCollector<'a> {
-    fn new(root: &'a Path) -> Self { PyHelperCollector { root, cache: HashMap::new(), conftest_cache: HashMap::new() } }
+    fn new(root: &'a Path, source_roots: Vec<String>) -> Self { PyHelperCollector { source_roots, root, cache: HashMap::new(), conftest_cache: HashMap::new() } }
 
     fn load(&mut self, rel: &str) -> Option<Rc<PySourceFile>> {
         if let Some(v) = self.cache.get(rel) { return v.clone(); }
@@ -557,7 +601,7 @@ impl<'a> PyHelperCollector<'a> {
                 if found.is_none() {
                     // imported helper from repo module (test support)
                     if let Some(target) = expand_dotted_imports(&cname, &cur_bind) {
-                        if let Some((modpath, member)) = split_module_and_symbol(self.root, &cur_file.path, &target) {
+                        if let Some((modpath, member)) = split_module_and_symbol(self.root, &self.source_roots, &cur_file.path, &target) {
                             if is_non_production_py(&modpath) || modpath.ends_with(".py") {
                                 if let Some(hf) = self.load(&modpath) {
                                     if let Some(n) = collect_py_defs(&hf, None).map.get(&member) {
@@ -626,6 +670,70 @@ impl<'a> PyHelperCollector<'a> {
     }
 }
 
+impl<'a> PyHelperCollector<'a> {
+    /// The test, then setup methods, fixtures and helpers it reaches. Used for SUT resolution only.
+    fn call_scopes(&mut self, test_file: &Rc<PySourceFile>, test_node: &Rc<PyNode>, owner: Option<&Rc<PyNode>>) -> Vec<PyScope> {
+        let conftests = self.conftests(&test_file.path);
+        let conftest_defs: Vec<PyDefs> = conftests.iter().map(|c| collect_py_defs(c, None)).collect();
+        let mut queue: Vec<PyScope> = vec![(test_file.clone(), test_node.clone())];
+        let mut own: HashMap<String, Rc<PyNode>> = HashMap::new();
+        let mut classes: Vec<Rc<PyNode>> = owner.into_iter().cloned().collect();
+        let mut next = 0;
+        while next < classes.len() {
+            let class = classes[next].clone();
+            next += 1;
+            let PyKind::ClassDef { body, bases, .. } = &class.kind else { continue };
+            for item in body {
+                if let Some(name) = py_fn_name(item) {
+                    own.entry(name.to_string()).or_insert_with(|| item.clone());
+                }
+            }
+            if let PyKind::Module { body: top } = &test_file.ast.kind {
+                for base in bases {
+                    let name = py_dotted(base);
+                    let found = top.iter().find(|n| matches!(&n.kind, PyKind::ClassDef { name: c, .. } if *c == name));
+                    if let Some(found) = found {
+                        if !classes.iter().any(|c| c.start_byte == found.start_byte) { classes.push(found.clone()); }
+                    }
+                }
+            }
+        }
+        for name in PY_SETUP_METHODS {
+            if let Some(n) = own.get(*name) { queue.push((test_file.clone(), n.clone())); }
+        }
+        let mut seen: HashSet<(String, usize)> = queue.iter().map(|(f, n)| (f.path.clone(), n.start_byte)).collect();
+        let mut i = 0;
+        while i < queue.len() {
+            let (file, node) = queue[i].clone();
+            i += 1;
+            let defs = collect_py_defs(&file, None);
+            let bind = py_import_bindings(&file.module);
+            let params = py_all_params(&node).into_iter().map(|p| (p, true));
+            let calls = py_call_names(&node).into_iter().map(|c| (c, false));
+            for (name, is_param) in params.chain(calls) {
+                let mine = own.get(&name).map(|n| (test_file.clone(), n.clone()));
+                let found = mine
+                    .or_else(|| defs.map.get(&name).map(|n| (defs.file.clone(), n.clone())))
+                    .or_else(|| conftest_defs.iter().find_map(|d| d.map.get(&name).map(|n| (d.file.clone(), n.clone()))))
+                    .or_else(|| {
+                        let target = expand_dotted_imports(&name, &bind)?;
+                        let (module, member) = split_module_and_symbol(self.root, &self.source_roots, &file.path, &target)?;
+                        if !is_non_production_py(&module) { return None; }
+                        let support = self.load(&module)?;
+                        let n = collect_py_defs(&support, None).map.get(&member).cloned()?;
+                        Some((support, n))
+                    });
+                if let Some((f, n)) = found {
+                    // a parameter names a fixture; a plain call never re-enters a test
+                    if (is_param && !is_fixture_node(&n)) || n.name_starts_test_py() { continue; }
+                    if seen.insert((f.path.clone(), n.start_byte)) { queue.push((f, n)); }
+                }
+            }
+        }
+        queue
+    }
+}
+
 fn test_file_conftest_pairs<'a>(
     _path: &str,
     conftests: &'a [Rc<PySourceFile>],
@@ -634,12 +742,12 @@ fn test_file_conftest_pairs<'a>(
     defs.iter().zip(conftests.iter()).map(|(d, c)| (d, c)).collect()
 }
 
-fn split_module_and_symbol(root: &Path, from_path: &str, dotted: &str) -> Option<(String, String)> {
+fn split_module_and_symbol(root: &Path, source_roots: &[String], from_path: &str, dotted: &str) -> Option<(String, String)> {
     let clean = dotted.trim_start_matches('.');
     let parts: Vec<&str> = clean.split('.').collect();
     for k in (1..=parts.len()).rev() {
         let prefix = parts[..k].join(".");
-        if let Some(path) = resolve_py_module(root, from_path, &prefix) {
+        if let Some(path) = resolve_py_module(root, source_roots, from_path, &prefix) {
             if k < parts.len() {
                 return Some((path, parts[k..].join(".")));
             }
@@ -665,29 +773,35 @@ impl PyNodeExt for PyNode {
     }
 }
 
-fn py_call_analysis(
-    root: &Path,
-    test_file: &Rc<PySourceFile>,
-    test_node: &Rc<PyNode>,
-    helper_nodes: &[(Rc<PySourceFile>, Rc<PyNode>)],
-    index: &PyProdIndex,
-) -> Vec<usize> {
-    let bindings = py_import_bindings(&test_file.module);
-    let mut resolved: Vec<usize> = Vec::new();
-    let mut contexts: Vec<(Rc<PyNode>, Rc<PySourceFile>, HashMap<String, String>)> = vec![(test_node.clone(), test_file.clone(), bindings)];
-    for (hf, hn) in helper_nodes {
-        contexts.push((hn.clone(), hf.clone(), py_import_bindings(&hf.module)));
+/// The name a type is remembered under: locals as themselves, attributes of the test object as self.x.
+fn py_var_key(target: &PyNode) -> Option<String> {
+    match &target.kind {
+        PyKind::Name { id, .. } => Some(id.clone()),
+        PyKind::Attribute { value, attr } => match &value.kind {
+            PyKind::Name { id, .. } if id == "self" || id == "cls" => Some(format!("self.{}", attr)),
+            _ => None,
+        },
+        _ => None,
     }
-    for (scope_node, sf, bind) in contexts {
-        let mut var_types: HashMap<String, (String, String)> = HashMap::new(); // var -> (path, class_name)
+}
+
+fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec<usize> {
+    let mut resolved: Vec<usize> = Vec::new();
+    // self.x attributes and the class each fixture or helper returns
+    let mut shared: HashMap<String, (String, String)> = HashMap::new();
+    // first pass learns types (callees before callers), second records calls
+    for record in [false, true] {
+    for (sf, scope_node) in scopes.iter().rev() {
+        let bind = py_import_bindings(&sf.module);
+        let mut var_types = shared.clone();
         // assignment pre-pass
         for sub in walk_bfs(scope_node.as_ref()) {
             match &sub.kind {
                 PyKind::Assign { targets, value } => {
                     if let Some(cls) = infer_py_class_expr(root, &sf.path, value, &bind, &var_types, index) {
                         for t in targets {
-                            if let PyKind::Name { id, .. } = &t.kind {
-                                var_types.insert(id.clone(), cls.clone());
+                            if let Some(key) = py_var_key(t) {
+                                var_types.insert(key, cls.clone());
                             }
                         }
                     }
@@ -703,8 +817,8 @@ fn py_call_analysis(
                         }
                     }
                     if let Some(cls) = cls {
-                        if let PyKind::Name { id, .. } = &target.kind {
-                            var_types.insert(id.clone(), cls);
+                        if let Some(key) = py_var_key(target) {
+                            var_types.insert(key, cls);
                         }
                     }
                 }
@@ -722,6 +836,25 @@ fn py_call_analysis(
                 _ => {}
             }
         }
+        for (key, cls) in &var_types {
+            if key.starts_with("self.") { shared.insert(key.clone(), cls.clone()); }
+        }
+        if let Some(name) = py_fn_name(scope_node) {
+            let returned = walk_bfs(scope_node.as_ref()).into_iter().find_map(|sub| {
+                let value = match &sub.kind {
+                    PyKind::Return { value } => value.as_ref()?,
+                    // a yield statement
+                    PyKind::ExprStmt { value } => match &value.kind {
+                        PyKind::Other { children } if children.len() == 1 => &children[0],
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                infer_py_class_expr(root, &sf.path, value, &bind, &var_types, index)
+            });
+            if let Some(cls) = returned { shared.insert(name.to_string(), cls); }
+        }
+        if !record { continue; }
         for sub in walk_bfs(scope_node.as_ref()) {
             if let PyKind::Call { func, .. } = &sub.kind {
                 let mut ids: Vec<usize> = Vec::new();
@@ -754,6 +887,7 @@ fn py_call_analysis(
                 }
             }
         }
+    }
     }
     resolved
 }
@@ -801,6 +935,7 @@ fn infer_py_class_expr(
             None
         }
         PyKind::Attribute { .. } => {
+            if let Some(v) = py_var_key(expr).and_then(|key| var_types.get(&key)) { return Some(v.clone()); }
             let d = py_dotted(expr);
             let expanded = expand_dotted_imports(&d, bind).unwrap_or(d);
             for sid in index.resolve_dotted(root, from_path, &expanded) {
@@ -839,6 +974,10 @@ fn resolve_py_call_class(
     // maybe func is Name variable class? or call on variable e.g factory()
     if let PyKind::Name { id, .. } = &func.kind {
         if let Some(v) = var_types.get(id) { return Some(v.clone()); }
+    }
+    // self.make_x() returns what the helper make_x returns
+    if let Some(name) = py_var_key(func).and_then(|key| key.strip_prefix("self.").map(str::to_string)) {
+        if let Some(v) = var_types.get(&name) { return Some(v.clone()); }
     }
     None
 }
@@ -1754,7 +1893,7 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
     let py_index = PyProdIndex::build(root, &all_files)?;
 
     let mut records: Vec<DumpRecord> = Vec::new();
-    let mut helper_collector = PyHelperCollector::new(root);
+    let mut helper_collector = PyHelperCollector::new(root, py_index.source_roots.clone());
 
     // Python files
     for path in &all_files {
@@ -1796,7 +1935,8 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
                     }
                 }
             }
-            let resolved_ids = py_call_analysis(root, &sf, &fn_node, &helper_nodes, &py_index);
+            let scopes = helper_collector.call_scopes(&sf, &fn_node, owner.as_ref());
+            let resolved_ids = py_call_analysis(root, &scopes, &py_index);
             let (resolved_sut, sut_counts) = build_sut_entries(&py_index, &resolved_ids);
             let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, path);
             let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
@@ -1964,6 +2104,32 @@ mod tests {
         assert_eq!(cs_add.line_span, [4, 4]);
         assert!(!cs.test_code_normalized.contains(&cs.test_id));
         assert!(!cs.test_code_normalized.contains(&cs.test_selector));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dump_pairs_python_resolves_layouts_reexports_setup_fixtures_and_helpers() {
+        let root = temp_repo("py-resolve");
+        write_file(&root, "src/pkg/__init__.py", "from .core import Engine\n");
+        write_file(&root, "src/pkg/core.py", "class Engine:\n    def run(self):\n        return 1\n\n    def stop(self):\n        return 2\n\ndef boot():\n    return 3\n");
+        write_file(&root, "scripts/oneshot.py", "def go():\n    return 1\n");
+        write_file(&root, "a/src/dup.py", "def f():\n    return 1\n");
+        write_file(&root, "b/src/dup.py", "def f():\n    return 2\n");
+        write_file(&root, "other/logging.py", "def getLogger():\n    return 1\n");
+        write_file(&root, "tests/conftest.py", "import pytest\nfrom pkg import Engine\n\n@pytest.fixture\ndef engine():\n    value = Engine()\n    yield value\n");
+        write_file(&root, "tests/test_engine.py", "import logging\nimport unittest\nimport dup\nimport oneshot\nfrom pkg import Engine\nfrom pkg import core as c\n\ndef _drive():\n    return c.boot()\n\ndef test_reexport():\n    assert Engine().run() == 1\n\ndef test_fixture(engine):\n    assert engine.stop() == 2\n\ndef test_helper():\n    assert _drive() == 3\n\ndef test_script():\n    assert oneshot.go() == 1\n\ndef test_ambiguous():\n    assert dup.f() == 1\n\ndef test_stdlib():\n    assert logging.getLogger()\n\nclass EngineTests(unittest.TestCase):\n    def setUp(self):\n        self.sut = Engine()\n\n    def test_setup(self):\n        self.assertEqual(self.sut.stop(), 2)\n");
+        let records = build_records(&root, "repo").unwrap();
+        let symbols = |id: &str| -> Vec<String> {
+            records.iter().find(|r| r.test_id == id).expect(id).resolved_sut.iter().map(|s| format!("{}:{}", s.path, s.symbol)).collect()
+        };
+        let has = |id: &str, want: &str| assert!(symbols(id).contains(&want.to_string()), "{id}: {:?}", symbols(id));
+        has("test_reexport", "src/pkg/core.py:Engine.run");
+        has("test_fixture", "src/pkg/core.py:Engine.stop");
+        has("test_helper", "src/pkg/core.py:boot");
+        has("test_script", "scripts/oneshot.py:go");
+        has("EngineTests::test_setup", "src/pkg/core.py:Engine.stop");
+        assert!(symbols("test_ambiguous").is_empty(), "{:?}", symbols("test_ambiguous"));
+        assert!(symbols("test_stdlib").is_empty(), "{:?}", symbols("test_stdlib"));
         let _ = fs::remove_dir_all(&root);
     }
 }
