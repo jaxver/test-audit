@@ -5,7 +5,10 @@ Uses targeted spans from test-audit --dump-pairs:
   npx --no-install stryker run <cfg> --mutate <file>:<start>-<end>
     --coverageAnalysis perTest --reporters json --concurrency <N>
 
-Streams verified DEFECT / OK records line-by-line to /tmp/testaudit-mining/mined_ts_pairs.jsonl.
+Enforces:
+- Mock-bypass guard (requires mock evidence to emit MOCK_BYPASS_DEFECT).
+- Aligned value/branch kill rubric (excludes BlockStatement from value/branch ratio).
+- Optional network-isolated Docker sandbox (--sandbox-docker).
 """
 
 from __future__ import annotations
@@ -13,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +42,9 @@ PERMISSIVE_LICENSES = {
     "Unlicense",
 }
 MIN_MUTANTS = 5
+MIN_VB_MUTANTS = 3
+DELETION_MUTATORS = frozenset({"BlockStatement"})
+TS_MOCK_RE = re.compile(r"\b(vi\.mock|jest\.mock|vi\.fn|jest\.fn|spyOn)\b")
 
 
 def m2_is_running() -> bool:
@@ -50,6 +58,15 @@ def free_ram_gib() -> int:
             if line.startswith("MemFree:"):
                 return int(line.split()[1]) // (1024 * 1024)
     return 0
+
+
+def has_ts_mocks(rec: dict[str, Any] | None) -> bool:
+    if not rec:
+        return False
+    if int((rec.get("static_signals") or {}).get("mock_setups", 0)) >= 1:
+        return True
+    blob = rec.get("test_code_normalized", "") + "\n" + "\n".join(rec.get("inlined_helpers") or [])
+    return TS_MOCK_RE.search(blob) is not None
 
 
 def detect_vitest_repo(repo_dir: Path) -> tuple[bool, str]:
@@ -71,19 +88,19 @@ def detect_vitest_repo(repo_dir: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def build_stryker_config(report_path: Path, *, concurrency: int = 1) -> dict[str, Any]:
+def build_stryker_config(report_path: str, *, concurrency: int = 1) -> dict[str, Any]:
     return {
         "testRunner": "vitest",
         "coverageAnalysis": "perTest",
         "reporters": ["json"],
-        "jsonReporter": {"fileName": str(report_path)},
+        "jsonReporter": {"fileName": report_path},
         "concurrency": int(concurrency),
         "timeoutMS": 15000,
     }
 
 
 def build_stryker_cmd(
-    config_path: Path,
+    config_path: str,
     sut_file: str,
     span: list[int] | None,
     *,
@@ -99,7 +116,7 @@ def build_stryker_cmd(
         "--no-install",
         "stryker",
         "run",
-        str(config_path),
+        config_path,
         "--mutate",
         mutate_spec,
         "--coverageAnalysis",
@@ -111,13 +128,90 @@ def build_stryker_cmd(
     ]
 
 
+def _run_stryker(
+    argv: list[str],
+    repo_dir: Path,
+    tmp_dir: Path,
+    *,
+    sandbox_docker: bool = False,
+    timeout_sec: int = 900,
+) -> subprocess.CompletedProcess[str]:
+    if not sandbox_docker:
+        return subprocess.run(argv, cwd=repo_dir, capture_output=True, text=True, check=False, timeout=timeout_sec)
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError("node binary not found")
+    node_root = Path(node_bin).resolve().parent.parent
+    repo_res = repo_dir.resolve()
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:exec,mode=1777",
+        "--memory",
+        "2048m",
+        "--memory-swap",
+        "2048m",
+        "--pids-limit",
+        "512",
+        "--cpus",
+        "2",
+        "-u",
+        f"{os.getuid()}:{os.getgid()}",
+        "-w",
+        str(repo_res),
+        "--entrypoint",
+        "/usr/bin/timeout",
+        "-v",
+        "/usr:/usr:ro",
+        "-v",
+        "/lib:/lib:ro",
+        "-v",
+        f"{node_root}:/opt/node:ro",
+        "-v",
+        f"{repo_res}:{repo_res}",
+        "-v",
+        f"{tmp_dir.resolve()}:/strykerout",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "PATH=/opt/node/bin:/usr/bin:/bin",
+        "postgres:17",
+        "-k",
+        "5",
+        str(timeout_sec),
+        *argv,
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec + 30)
+
+
 def parse_stryker_report(
     report: dict[str, Any],
     repo_id: str,
+    records_by_selector: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert Stryker JSON report (perTest) into per-test verified DEFECT / OK verdicts."""
+    """Convert Stryker JSON report (perTest) using mock-bypass and value/branch guards."""
     test_id_to_meta: dict[str, tuple[str, str]] = {}
     stats_by_test: dict[str, dict[str, int]] = {}
+
+    def _new_stats() -> dict[str, int]:
+        return {
+            "covered": 0,
+            "killed": 0,
+            "survived": 0,
+            "unique_kills": 0,
+            "vb_covered": 0,
+            "vb_killed": 0,
+        }
 
     for test_file, finfo in (report.get("testFiles") or {}).items():
         norm_file = str(test_file).replace("\\", "/")
@@ -126,13 +220,15 @@ def parse_stryker_report(
             name = str(t.get("name", tid))
             key = f"{norm_file}::{name}"
             test_id_to_meta[tid] = (norm_file, name)
-            stats_by_test.setdefault(key, {"covered": 0, "killed": 0, "survived": 0, "unique_kills": 0})
+            stats_by_test.setdefault(key, _new_stats())
 
     for _file_path, finfo in (report.get("files") or {}).items():
         for m in finfo.get("mutants") or []:
             status = str(m.get("status", "")).lower()
             if status in ("ignored", "compileerror"):
                 continue
+            mutator_name = str(m.get("mutatorName") or "")
+            is_vb = mutator_name not in DELETION_MUTATORS
             covered_ids = list(dict.fromkeys(str(x) for x in (m.get("coveredBy") or [])))
             killed_ids = list(dict.fromkeys(str(x) for x in (m.get("killedBy") or [])))
 
@@ -142,6 +238,8 @@ def parse_stryker_report(
                     continue
                 key = f"{meta[0]}::{meta[1]}"
                 stats_by_test[key]["covered"] += 1
+                if is_vb:
+                    stats_by_test[key]["vb_covered"] += 1
                 if cid not in killed_ids:
                     stats_by_test[key]["survived"] += 1
 
@@ -151,39 +249,62 @@ def parse_stryker_report(
                     continue
                 key = f"{meta[0]}::{meta[1]}"
                 stats_by_test[key]["killed"] += 1
+                if is_vb:
+                    stats_by_test[key]["vb_killed"] += 1
                 if kid not in covered_ids:
                     stats_by_test[key]["covered"] += 1
+                    if is_vb:
+                        stats_by_test[key]["vb_covered"] += 1
                 if len(killed_ids) == 1:
                     stats_by_test[key]["unique_kills"] += 1
 
     out: list[dict[str, Any]] = []
     for key, st in sorted(stats_by_test.items()):
+        rec = (records_by_selector or {}).get(key)
         cov = st["covered"]
         killed = st["killed"]
+        vb_cov = st["vb_covered"]
+        vb_killed = st["vb_killed"]
         label: str | None = None
         reason: str
+
         if cov == 0:
-            label = "DEFECT"
-            reason = "MOCK_BYPASS_DEFECT"
+            if has_ts_mocks(rec):
+                label = "DEFECT"
+                reason = "MOCK_BYPASS_DEFECT"
+            else:
+                reason = "sut_unreached_no_mocks"
         elif cov >= MIN_MUTANTS and killed == 0:
             label = "DEFECT"
             reason = f"0_of_{cov}_mutants_killed"
-        elif cov >= MIN_MUTANTS and killed >= 1:
+        elif vb_cov >= MIN_VB_MUTANTS and vb_killed == 0:
+            label = "DEFECT"
+            reason = f"0_of_{vb_cov}_value_branch_killed"
+        elif vb_cov >= 1 and (
+            (vb_cov <= 2 and vb_killed == vb_cov)
+            or (vb_cov >= MIN_VB_MUTANTS and vb_killed >= 2 and (vb_killed / vb_cov) >= 0.5)
+        ):
             label = "OK"
-            reason = f"{killed}_killed_of_{cov}"
+            reason = f"{vb_killed}_of_{vb_cov}_value_branch_killed"
+        elif vb_killed >= 1:
+            reason = f"ambiguous_partial_kill_vb={vb_killed}/{vb_cov}"
+        elif killed >= 1:
+            reason = f"ambiguous_partial_kill_total={killed}/{cov}"
         else:
-            reason = f"indeterminate_cov={cov}_killed={killed}"
+            reason = f"indeterminate_cov={cov}_vb={vb_cov}"
+
         if label is not None:
-            out.append(
-                {
-                    "repo_id": repo_id,
-                    "test_selector": key,
-                    "language": "typescript",
-                    "label": label,
-                    "verdict_reason": reason,
-                    "stats": st,
-                }
-            )
+            row: dict[str, Any] = {
+                "repo_id": repo_id,
+                "test_selector": key,
+                "language": "typescript",
+                "label": label,
+                "verdict_reason": reason,
+                "stats": st,
+            }
+            if rec is not None:
+                row["record"] = rec
+            out.append(row)
     return out
 
 
@@ -195,6 +316,7 @@ def run_repo(
     *,
     concurrency: int = 1,
     limit: int = 20,
+    sandbox_docker: bool = False,
     skip_holdout_check: bool = False,
 ) -> dict[str, Any]:
     ok, reason = detect_vitest_repo(repo_dir)
@@ -216,7 +338,6 @@ def run_repo(
             r for r in ts_records if guard.reject_reason(r, exclude_dev_modules=True, check_word_sut=False) is None
         ]
 
-    # Deduplicate target spans so Stryker runs once per (sut_file, line_span)
     targets: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
     for rec in ts_records:
         sp = rec.get("sut_line_span") or [0, 0]
@@ -225,33 +346,40 @@ def run_repo(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
+    errors: list[str] = []
     for (sut_file, start, end), group in list(targets.items())[:limit]:
         by_sel = {r["test_selector"]: r for r in group}
         with tempfile.TemporaryDirectory(prefix="tsmut_") as tmp:
             tmp_dir = Path(tmp)
             report_path = tmp_dir / "stryker_report.json"
             cfg_path = tmp_dir / "stryker.config.json"
+            report_arg = "/strykerout/stryker_report.json" if sandbox_docker else str(report_path)
+            cfg_arg = "/strykerout/stryker.config.json" if sandbox_docker else str(cfg_path)
             cfg_path.write_text(
-                json.dumps(build_stryker_config(report_path, concurrency=concurrency), indent=2),
+                json.dumps(build_stryker_config(report_arg, concurrency=concurrency), indent=2),
                 encoding="utf-8",
             )
             span = [start, end] if start > 0 and end >= start else None
-            cmd = build_stryker_cmd(cfg_path, sut_file, span, concurrency=concurrency)
-            subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, check=False, timeout=900)
+            cmd = build_stryker_cmd(cfg_arg, sut_file, span, concurrency=concurrency)
+            p = _run_stryker(cmd, repo_dir, tmp_dir, sandbox_docker=sandbox_docker, timeout_sec=900)
             if not report_path.is_file():
+                errors.append((p.stdout + p.stderr)[-300:])
                 continue
             report = json.loads(report_path.read_text(encoding="utf-8"))
-            rows = parse_stryker_report(report, repo_id)
+            rows = parse_stryker_report(report, repo_id, records_by_selector=by_sel)
             with open(out_path, "a", encoding="utf-8") as fh:
                 for row in rows:
-                    rec = by_sel.get(row["test_selector"])
-                    if rec is not None:
-                        row["record"] = rec
                     fh.write(json.dumps(row) + "\n")
                     fh.flush()
                     emitted += 1
 
-    return {"repo_id": repo_id, "targets": min(len(targets), limit), "emitted": emitted}
+    return {
+        "repo_id": repo_id,
+        "ts_records_total": len([r for r in records if r.get("language") == "typescript"]),
+        "targets": min(len(targets), limit),
+        "emitted": emitted,
+        "errors": errors[:2],
+    }
 
 
 def main() -> None:
@@ -260,8 +388,9 @@ def main() -> None:
     parser.add_argument("--repo-id", default=None)
     parser.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--out", type=Path, default=DEFAULT_SCRATCH / "mined_ts_pairs.jsonl")
-    parser.add_argument("--concurrency", type=int, default=0, help="0=auto (1 if M2 running else 4)")
+    parser.add_argument("--concurrency", type=int, default=0, help="0=auto (1 if training active else 4)")
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--sandbox-docker", action="store_true")
     parser.add_argument("--skip-holdout-check", action="store_true")
     args = parser.parse_args()
 
@@ -269,7 +398,7 @@ def main() -> None:
     if conc <= 0:
         conc = 1 if (m2_is_running() or free_ram_gib() <= 20) else 4
     elif conc > 1 and m2_is_running():
-        print(f"[warn] M2 running; clamping --concurrency from {conc} to 1", flush=True)
+        print(f"[warn] training running; clamping --concurrency from {conc} to 1", flush=True)
         conc = 1
 
     rid = args.repo_id or args.repo_dir.name
@@ -280,6 +409,7 @@ def main() -> None:
         args.out,
         concurrency=conc,
         limit=args.limit,
+        sandbox_docker=args.sandbox_docker,
         skip_holdout_check=args.skip_holdout_check,
     )
     print(json.dumps(summary, indent=2), flush=True)

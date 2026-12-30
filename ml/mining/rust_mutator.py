@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Rust mutation worker harness (cargo-mutants + optional cargo llvm-cov covered-line filter).
+"""Rust mutation worker harness (cargo-mutants + mandatory cargo llvm-cov covered-line filter).
 
 Enforces:
 - HoldoutGuard rejection before mutating any repo/module.
-- CARGO_BUILD_JOBS=2 and --jobs 1 when M2 is active or free RAM <= 20 GiB.
-- Line-by-line streaming to /tmp/testaudit-mining/mined_rust_pairs.jsonl.
+- Mandatory cargo llvm-cov covered-line filtering (never labels DEFECT from uncovered lines).
+- Mock-bypass guard (requires mock evidence to emit MOCK_BYPASS_DEFECT).
+- Aligned value/branch kill rubric (>=3 covered & 0 caught -> DEFECT; >=50% with >=2 when >=3 -> OK; else SKIP).
+- Optional network-isolated Docker sandbox (--sandbox-docker) after host `cargo fetch`.
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ from holdout_guard import HoldoutGuard  # noqa: E402
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/testaudit-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
-MIN_MUTANTS = 5
+MIN_VB_MUTANTS = 3
+RUST_MOCK_RE = re.compile(r"\b(mock|Mock|wiremock|mockito|mockall)\b")
 
 
 def m2_is_running() -> bool:
@@ -49,32 +52,153 @@ def has_cargo_subcommand(sub: str) -> bool:
     return proc.returncode == 0
 
 
-def collect_llvm_cov_lines(repo_dir: Path, test_selector: str, build_jobs: int = 2) -> dict[str, set[int]] | None:
-    """Return {rel_path: covered_lines} via cargo llvm-cov if installed, else None."""
-    if not has_cargo_subcommand("llvm-cov"):
-        print(
-            "[rust] cargo-llvm-cov not installed; install with: "
-            "rustup component add llvm-tools-preview && cargo install cargo-llvm-cov",
-            flush=True,
-        )
-        return None
-    env = {**os.environ, "CARGO_BUILD_JOBS": str(build_jobs)}
+def has_rust_mocks(rec: dict[str, Any] | None) -> bool:
+    if not rec:
+        return False
+    if int((rec.get("static_signals") or {}).get("mock_setups", 0)) >= 1:
+        return True
+    blob = rec.get("test_code_normalized", "") + "\n" + "\n".join(rec.get("inlined_helpers") or [])
+    return RUST_MOCK_RE.search(blob) is not None
+
+
+def _run_cmd(
+    argv: list[str],
+    repo_dir: Path,
+    *,
+    build_jobs: int = 2,
+    timeout_sec: int = 600,
+    sandbox_docker: bool = False,
+    extra_mounts: list[tuple[Path, str, bool]] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if not sandbox_docker:
+        env = {**os.environ, "CARGO_BUILD_JOBS": str(build_jobs)}
+        return subprocess.run(argv, cwd=repo_dir, env=env, capture_output=True, text=True, check=False, timeout=timeout_sec)
+
+    cargo_home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
+    rustup_home = Path(os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")))
+    repo_res = repo_dir.resolve()
     cmd = [
-        "cargo",
-        "llvm-cov",
-        "--json",
-        "--summary-only=false",
-        "--",
-        "--exact",
-        test_selector,
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:exec,mode=1777",
+        "--memory",
+        "2048m",
+        "--memory-swap",
+        "2048m",
+        "--pids-limit",
+        "512",
+        "--cpus",
+        "2",
+        "-u",
+        f"{os.getuid()}:{os.getgid()}",
+        "-w",
+        str(repo_res),
+        "--entrypoint",
+        "/usr/bin/timeout",
+        "-v",
+        "/usr:/usr:ro",
+        "-v",
+        "/lib:/lib:ro",
+        "-v",
+        f"{cargo_home}:/opt/cargo:ro",
+        "-v",
+        f"{rustup_home}:/opt/rustup:ro",
+        "-v",
+        f"{repo_res}:{repo_res}",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "CARGO_HOME=/opt/cargo",
+        "-e",
+        "RUSTUP_HOME=/opt/rustup",
+        "-e",
+        "CARGO_NET_OFFLINE=true",
+        "-e",
+        f"CARGO_BUILD_JOBS={build_jobs}",
+        "-e",
+        "PATH=/opt/cargo/bin:/usr/bin:/bin",
     ]
-    proc = subprocess.run(cmd, cwd=repo_dir, env=env, capture_output=True, text=True, check=False, timeout=600)
-    if proc.returncode != 0:
-        return None
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
+    for host_p, cont_p, ro in extra_mounts or []:
+        mode = ":ro" if ro else ""
+        cmd += ["-v", f"{host_p.resolve()}:{cont_p}{mode}"]
+    cmd += ["postgres:17", "-k", "5", str(timeout_sec), *argv]
+    return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec + 30)
+
+
+def collect_llvm_cov_lines(
+    repo_dir: Path,
+    test_selector: str,
+    *,
+    build_jobs: int = 2,
+    sandbox_docker: bool = False,
+) -> dict[str, set[int]] | None:
+    """Return {rel_path: covered_lines} via mandatory cargo llvm-cov, or None on failure."""
+    if not has_cargo_subcommand("llvm-cov"):
+        raise RuntimeError(
+            "cargo-llvm-cov is mandatory for Rust mutation mining. Install with: "
+            "rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked"
+        )
+    with tempfile.TemporaryDirectory(prefix="rscov_") as tmp:
+        cov_out = Path(tmp) / "cov.json"
+        # Use --output-path so cargo compiler output never pollutes JSON stdout
+        cmd = [
+            "cargo",
+            "llvm-cov",
+            "--json",
+            "--summary-only=false",
+            "--output-path",
+            "/covout/cov.json" if sandbox_docker else str(cov_out),
+            "--",
+            "--exact",
+            test_selector,
+        ]
+        mounts = [(Path(tmp), "/covout", False)] if sandbox_docker else None
+        proc = _run_cmd(
+            cmd,
+            repo_dir,
+            build_jobs=build_jobs,
+            timeout_sec=600,
+            sandbox_docker=sandbox_docker,
+            extra_mounts=mounts,
+        )
+        if proc.returncode != 0 or not cov_out.is_file():
+            # Retry scoped to --lib for unit tests inside src/
+            cmd_lib = [
+                "cargo",
+                "llvm-cov",
+                "--lib",
+                "--json",
+                "--summary-only=false",
+                "--output-path",
+                "/covout/cov.json" if sandbox_docker else str(cov_out),
+                "--",
+                "--exact",
+                test_selector,
+            ]
+            proc2 = _run_cmd(
+                cmd_lib,
+                repo_dir,
+                build_jobs=build_jobs,
+                timeout_sec=600,
+                sandbox_docker=sandbox_docker,
+                extra_mounts=mounts,
+            )
+            if proc2.returncode != 0 or not cov_out.is_file():
+                return None
+        try:
+            data = json.loads(cov_out.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return None
+
     covered: dict[str, set[int]] = {}
     root_resolved = repo_dir.resolve()
     for entry in data.get("data") or []:
@@ -84,11 +208,21 @@ def collect_llvm_cov_lines(repo_dir: Path, test_selector: str, build_jobs: int =
             if root_resolved not in p.parents:
                 continue
             rel = str(p.relative_to(root_resolved))
-            lines = set()
-            for seg in file_obj.get("segments") or []:
-                # llvm-cov segment format: [line, col, count, has_count, is_region_entry, is_gap]
+            # Parse llvm-cov segments: [line, col, count, has_count, is_region_entry, is_gap]
+            # A region covers lines from entry to next segment with count > 0.
+            segs = file_obj.get("segments") or []
+            lines: set[int] = set()
+            for idx, seg in enumerate(segs):
                 if len(seg) >= 4 and seg[3] and seg[2] > 0:
-                    lines.add(int(seg[0]))
+                    start_l = int(seg[0])
+                    if idx + 1 < len(segs):
+                        end_l = int(segs[idx + 1][0])
+                        if end_l >= start_l and (end_l - start_l) <= 200:
+                            lines.update(range(start_l, end_l + 1))
+                        else:
+                            lines.add(start_l)
+                    else:
+                        lines.add(start_l)
             if lines:
                 covered[rel] = lines
     return covered
@@ -98,7 +232,7 @@ def build_cargo_mutants_cmd(
     sut_file: str,
     fn_name: str | None,
     test_selector: str,
-    out_dir: Path,
+    out_dir: str,
     *,
     jobs: int = 1,
     list_only: bool = False,
@@ -111,29 +245,32 @@ def build_cargo_mutants_cmd(
     if list_only:
         cmd.append("--list")
     else:
-        cmd += ["-o", str(out_dir), "--jobs", str(jobs), "--", "--exact", test_selector]
+        cmd += ["-o", out_dir, "--jobs", str(jobs), "--", "--exact", test_selector]
     return cmd
 
 
 def parse_outcomes(
     outcomes_path: Path,
-    covered_lines: dict[str, set[int]] | None = None,
+    covered_lines: dict[str, set[int]] | None,
+    rec: dict[str, Any] | None = None,
 ) -> tuple[str | None, str, dict[str, Any]]:
+    """Classify cargo-mutants outcomes with mandatory covered-line filtering & aligned rubric."""
+    if covered_lines is None:
+        return None, "llvm_cov_failed", {"valid": 0, "caught": 0, "missed": 0, "timeout": 0, "filtered_uncovered": 0}
+
     data = json.loads(outcomes_path.read_text(encoding="utf-8"))
     outcomes = data.get("outcomes") or []
-    caught = missed = timeout = unviable = 0
-    filtered_out = 0
+    caught = missed = timeout = unviable = filtered_out = 0
     for item in outcomes:
         scenario = item.get("scenario")
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
             continue
         m = scenario["Mutant"]
-        if covered_lines is not None:
-            mfile = str(m.get("file", "")).replace("\\", "/")
-            line = ((m.get("span") or {}).get("start") or {}).get("line")
-            if line is not None and line not in covered_lines.get(mfile, set()):
-                filtered_out += 1
-                continue
+        mfile = str(m.get("file", "")).replace("\\", "/")
+        line = ((m.get("span") or {}).get("start") or {}).get("line")
+        if line is None or line not in covered_lines.get(mfile, set()):
+            filtered_out += 1
+            continue
         summ = item.get("summary", "")
         if summ == "CaughtMutant":
             caught += 1
@@ -145,32 +282,32 @@ def parse_outcomes(
             unviable += 1
 
     valid = caught + missed + timeout
+    total_kills = caught + timeout
     stats = {
         "valid": valid,
         "caught": caught,
         "missed": missed,
         "timeout": timeout,
+        "total_kills": total_kills,
         "unviable": unviable,
         "filtered_uncovered": filtered_out,
+        "kill_rate": round(total_kills / valid, 4) if valid else None,
     }
-    if covered_lines is not None and valid == 0 and filtered_out > 0:
-        return "DEFECT", "MOCK_BYPASS_DEFECT", stats
-    if valid >= MIN_MUTANTS and caught == 0 and timeout == 0:
-        return "DEFECT", f"0_of_{valid}_mutants_caught", stats
-    if valid >= MIN_MUTANTS and caught >= 1:
-        return "OK", f"{caught}_caught_of_{valid}", stats
-    return None, f"indeterminate_valid={valid}_caught={caught}", stats
 
-
-def clone_shallow(repo_url: str, dest: Path) -> None:
-    if (dest / ".git").exists():
-        return
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "clone", "--depth", "1", repo_url, str(dest)],
-        check=True,
-        timeout=300,
-    )
+    if valid == 0 and filtered_out > 0:
+        if has_rust_mocks(rec):
+            return "DEFECT", "MOCK_BYPASS_DEFECT", stats
+        return None, "sut_unreached_no_mocks", stats
+    if valid >= MIN_VB_MUTANTS and total_kills == 0:
+        return "DEFECT", f"0_of_{valid}_covered_mutants_caught", stats
+    if valid >= 1:
+        if valid <= 2 and total_kills == valid:
+            return "OK", f"{total_kills}_of_{valid}_covered_mutants_caught", stats
+        if valid >= MIN_VB_MUTANTS and total_kills >= 2 and (total_kills / valid) >= 0.5:
+            return "OK", f"{total_kills}_of_{valid}_covered_mutants_caught", stats
+        if total_kills >= 1:
+            return None, f"ambiguous_partial_kill={total_kills}/{valid}", stats
+    return None, f"indeterminate_valid={valid}_kills={total_kills}", stats
 
 
 def run_repo(
@@ -183,12 +320,15 @@ def run_repo(
     build_jobs: int = 2,
     list_only: bool = False,
     limit: int = 20,
+    sandbox_docker: bool = False,
     skip_holdout_check: bool = False,
 ) -> dict[str, Any]:
-    if not skip_holdout_check:
-        guard = HoldoutGuard(print_summary=False)
-    else:
-        guard = None
+    if not list_only and not has_cargo_subcommand("llvm-cov"):
+        raise RuntimeError(
+            "cargo-llvm-cov is required. Install with: "
+            "rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked"
+        )
+    guard = None if skip_holdout_check else HoldoutGuard(print_summary=False)
 
     proc = subprocess.run(
         [str(binary), "--root", str(repo_dir), "--dump-pairs", "--repo-id", repo_id],
@@ -197,11 +337,7 @@ def run_repo(
         check=True,
         timeout=300,
     )
-    records = [
-        json.loads(line)
-        for line in proc.stdout.splitlines()
-        if line.strip()
-    ]
+    records = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     rust_records = [r for r in records if r.get("language") == "rust" and r.get("sut_file_path")]
     if guard is not None:
         rust_records = [
@@ -209,8 +345,8 @@ def run_repo(
         ]
     rust_records = rust_records[:limit]
 
-    env = {**os.environ, "CARGO_BUILD_JOBS": str(build_jobs)}
     results = []
+    skipped = []
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     for rec in rust_records:
@@ -223,9 +359,9 @@ def run_repo(
 
         if list_only:
             cmd = build_cargo_mutants_cmd(
-                sut_file, fn_sym, rec["test_selector"], Path("/tmp"), jobs=1, list_only=True
+                sut_file, fn_sym, rec["test_selector"], "/tmp", jobs=1, list_only=True
             )
-            p = subprocess.run(cmd, cwd=repo_dir, env=env, capture_output=True, text=True, check=False, timeout=180)
+            p = _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=180, sandbox_docker=sandbox_docker)
             mutants = []
             if p.returncode == 0 and p.stdout.strip():
                 try:
@@ -242,17 +378,47 @@ def run_repo(
             })
             continue
 
-        covered = collect_llvm_cov_lines(repo_dir, rec["test_selector"], build_jobs=build_jobs)
+        covered = collect_llvm_cov_lines(
+            repo_dir, rec["test_selector"], build_jobs=build_jobs, sandbox_docker=sandbox_docker
+        )
+        if covered is None:
+            skipped.append({"test_selector": rec["test_selector"], "reason": "llvm_cov_failed"})
+            continue
+
+        sut_cov_lines = covered.get(sut_file, set())
+        if not sut_cov_lines:
+            if has_rust_mocks(rec):
+                row = {
+                    "repo_id": repo_id,
+                    "test_selector": rec["test_selector"],
+                    "language": "rust",
+                    "label": "DEFECT",
+                    "verdict_reason": "MOCK_BYPASS_DEFECT",
+                    "stats": {"covered_sut_lines": 0},
+                    "record": rec,
+                }
+                with open(out_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
+                    fh.flush()
+                results.append(row)
+            else:
+                skipped.append({"test_selector": rec["test_selector"], "reason": "sut_unreached_no_mocks"})
+            continue
+
         with tempfile.TemporaryDirectory(prefix="rsmut_") as tmp:
             mut_out = Path(tmp) / "mutants.out"
+            out_arg = "/mutout/mutants.out" if sandbox_docker else str(mut_out)
             cmd = build_cargo_mutants_cmd(
-                sut_file, fn_sym, rec["test_selector"], mut_out, jobs=jobs, list_only=False
+                sut_file, fn_sym, rec["test_selector"], out_arg, jobs=jobs, list_only=False
             )
-            subprocess.run(cmd, cwd=repo_dir, env=env, capture_output=True, text=True, check=False, timeout=900)
+            mounts = [(Path(tmp), "/mutout", False)] if sandbox_docker else None
+            _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=900, sandbox_docker=sandbox_docker, extra_mounts=mounts)
             outcomes_json = mut_out / "outcomes.json"
             if not outcomes_json.is_file():
+                skipped.append({"test_selector": rec["test_selector"], "reason": "no_outcomes_json"})
                 continue
-            label, reason, stats = parse_outcomes(outcomes_json, covered_lines=covered)
+            label, reason, stats = parse_outcomes(outcomes_json, covered_lines=covered, rec=rec)
+            stats["covered_sut_lines"] = len(sut_cov_lines)
             if label is not None:
                 row = {
                     "repo_id": repo_id,
@@ -267,24 +433,30 @@ def run_repo(
                     fh.write(json.dumps(row) + "\n")
                     fh.flush()
                 results.append(row)
+            else:
+                skipped.append({"test_selector": rec["test_selector"], "reason": reason, "stats": stats})
 
     return {
         "repo_id": repo_id,
+        "rust_records_total": len([r for r in records if r.get("language") == "rust"]),
         "rust_records_selected": len(rust_records),
-        "results": results,
+        "emitted": len(results),
+        "skipped": skipped,
+        "results": results if list_only else [{"test_selector": r["test_selector"], "label": r["label"], "reason": r["verdict_reason"], "stats": r["stats"]} for r in results],
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Rust cargo-mutants + llvm-cov worker harness")
+    parser = argparse.ArgumentParser(description="Rust cargo-mutants + mandatory llvm-cov worker harness")
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--repo-id", default=None)
     parser.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--out", type=Path, default=DEFAULT_SCRATCH / "mined_rs_pairs.jsonl")
-    parser.add_argument("--jobs", type=int, default=0, help="0=auto (1 if M2 running else 4)")
+    parser.add_argument("--jobs", type=int, default=0, help="0=auto (1 if training active else 4)")
     parser.add_argument("--build-jobs", type=int, default=2)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--list-only", action="store_true")
+    parser.add_argument("--sandbox-docker", action="store_true")
     parser.add_argument("--skip-holdout-check", action="store_true")
     args = parser.parse_args()
 
@@ -294,7 +466,7 @@ def main() -> None:
     if jobs <= 0:
         jobs = 1 if (m2_is_running() or free_ram_gib() <= 20) else 4
     elif jobs > 1 and m2_is_running():
-        print(f"[warn] M2 running; clamping --jobs from {jobs} to 1", flush=True)
+        print(f"[warn] training running; clamping --jobs from {jobs} to 1", flush=True)
         jobs = 1
 
     rid = args.repo_id or args.repo_dir.name
@@ -307,6 +479,7 @@ def main() -> None:
         build_jobs=args.build_jobs,
         list_only=args.list_only,
         limit=args.limit,
+        sandbox_docker=args.sandbox_docker,
         skip_holdout_check=args.skip_holdout_check,
     )
     print(json.dumps(summary, indent=2), flush=True)
