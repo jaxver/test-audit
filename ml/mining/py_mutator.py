@@ -14,6 +14,7 @@ import copy
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,7 +26,17 @@ DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
 
 STAGE_CAP = 16
 MIN_MUTANTS = 5
+MIN_VB_MUTANTS = 3
 MEM_FLOOR_GIB = 4.0
+
+VALUE_BRANCH_OPS = frozenset({
+    "return-constant",
+    "boolean-flip",
+    "relational-flip",
+    "negate-condition",
+    "remove-not",
+})
+MOCK_TOKEN_RE = re.compile(r"\b(mock|MagicMock|AsyncMock|monkeypatch|patch)\b", re.IGNORECASE)
 
 _COMPARE_OP_SWAPS: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Eq: ast.NotEq,
@@ -151,8 +162,9 @@ def clean_pycache(work: Path) -> None:
         shutil.rmtree(cache, ignore_errors=True)
 
 
-def ensure_work_copy(repo: str, v3_root: Path, scratch: Path) -> Path:
-    work = scratch / "work" / repo
+def ensure_work_copy(repo: str, v3_root: Path, scratch: Path, *, worker_id: int = 0) -> Path:
+    work_root = scratch / (f"work_w{worker_id}" if worker_id > 0 else "work")
+    work = work_root / repo
     marker = work / ".mining_ready"
     if marker.is_file():
         return work
@@ -162,7 +174,6 @@ def ensure_work_copy(repo: str, v3_root: Path, scratch: Path) -> Path:
     if work.exists():
         shutil.rmtree(work)
     work.parent.mkdir(parents=True, exist_ok=True)
-    # Use cp -a to preserve git/file layout while isolating from v3/repos and v3/ml/mut/work
     subprocess.run(["cp", "-a", str(src), str(work)], check=True)
     marker.write_text("ok\n", encoding="utf-8")
     return work
@@ -309,33 +320,91 @@ def classify_outcome(proc: subprocess.CompletedProcess[str]) -> str:
     return "caught-assert" if is_assert else "caught-crash"
 
 
-def classify_case_verdict(summary: dict[str, Any]) -> tuple[str | None, str, dict[str, Any]]:
-    """Return (label_or_None, reason, stats) for a run_case() summary."""
+def has_mock_evidence(rec: dict[str, Any] | None) -> bool:
+    if not rec:
+        return False
+    if int((rec.get("static_signals") or {}).get("mock_setups", 0)) >= 1:
+        return True
+    blob = rec.get("test_code_normalized", "") + "\n" + "\n".join(rec.get("inlined_helpers") or [])
+    return MOCK_TOKEN_RE.search(blob) is not None
+
+
+def classify_case_verdict(
+    summary: dict[str, Any],
+    rec: dict[str, Any] | None = None,
+) -> tuple[str | None, str, dict[str, Any]]:
+    """Return (label_or_None, reason, stats) with mock-bypass and value/branch guards."""
+    empty_stats: dict[str, Any] = {
+        "valid": 0,
+        "total_kills": 0,
+        "caught_assert": 0,
+        "caught_crash": 0,
+        "survived": 0,
+        "invalid": 0,
+        "vb_valid": 0,
+        "vb_kills": 0,
+        "vb_assert_kills": 0,
+        "vb_kill_rate": None,
+        "del_valid": 0,
+        "del_kills": 0,
+        "kill_rate": None,
+        "strict_ok": False,
+    }
     if not summary.get("runnable"):
-        return None, "not_runnable", {"valid": 0, "caught_assert": 0, "caught_crash": 0, "survived": 0}
+        return None, "not_runnable", empty_stats
 
     mutants = summary.get("mutants") or []
     valid = [m for m in mutants if m["outcome"] != "invalid"]
+    vb = [m for m in valid if m.get("op") in VALUE_BRANCH_OPS]
+    del_m = [m for m in valid if m.get("op") not in VALUE_BRANCH_OPS]
+
     caught_assert = sum(m["outcome"] == "caught-assert" for m in valid)
     caught_crash = sum(m["outcome"] == "caught-crash" for m in valid)
+    total_kills = caught_assert + caught_crash
     survived = sum(m["outcome"] == "survived" for m in valid)
-    stats = {
+
+    vb_kills = sum(m["outcome"] in ("caught-assert", "caught-crash") for m in vb)
+    vb_assert_kills = sum(m["outcome"] == "caught-assert" for m in vb)
+    del_kills = sum(m["outcome"] in ("caught-assert", "caught-crash") for m in del_m)
+
+    stats: dict[str, Any] = {
         "valid": len(valid),
+        "total_kills": total_kills,
         "caught_assert": caught_assert,
         "caught_crash": caught_crash,
         "survived": survived,
         "invalid": len(mutants) - len(valid),
-        "kill_rate": (caught_assert + caught_crash) / len(valid) if valid else None,
-        "strict_ok": len(valid) >= MIN_MUTANTS and caught_assert == len(valid),
+        "vb_valid": len(vb),
+        "vb_kills": vb_kills,
+        "vb_assert_kills": vb_assert_kills,
+        "vb_kill_rate": round(vb_kills / len(vb), 4) if vb else None,
+        "del_valid": len(del_m),
+        "del_kills": del_kills,
+        "kill_rate": round(total_kills / len(valid), 4) if valid else None,
+        "strict_ok": len(vb) >= 1 and vb_assert_kills == len(vb),
     }
 
     if summary.get("mock_bypass"):
-        return "DEFECT", "MOCK_BYPASS_DEFECT", stats
-    if len(valid) >= MIN_MUTANTS and (caught_assert + caught_crash) == 0:
+        if has_mock_evidence(rec):
+            return "DEFECT", "MOCK_BYPASS_DEFECT", stats
+        return None, "sut_unreached_no_mocks", stats
+
+    if len(valid) >= MIN_MUTANTS and total_kills == 0:
         return "DEFECT", f"0_of_{len(valid)}_mutants_caught", stats
-    if len(valid) >= MIN_MUTANTS and caught_assert >= 1:
-        return "OK", f"{caught_assert}_assert_killed_of_{len(valid)}", stats
-    return None, f"indeterminate_valid={len(valid)}_assert={caught_assert}_crash={caught_crash}", stats
+    if len(vb) >= MIN_VB_MUTANTS and vb_kills == 0:
+        return "DEFECT", f"0_of_{len(vb)}_value_branch_caught", stats
+
+    if len(vb) >= 1:
+        if len(vb) <= 2 and vb_kills == len(vb):
+            return "OK", f"{vb_kills}_of_{len(vb)}_value_branch_caught", stats
+        if len(vb) >= MIN_VB_MUTANTS and vb_kills >= 2 and (vb_kills / len(vb)) >= 0.5:
+            return "OK", f"{vb_kills}_of_{len(vb)}_value_branch_caught", stats
+        if vb_kills >= 1:
+            return None, f"ambiguous_partial_kill_vb={vb_kills}/{len(vb)}", stats
+
+    if total_kills > 0:
+        return None, f"ambiguous_partial_kill_total={total_kills}/{len(valid)}_vb={vb_kills}/{len(vb)}", stats
+    return None, f"indeterminate_valid={len(valid)}_vb={len(vb)}", stats
 
 
 def run_baseline(
@@ -418,6 +487,7 @@ def run_case(
     stage_cap: int = STAGE_CAP,
     repo_subdirs: dict[str, str] | None = None,
     extra_ro_mounts: dict[str, list[str]] | None = None,
+    worker_id: int = 0,
 ) -> dict[str, Any]:
     """Run baseline coverage + deterministic AST mutation probe for a single test record."""
     avail = mem_available_gib()
@@ -432,7 +502,7 @@ def run_case(
     if not (venv / ".ready").is_file():
         return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "venv not ready"}
 
-    work = ensure_work_copy(repo, v3_root, scratch)
+    work = ensure_work_copy(repo, v3_root, scratch, worker_id=worker_id)
     python_bin = str(venv / "bin/python")
     clean_pycache(work)
 
@@ -498,7 +568,13 @@ def run_case(
                 except SyntaxError:
                     continue
             every = [(f, *c) for f, tree in trees.items() for c in candidates(tree, pool[f])]
-            for f, idx, op, line in rng.sample(every, min(stage_cap, len(every))):
+            # Prioritize value/branch operators over delete-statement so budget discriminates assertions
+            vb_cands = [c for c in every if c[2] in VALUE_BRANCH_OPS]
+            del_cands = [c for c in every if c[2] not in VALUE_BRANCH_OPS]
+            picked = rng.sample(vb_cands, min(stage_cap, len(vb_cands)))
+            if len(picked) < stage_cap and del_cands:
+                picked.extend(rng.sample(del_cands, min(stage_cap - len(picked), len(del_cands))))
+            for f, idx, op, line in picked:
                 target = work / f
                 original = target.read_bytes()
                 try:

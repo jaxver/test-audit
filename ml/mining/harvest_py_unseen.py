@@ -17,10 +17,12 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 import argparse
 import concurrent.futures
 import json
+import queue as py_queue
 import random
 import resource
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -380,6 +382,7 @@ def _process_one(
     timeout_sec: int,
     repo_subdirs: dict[str, str],
     extra_ro_mounts: dict[str, list[str]],
+    worker_id: int = 0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     summary = py_mutator.run_case(
         item["record"],
@@ -388,6 +391,7 @@ def _process_one(
         timeout_sec=timeout_sec,
         repo_subdirs=repo_subdirs,
         extra_ro_mounts=extra_ro_mounts,
+        worker_id=worker_id,
     )
     return item, summary
 
@@ -474,6 +478,7 @@ def main() -> None:
     pos = neg = skip = 0
     t0 = time.time()
 
+    write_lock = threading.Lock()
     with open(mined_path, "a", encoding="utf-8") as mined_fh, open(
         skipped_path, "a", encoding="utf-8"
     ) as skip_fh:
@@ -481,7 +486,7 @@ def main() -> None:
         def record_result(item: dict[str, Any], summary: dict[str, Any]) -> None:
             nonlocal pos, neg, skip
             rec = item["record"]
-            label, reason, stats = py_mutator.classify_case_verdict(summary)
+            label, reason, stats = py_mutator.classify_case_verdict(summary, rec)
             row_base = {
                 "repo_id": rec["repo_id"],
                 "test_selector": rec["test_selector"],
@@ -506,46 +511,52 @@ def main() -> None:
                     "mutants": summary.get("mutants") or [],
                 },
             }
-            if label is not None:
-                row = {**row_base, "label": label, "record": rec}
-                mined_fh.write(json.dumps(row) + "\n")
-                mined_fh.flush()
-                if label == "DEFECT":
-                    pos += 1
+            with write_lock:
+                if label is not None:
+                    row = {**row_base, "label": label, "record": rec}
+                    mined_fh.write(json.dumps(row) + "\n")
+                    mined_fh.flush()
+                    if label == "DEFECT":
+                        pos += 1
+                    else:
+                        neg += 1
                 else:
-                    neg += 1
-            else:
-                skip_fh.write(json.dumps({**row_base, "tail": summary.get("tail", "")}) + "\n")
-                skip_fh.flush()
-                skip += 1
-            rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-            print(
-                f"[{time.time() - t0:6.1f}s] {rec['repo_id']}::{rec['test_id']} "
-                f"slice={item['slice']} -> {label or 'SKIP'} ({reason}) "
-                f"[pos={pos} neg={neg} skip={skip} rss={rss_mib:.0f}MiB]",
-                flush=True,
-            )
+                    skip_fh.write(json.dumps({**row_base, "tail": summary.get("tail", "")}) + "\n")
+                    skip_fh.flush()
+                    skip += 1
+                rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+                print(
+                    f"[{time.time() - t0:6.1f}s] {rec['repo_id']}::{rec['test_id']} "
+                    f"slice={item['slice']} -> {label or 'SKIP'} ({reason}) "
+                    f"[pos={pos} neg={neg} skip={skip} rss={rss_mib:.0f}MiB]",
+                    flush=True,
+                )
 
         if workers == 1:
             for item in pending:
-                it, summ = _process_one(item, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts)
+                it, summ = _process_one(item, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts, 0)
                 record_result(it, summ)
         else:
-            # Group by repo so parallel workers never mutate the same work copy concurrently
-            by_repo: dict[str, list[dict[str, Any]]] = {}
+            work_q: py_queue.Queue[dict[str, Any]] = py_queue.Queue()
             for item in pending:
-                by_repo.setdefault(item["record"]["repo_id"], []).append(item)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool_exec:
-                def run_repo(items: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-                    res = []
-                    for it in items:
-                        res.append(_process_one(it, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts))
-                    return res
+                work_q.put(item)
 
-                futs = [pool_exec.submit(run_repo, items) for items in by_repo.values()]
+            def worker_loop(wid: int) -> None:
+                while True:
+                    try:
+                        it = work_q.get_nowait()
+                    except py_queue.Empty:
+                        return
+                    if py_mutator.mem_available_gib() < 20.0:
+                        print(f"[warn] worker {wid}: MemAvailable < 20 GiB, pausing", flush=True)
+                        return
+                    it, summ = _process_one(it, args.v3_root, out_dir, args.timeout_sec, repo_subdirs, extra_ro_mounts, wid)
+                    record_result(it, summ)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool_exec:
+                futs = [pool_exec.submit(worker_loop, wid) for wid in range(workers)]
                 for fut in concurrent.futures.as_completed(futs):
-                    for it, summ in fut.result():
-                        record_result(it, summ)
+                    fut.result()
 
     print(
         f"[done] pos={pos} neg={neg} skip={skip} elapsed={time.time() - t0:.1f}s "
