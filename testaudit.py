@@ -75,20 +75,11 @@ MOCK_WIRING_CALLS = frozenset(
         "assert_not_awaited",
     }
 )
-NOT_CALLED = frozenset({"assert_not_called", "assert_not_awaited"})
 MOCK_WIRING_READS = frozenset(
     {"call_count", "called", "call_args", "call_args_list", "mock_calls", "method_calls", "await_count", "awaited", "await_args"}
 )
 UNITTEST_WEAK = frozenset({"assertIsNotNone", "assertIsInstance", "assertTrue"})
 UNITTEST_RAISES = frozenset({"assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex"})
-TIMERS = frozenset({"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "timeit"})
-RECORDERS = frozenset({"print", "record_property", "emit_metric", "record_metric"})
-NEGATIVE_WORDS = re.compile(
-    r"error|invalid|reject|refus|denied|deny|fail|forbid|block|conflict|violation|problem|exit|returncode|status|"
-    r"code|warn|reason|stderr|detail|raise|exception|missing|unknown|skip|empty|none|false|not_|cannot|unavailable|"
-    r"declin|abort|ignored|outcome|result|ok\b|valid|\berr\b",
-    re.IGNORECASE,
-)
 BOUNDARY = re.compile(
     r"subprocess|popen|check_output|check_call|^os$|^sys$|shutil|socket|ssl|signal|request|httpx|http|url|"
     r"aiohttp|websocket|^time$|sleep|monotonic|perf_counter|datetime|^date$|clock|now$|utcnow|today|environ|env$|"
@@ -104,7 +95,6 @@ BOUNDARY = re.compile(
 PY_BUILTIN_CALLS = frozenset(dir(builtins))
 RAISING_CALL = re.compile(r"^(?:assert|expect|validate)")
 TIMEOUT_WAITS = frozenset({"wait_for", "wait_until"})
-SPY_NAME = re.compile(r"(?:^|_)(?:calls|captured|recorded|received|invocations|spy)$", re.IGNORECASE)
 PATCH_CALLS = frozenset({"patch", "object", "setattr", "setenv", "delenv", "setitem", "delitem", "chdir", "syspath_prepend"})
 BOUNDARY_MODULES = frozenset(
     {
@@ -178,34 +168,126 @@ class Summary:
     weak: int = 0
     wiring: int = 0
     raises: int = 0
-    negative: bool = False
-    ordering: bool = False
-    timer: bool = False
-    records: bool = False
-    internal_wiring: int = 0
-    spy: int = 0
-    patches: int = 0
-    internal_targets: list[str] = field(default_factory=list)
     calls: set[str] = field(default_factory=set)
     raise_targets: set[str] = field(default_factory=set)
-    not_called: list[tuple[str, int]] = field(default_factory=list)
     xfail_loose: bool = False
-    read_counts: list[int] = field(default_factory=list)
-    compute_count: bool = False
 
     def merge_helper(self, other: Summary) -> None:
         self.strong += other.strong
         self.weak += other.weak
         self.wiring += other.wiring
         self.raises += other.raises
-        self.negative |= other.negative
-        self.ordering |= other.ordering
-        self.internal_wiring += other.internal_wiring
-        self.spy += other.spy
 
     @property
     def asserts(self) -> int:
         return self.strong + self.weak + self.wiring + self.raises
+
+
+# Any attribute in a list, namespaced or not, with or without the Attribute suffix.
+CS_TEST_ATTR = re.compile(
+    r"[\[,]\s*(?:\w+\.)*(?:\w*Fact|\w*Theory|\w*TestMethod|TestCaseSource|TestCase|Test)(?:Attribute)?\s*(?=[\](,])"
+)
+CS_METHOD = re.compile(
+    r"^[ \t]*((?:\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]\s*)*)"
+    r"((?:(?:public|private|protected|internal|static|async|override|virtual|sealed|unsafe|new|extern|partial)\s+)*)"
+    r"(?!(?:return|await|new|throw|else|var|using|yield|case|goto)\b)"
+    r"[\w.?\[\],]+(?:<[^;{}()=]*>)?[?\[\]]*\s+"
+    r"(\w+)\s*(?:<[^;{}()=]*>)?\s*\(",
+    re.MULTILINE,
+)
+CS_LEXEME = re.compile(
+    r'//[^\n]*|/\*.*?\*/|[$@]*("{3,}).*?\1|\$?@\$?"(?:[^"]|"")*"|\$?"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.){1,6}\'',
+    re.DOTALL,
+)
+
+
+def is_csharp_test_file(path: str) -> bool:
+    if not path.endswith(".cs") or path.startswith(EXCLUDED_PREFIXES):
+        return False
+    parts = path.split("/")[:-1]
+    if any(part in {"bin", "obj"} for part in parts):
+        return False
+    return any(part in {"tests", "Tests"} or part.endswith("Tests") for part in parts)
+
+
+def call_span(text: str, open_at: int) -> str:
+    if open_at < 0:
+        return ""
+    depth = 0
+    for i in range(open_at, len(text)):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_at : i + 1]
+    return text[open_at:]
+
+
+def blank_csharp(text: str) -> str:
+    def wipe(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith(("//", "/*")):
+            return re.sub(r"[^\n]", " ", token)
+        quote = token.index(token.lstrip("$@")[0])
+        head = token[: quote + 1]
+        if token.lstrip("$@").startswith('"""'):
+            width = len(match.group(1))
+            head = token[: quote + width]
+            return head + re.sub(r"[^\n]", " ", token[len(head) : -width]) + token[-width:]
+        return head + re.sub(r"[^\n]", " ", token[len(head) : -1]) + token[-1]
+
+    return CS_LEXEME.sub(wipe, text)
+
+
+def statement_end(text: str, start: int) -> int:
+    depth = 0
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == ";" and depth <= 0:
+            return i
+    return len(text)
+
+
+def csharp_methods(text: str) -> Iterator[tuple[str, str, int, str]]:
+    pos = 0
+    while True:
+        match = CS_METHOD.search(text, pos)
+        if not match:
+            return
+        params = call_span(text, match.end() - 1)
+        after = match.end() - 1 + len(params)
+        rest = text[after : after + 400]
+        stripped = rest.lstrip()
+        offset = after + len(rest) - len(stripped)
+        name = match.group(3)
+        if stripped.startswith("=>"):
+            end = statement_end(text, offset)
+            yield name, match.group(1), match.start(), text[offset:end]
+            pos = end
+        elif stripped.startswith("{") or re.match(r"where\b|:\s*(?:base|this)\s*\(", stripped):
+            brace = text.find("{", offset)
+            if brace < 0:
+                return
+            depth = 0
+            end = len(text)
+            for k in range(brace, len(text)):
+                if text[k] == "{":
+                    depth += 1
+                elif text[k] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = k + 1
+                        break
+            yield name, match.group(1), match.start(), text[brace:end]
+            pos = brace + 1
+        else:
+            pos = match.end()
 
 
 def is_python_test_file(path: str) -> bool:
@@ -219,7 +301,9 @@ def is_python_test_file(path: str) -> bool:
 
 
 def in_scope(path: str) -> bool:
-    return is_python_test_file(path) and not path.startswith(EXCLUDED_PREFIXES)
+    if path.startswith(EXCLUDED_PREFIXES):
+        return False
+    return is_python_test_file(path) or is_csharp_test_file(path)
 
 
 def _walk_nodes(node: ast.AST) -> list[ast.AST]:
@@ -348,46 +432,6 @@ def cannot_fail_line(nodes: list[ast.AST]) -> int | None:
     return min(lines, default=None)
 
 
-def is_negative_expr(node: ast.AST) -> bool:
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.Not):
-            return True
-        if isinstance(sub, (ast.List, ast.Dict, ast.Set, ast.Tuple)) and not (
-            getattr(sub, "elts", None) or getattr(sub, "keys", None)
-        ):
-            return True
-        if isinstance(sub, ast.Compare):
-            if any(isinstance(op, (ast.NotEq, ast.NotIn)) for op in sub.ops):
-                return True
-            if is_nonzero_exit(sub):
-                return True
-            if any(isinstance(c, ast.Constant) and c.value in (None, False) for c in sub.comparators) and not any(
-                isinstance(op, ast.IsNot) for op in sub.ops
-            ):
-                return True
-        if isinstance(sub, ast.Constant):
-            value = sub.value
-            if value is False or (isinstance(value, int) and not isinstance(value, bool) and 400 <= value < 600):
-                return True
-            if isinstance(value, str) and NEGATIVE_WORDS.search(value):
-                return True
-        if isinstance(sub, ast.Name) and NEGATIVE_WORDS.search(sub.id):
-            return True
-        if isinstance(sub, ast.Attribute) and NEGATIVE_WORDS.search(sub.attr):
-            return True
-    return False
-
-
-def is_nonzero_exit(compare: ast.Compare) -> bool:
-    return (
-        isinstance(compare.left, ast.Call)
-        and call_name(compare.left) == "main"
-        and any(
-            isinstance(c, ast.Constant) and type(c.value) is int and c.value != 0 for c in compare.comparators
-        )
-    )
-
-
 def is_fixture(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return any(
         dotted(d.func if isinstance(d, ast.Call) else d).split(".")[-1] == "fixture" for d in fn.decorator_list
@@ -397,13 +441,6 @@ def is_fixture(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
 def names_assigned(node: ast.Assign | ast.AnnAssign) -> set[str]:
     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
     return {sub.id for target in targets for sub in ast.walk(target) if isinstance(sub, ast.Name)}
-
-
-def has_ordering(node: ast.AST) -> bool:
-    return any(
-        isinstance(sub, ast.Compare) and any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in sub.ops)
-        for sub in ast.walk(node)
-    ) or any(isinstance(sub, ast.Call) and call_name(sub) in {"min", "max"} for sub in ast.walk(node))
 
 
 def is_boundary_target(target: str) -> bool:
@@ -537,6 +574,7 @@ class PythonModule:
 class Scanner:
     def __init__(self, root: Path) -> None:
         self.root = root
+        self.tests = 0  # test functions and methods discovered, whatever rules apply to them
         self._modules: dict[str, PythonModule | None] = {}
         self._summaries: dict[ast.AST, Summary] = {}  # keyed by node: id() is reused once a tree is dropped
         self._tokens: dict[str, frozenset[str]] = {}
@@ -656,8 +694,6 @@ class Scanner:
         for node in list(fn.decorator_list) + nodes:
             if isinstance(node, ast.Call) and call_name(node) in PATCH_CALLS:
                 target = self._patch_target(module, node)
-                if target is not None and target.startswith("repo:") and not is_boundary_target(target):
-                    summary.patches += 1
         for node in nodes:
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
@@ -684,7 +720,6 @@ class Scanner:
                 exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
                 if dotted(exc).split(".")[-1] in {"AssertionError", "Failed"} or dotted(exc).endswith("fail.Exception"):
                     summary.strong += 1
-                    summary.negative = True
             elif isinstance(node, ast.Call):
                 self._call(module, node, summary, patched, params, depth, stack + (id(fn),))
         if stack:
@@ -757,27 +792,17 @@ class Scanner:
             for sub in ast.walk(test)
             if isinstance(sub, ast.Attribute) and sub.attr in MOCK_WIRING_READS
         ]
-        if is_negative_expr(test):
-            summary.negative = True
-        if has_ordering(test):
-            summary.ordering = True
-        if reads or any(SPY_NAME.search(name) for name in names_in(test)):
-            summary.spy += 1
         if reads:
             summary.wiring += 1
-            if any(patched.get(dotted(sub.value).split(".")[0], False) for sub in reads):
-                summary.internal_wiring += 1
             for sub in reads:
                 if sub.attr in {"called", "call_count", "await_count", "awaited"} and isinstance(sub.value, ast.Attribute):
-                    zero = (
+                    (
                         isinstance(test, ast.UnaryOp)
                         or (
                             isinstance(test, ast.Compare)
                             and any(isinstance(c, ast.Constant) and c.value in (0, False) for c in test.comparators)
                         )
                     )
-                    if zero:
-                        summary.not_called.append((sub.value.attr, node.lineno))
         elif is_weak_test(test):
             summary.weak += 1
         else:
@@ -806,26 +831,14 @@ class Scanner:
             summary.strong += 1
         if name == "find" and (full == "hypothesis.find" or module.imports.get("find", ("", None))[0] == "hypothesis"):
             summary.strong += 1
-        if name in TIMERS or full in {"time.time", "time.time_ns"}:
-            summary.timer = True
-        if name in RECORDERS:
-            summary.records = True
         if name == "xfail" and full.endswith("pytest.xfail"):
             summary.xfail_loose = True
         if name in MOCK_WIRING_CALLS:
             summary.wiring += 1
-            summary.spy += 1
-            owner = dotted(node.func.value) if isinstance(node.func, ast.Attribute) else ""
-            if patched.get(owner.split(".")[0], False):
-                summary.internal_wiring += 1
-            if name in NOT_CALLED:
-                summary.negative = True
-                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Attribute):
-                    summary.not_called.append((node.func.value.attr, node.lineno))
+            dotted(node.func.value) if isinstance(node.func, ast.Attribute) else ""
             return
         if self._is_raises(node):
             summary.raises += 1
-            summary.negative = True
             for arg in node.args[1:2]:
                 summary.raise_targets |= names_in(arg)
             return
@@ -838,8 +851,6 @@ class Scanner:
                 summary.weak += 1
             else:
                 summary.strong += 1
-            if is_negative_expr(node) or name in {"assertFalse", "assertIsNone", "assertNotEqual", "assertNotIn"}:
-                summary.negative = True
             return
         helper = self.lookup_helper(module, node, params) if depth > 0 else None
         if helper is not None:
@@ -848,7 +859,6 @@ class Scanner:
                 sub = self.summarize(helper_module, helper_fn, depth - 1, stack)
                 if sub.asserts:
                     summary.merge_helper(sub)
-                    summary.negative |= bool(NEGATIVE_WORDS.search(helper_fn.name))
                     if sub.raises:
                         for arg in list(node.args) + [kw.value for kw in node.keywords]:
                             summary.raise_targets |= names_in(arg)
@@ -857,8 +867,6 @@ class Scanner:
         if RAISING_CALL.match(bare) or name in {"verify", "check"}:
             if helper is None or RAISING_CALL.match(bare):
                 summary.strong += 1
-                if is_negative_expr(node) or "not" in name or "raise" in name or "error" in name or "fail" in name:
-                    summary.negative = True
 
     def is_repo_import(self, module: PythonModule, name: str) -> bool:
         target, member = module.imports[name]
@@ -950,6 +958,7 @@ class Scanner:
         if module is None:
             return []
         raw_tests = list(self.python_tests(module))
+        self.tests += len(raw_tests)
         test_nodes = [_walk_nodes(fn) for _, fn in raw_tests]
         tests = [
             (name, fn, self.summarize(module, fn, HELPER_DEPTH, fn_nodes=fn_nodes))
@@ -987,7 +996,15 @@ class Scanner:
 
 
     def scan_file(self, path: str) -> list[Finding]:
-        return self.python_findings(path) if is_python_test_file(path) else []
+        if is_python_test_file(path):
+            return self.python_findings(path)
+        if is_csharp_test_file(path):
+            self.tests += self.csharp_test_count(path)
+        return []
+
+    def csharp_test_count(self, path: str) -> int:
+        text = blank_csharp((self.root / path).read_text(encoding="utf-8-sig", errors="replace"))
+        return sum(1 for _, attrs, _, _ in csharp_methods(text) if CS_TEST_ATTR.search(attrs))
 
     def scan(self, paths: Iterable[str]) -> list[Finding]:
         found: list[Finding] = []
@@ -1016,6 +1033,21 @@ def discover(root: Path) -> list[str]:
     return sorted(found)
 
 
+def expand(root: Path, args: list[str]) -> list[str] | None:
+    """Explicit paths as root-relative files; a directory stands for the test files under it."""
+    if not args:
+        return None
+    files: list[str] = []
+    for arg in args:
+        relative = Path(arg).as_posix()
+        if (root / arg).is_dir():
+            prefix = "" if relative == "." else f"{relative.rstrip('/')}/"
+            files += [path for path in discover(root) if path.startswith(prefix)]
+        else:
+            files.append(relative)
+    return list(dict.fromkeys(files))
+
+
 def tally(found: list[Finding]) -> tuple[dict[str, int], dict[str, Finding]]:
     counts: dict[str, int] = {}
     first: dict[str, Finding] = {}
@@ -1034,10 +1066,11 @@ def load_baseline(path: Path) -> dict[str, int]:
     return json.loads(path.read_text(encoding="utf-8"))["files"]
 
 
-def check(root: Path, paths: list[str] | None, baseline_path: Path) -> tuple[int, list[Failure]]:
+def check(root: Path, paths: list[str] | None, baseline_path: Path) -> tuple[int, int, list[Failure]]:
     scoped = paths is not None
     candidates = [p for p in (paths if scoped else discover(root)) if in_scope(p) and (root / p).is_file()]
-    counts, first = tally(Scanner(root).scan(candidates))
+    scanner = Scanner(root)
+    counts, first = tally(scanner.scan(candidates))
     baseline = load_baseline(baseline_path)
     failures: list[Failure] = []
     for key in sorted(counts):
@@ -1064,14 +1097,14 @@ def check(root: Path, paths: list[str] | None, baseline_path: Path) -> tuple[int
                         "lock the gain in: rerun with --update-baseline",
                     )
                 )
-    return len(candidates), failures
+    return len(candidates), scanner.tests, failures
 
 
 def update_baseline(root: Path, allow_new: bool, baseline_path: Path) -> int:
-    candidates = discover(root)
-    if not candidates:
-        raise ToolError("no test files were scanned; refusing to write the baseline")
-    counts, _ = tally(Scanner(root).scan(candidates))
+    scanner = Scanner(root)
+    counts, _ = tally(scanner.scan(discover(root)))
+    if not scanner.tests:
+        raise ToolError("no test functions were found; refusing to write the baseline")
     current = load_baseline(baseline_path) if baseline_path.is_file() else {}
     raised = sorted(key for key, n in counts.items() if n > current.get(key, 0))
     if raised and not allow_new:
@@ -1090,8 +1123,9 @@ def update_baseline(root: Path, allow_new: bool, baseline_path: Path) -> int:
 
 
 def report(root: Path, paths: list[str] | None, as_json: bool) -> int:
-    candidates = [p for p in (paths or discover(root)) if in_scope(p)]
-    found = Scanner(root).scan(candidates)
+    candidates = [p for p in (discover(root) if paths is None else paths) if in_scope(p)]
+    scanner = Scanner(root)
+    found = scanner.scan(candidates)
     if as_json:
         print(json.dumps([_finding_dict(f) for f in found], indent=1))
         return 0
@@ -1099,7 +1133,7 @@ def report(root: Path, paths: list[str] | None, as_json: bool) -> int:
     for f in found:
         print(f"{f.path}:{f.line} {f.test} [{f.rule}] {f.hint}")
         by_rule[f.rule] = by_rule.get(f.rule, 0) + 1
-    print(f"{CHECK}: scanned {len(candidates)} files, {len(found)} findings " + json.dumps(dict(sorted(by_rule.items()))))
+    print(f"{CHECK}: scanned {scanner.tests} tests in {len(candidates)} files, {len(found)} findings " + json.dumps(dict(sorted(by_rule.items()))))
     return 0
 
 
@@ -1120,22 +1154,27 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     if any(not (root / path).resolve().is_relative_to(root) or Path(path).is_absolute() for path in args.files):
         parser.error("files must be repository-relative paths within --root")
+    missing = [path for path in args.files if not (root / path).exists()]
+    if missing:
+        parser.error(f"no such file or directory: {', '.join(missing)}")
+    directories = [path for path in args.files if (root / path).is_dir()]
+    files = expand(root, args.files)
     baseline_path = root / args.baseline
     try:
         if args.update_baseline:
             return update_baseline(root, args.allow_new, baseline_path)
         if not args.check:
-            return report(root, args.files or None, args.json)
-        scanned, failures = check(root, args.files or None, baseline_path)
+            return report(root, files, args.json)
+        scanned, tests, failures = check(root, files, baseline_path)
     except (ToolError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, SyntaxError, AttributeError, TypeError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 2
-    if scanned == 0 and not args.files:
+    if tests == 0 and (not args.files or directories):
         failures = [Failure(".", "scanned zero items; the check cannot prove anything", "check the scan root")]
     for failure in failures:
         location = f"{failure.path}:{failure.line}" if failure.line is not None else failure.path
         print(f"FAIL {CHECK} - {location} {failure.message}\nRemedy: {failure.remedy}")
-    print(f"{CHECK}: scanned {scanned}, violations {len(failures)}")
+    print(f"{CHECK}: scanned {tests} tests in {scanned} files, violations {len(failures)}")
     return int(bool(failures))
 
 

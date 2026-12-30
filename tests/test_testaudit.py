@@ -708,3 +708,83 @@ def test_issubclass_is_a_complete_check(tmp_path):
         def test_error_is_an_import_error():
             assert issubclass(MissingDependency, ImportError)
     """) == {}
+
+
+def test_csharp_only_repository_passes_check_and_counts_its_tests(tmp_path, capsys):
+    write(tmp_path, "App.Tests/SampleTests.cs", """
+        public class SampleTests
+        {
+            [Fact]
+            public void One() { Assert.Equal(1, Build()); }
+
+            [Theory]
+            [InlineData(1)]
+            public void Two(int x) => Assert.Equal(x, Build());
+
+            [Test]
+            public async Task Three() { await Run(); }
+
+            [TestMethod]
+            public void Four() { }
+
+            public void NotATest() { }
+        }
+    """)
+    write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
+    assert main(["--root", str(tmp_path), "--check"]) == 0
+    assert "scanned 4 tests in 1 files, violations 0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("rel", "body"),
+    [
+        ("pkg/tests/test_empty.py", "import os\n"),
+        ("App.Tests/HelperTests.cs", "public class HelperTests { public void Build() { } }\n"),
+        ("src/app.py", "def run():\n    pass\n"),
+    ],
+)
+def test_check_fails_when_no_test_function_is_found(tmp_path, capsys, rel, body):
+    write(tmp_path, rel, body)
+    write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
+    assert main(["--root", str(tmp_path), "--check"]) == 1
+    assert "scanned zero items" in capsys.readouterr().out
+    assert main(["--root", str(tmp_path), "--update-baseline"]) == 2
+
+
+def test_mistyped_explicit_path_is_a_hard_error(tmp_path, capsys):
+    write(tmp_path, "pkg/tests/test_a.py", "def test_one():\n    run(1)\n")
+    for flags in (["--json"], ["--check"], []):
+        with pytest.raises(SystemExit) as stop:
+            main(["--root", str(tmp_path), *flags, "pkg/tests/test_a.py", "pkg/tests/test_typo.py"])
+        assert stop.value.code == 2
+        assert "no such file or directory: pkg/tests/test_typo.py" in capsys.readouterr().err
+
+
+def test_directory_argument_scans_the_tests_under_it(tmp_path, capsys):
+    write(tmp_path, "a/tests/test_a.py", "def test_one():\n    run(1)\n")
+    write(tmp_path, "b/tests/test_b.py", "def test_two():\n    run(2)\n")
+    write(tmp_path, "docs/notes.py", "X = 1\n")
+    write(tmp_path, BASELINE, json.dumps({"version": 1, "files": {}}))
+    assert main(["--root", str(tmp_path), "--json", "./a"]) == 0
+    assert [row["path"] for row in json.loads(capsys.readouterr().out)] == ["a/tests/test_a.py"]
+    assert main(["--root", str(tmp_path), "--check", "docs"]) == 1
+    assert "scanned zero items" in capsys.readouterr().out
+    assert main(["--root", str(tmp_path), "--check", "docs/notes.py"]) == 0
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    ["[Fact]", "[FactAttribute]", "[Xunit.Fact]", "[RealBackendTheory]", "[NUnit.Framework.TestAttribute]",
+     "[TestCaseSource(nameof(Rows))]", "[DataTestMethod]", '[Trait("k", "v"), Fact]'],
+)
+def test_csharp_test_attributes_are_counted(tmp_path, capsys, attribute):
+    write(tmp_path, "App.Tests/SampleTests.cs", f"public class T\n{{\n    {attribute}\n    public void Runs() {{ }}\n}}\n")
+    assert main(["--root", str(tmp_path)]) == 0
+    assert "scanned 1 tests in 1 files" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("attribute", ["[InlineData(1, Test)]", "[Obsolete]", "[TestFixture]"])
+def test_csharp_non_test_attributes_are_not_counted(tmp_path, capsys, attribute):
+    write(tmp_path, "App.Tests/SampleTests.cs", f"public class T\n{{\n    {attribute}\n    public void Runs() {{ }}\n}}\n")
+    assert main(["--root", str(tmp_path)]) == 0
+    assert "scanned 0 tests in 1 files" in capsys.readouterr().out

@@ -1,0 +1,28 @@
+{
+ "steps": [
+  [
+   "--json",
+   "pkg/tests/test_typo.py"
+  ],
+  [
+   "--check",
+   "nope/"
+  ],
+  [
+   "--json",
+   "./pkg"
+  ],
+  [
+   "--check",
+   "docs"
+  ],
+  [
+   "--check",
+   "docs/notes.py"
+  ],
+  [
+   "--check",
+   "App.Tests"
+  ]
+ ]
+}

@@ -165,7 +165,7 @@
     "pkg/tests/test_a.py:31 Unit::test_true [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
     "pkg/tests/test_a.py:32 Unit::test_ge [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
     "pkg/tests/test_a.py:33 Unit::test_true_len [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
-    "test-audit: scanned 1 files, 17 findings {\"py-cannot-fail\": 12, \"py-weak-only\": 5}"
+    "test-audit: scanned 18 tests in 1 files, 17 findings {\"py-cannot-fail\": 12, \"py-weak-only\": 5}"
    ]
   }
  ]

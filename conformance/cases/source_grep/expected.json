@@ -30,7 +30,7 @@
    "stdout": [
     "pkg/tests/test_a.py:7 test_grep_source [py-source-grep] the test reads source text instead of running it; run the code and assert what it does",
     "pkg/tests/test_a.py:12 test_getsource [py-source-grep] the test reads source text instead of running it; run the code and assert what it does",
-    "test-audit: scanned 1 files, 2 findings {\"py-source-grep\": 2}"
+    "test-audit: scanned 4 tests in 1 files, 2 findings {\"py-source-grep\": 2}"
    ]
   }
  ]

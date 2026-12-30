@@ -221,3 +221,29 @@ case("skipped_directories", {
 case("git_discovery", {**WARNS, "pkg/tests/test_untracked.py": "def test_u():\n    run()\n"}, [["--json"]],
      git=["pkg/tests/test_b.py"])
 case("unicode_path", {"pkg/tests/test_ünïcode.py": "def test_é():\n    run()\n"}, [["--json"], []], git=["."])
+
+CS_TESTS = {"App.Tests/SampleTests.cs": """
+    public class SampleTests
+    {
+        private readonly Calculator _sut = new Calculator();
+
+        [Fact]
+        public void One() { Assert.Equal(2, _sut.Add(1, 1)); }
+
+        [Theory]
+        [InlineData(1)]
+        public void Two(int x) => Assert.Equal(x, _sut.Add(x, 0));
+
+        [RealBackendFact]
+        public async Task Three() { await _sut.RunAsync($"{{literal {1}}}"); }
+
+        public void NotATest() { }
+    }
+"""}
+case("check_csharp_only_passes", {**CS_TESTS, **EMPTY_BASELINE}, [["--check"], [], ["--json"]])
+case("check_no_test_functions", {"pkg/tests/test_empty.py": "import os\n", **EMPTY_BASELINE}, [["--check"], ["--update-baseline"]])
+
+ATTRIBUTES = "public class T\n{\n    [FactAttribute]\n    public void A() { }\n\n    [RealBackendTheory]\n    public void B() { }\n\n    [Trait(\"k\", \"v\"), NUnit.Framework.TestAttribute]\n    public void C() { }\n\n    [TestFixture]\n    public void D() { }\n}\n"
+case("explicit_paths", {**WARNS, "App.Tests/AttributeTests.cs": ATTRIBUTES, "docs/notes.py": "X = 1\n", **EMPTY_BASELINE},
+     [["--json", "pkg/tests/test_typo.py"], ["--check", "nope/"], ["--json", "./pkg"], ["--check", "docs"],
+      ["--check", "docs/notes.py"], ["--check", "App.Tests"]])

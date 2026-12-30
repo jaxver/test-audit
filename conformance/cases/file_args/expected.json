@@ -25,7 +25,7 @@
    "stdout": [
     "pkg/tests/test_a.py:2 test_one [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
     "pkg/tests/test_a.py:6 test_two [py-cannot-fail] this assertion is true whatever the code does; assert the value the code should produce",
-    "test-audit: scanned 1 files, 2 findings {\"py-cannot-fail\": 2}"
+    "test-audit: scanned 2 tests in 1 files, 2 findings {\"py-cannot-fail\": 2}"
    ]
   }
  ]

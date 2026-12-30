@@ -8,7 +8,7 @@
    "stdout": [
     "FAIL test-audit - pkg/tests/test_a.py py-cannot-fail: findings fell from 3 to 2",
     "Remedy: lock the gain in: rerun with --update-baseline",
-    "test-audit: scanned 1, violations 1"
+    "test-audit: scanned 2 tests in 1 files, violations 1"
    ]
   },
   {
@@ -18,7 +18,7 @@
    ],
    "exit": 0,
    "stdout": [
-    "test-audit: scanned 1, violations 0"
+    "test-audit: scanned 2 tests in 1 files, violations 0"
    ]
   }
  ]
