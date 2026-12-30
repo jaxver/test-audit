@@ -1,0 +1,442 @@
+#![allow(clippy::all)]
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+use test_audit::discover::discover;
+use test_audit::dump;
+use test_audit::rules::*;
+use rayon::prelude::*;
+
+#[derive(Default)]
+struct Args {
+    files: Vec<String>,
+    root: PathBuf,
+    baseline: String,
+    check: bool,
+    json: bool,
+    update_baseline: bool,
+    allow_new: bool,
+    dump_pairs: bool,
+    repo_id: Option<String>,
+    model_endpoint: Option<String>,
+    model_threshold: f64,
+}
+
+fn usage_error(msg: &str) -> ! {
+    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [files ...]");
+    eprintln!("error: {}", msg);
+    std::process::exit(2);
+}
+
+fn parse_args() -> Args {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = Args { root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), baseline: ".test-audit-baseline.json".into(), model_threshold: 0.9, ..Default::default() };
+    let mut i = 0;
+    while i < raw.len() {
+        let a = &raw[i];
+        let mut take_val = |name: &str| -> String {
+            i += 1;
+            if i >= raw.len() { usage_error(&format!("argument {}: expected one argument", name)); }
+            raw[i].clone()
+        };
+        if a == "--" {
+            for rest in raw.iter().skip(i + 1) { args.files.push(rest.clone()); }
+            break;
+        } else if a == "-h" || a == "--help" {
+            println!("Flags tests that cannot catch a bug");
+            std::process::exit(0);
+        } else if a == "--root" {
+            args.root = PathBuf::from(take_val("--root"));
+        } else if let Some(v) = a.strip_prefix("--root=") {
+            args.root = PathBuf::from(v);
+        } else if a == "--baseline" {
+            args.baseline = take_val("--baseline");
+        } else if let Some(v) = a.strip_prefix("--baseline=") {
+            args.baseline = v.to_string();
+        } else if a == "--check" {
+            args.check = true;
+        } else if a == "--json" {
+            args.json = true;
+        } else if a == "--update-baseline" {
+            args.update_baseline = true;
+        } else if a == "--allow-new" {
+            args.allow_new = true;
+        } else if a == "--dump-pairs" {
+            args.dump_pairs = true;
+        } else if a == "--repo-id" {
+            args.repo_id = Some(take_val("--repo-id"));
+        } else if let Some(v) = a.strip_prefix("--repo-id=") {
+            args.repo_id = Some(v.to_string());
+        } else if a == "--model-endpoint" {
+            args.model_endpoint = Some(take_val("--model-endpoint"));
+        } else if let Some(v) = a.strip_prefix("--model-endpoint=") {
+            args.model_endpoint = Some(v.to_string());
+        } else if a == "--model-threshold" {
+            let v = take_val("--model-threshold");
+            args.model_threshold = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --model-threshold"));
+        } else if let Some(v) = a.strip_prefix("--model-threshold=") {
+            args.model_threshold = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --model-threshold"));
+        } else if a.starts_with('-') {
+            usage_error(&format!("unrecognized arguments: {}", a));
+        } else {
+            args.files.push(a.clone());
+        }
+        i += 1;
+    }
+    args
+}
+
+#[derive(Serialize)]
+struct JsonFinding {
+    path: String,
+    test: String,
+    line: usize,
+    rule: String,
+    hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+}
+
+fn normalize_lexical(p: &Path) -> PathBuf {
+    let mut out: Vec<Component> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last(), Some(Component::Normal(_))) { out.pop(); }
+                else if !matches!(out.last(), Some(Component::RootDir)) { out.push(Component::ParentDir); }
+            }
+            x => out.push(x),
+        }
+    }
+    let mut pb = PathBuf::new();
+    for c in out { pb.push(c.as_os_str()); }
+    pb
+}
+
+fn scan_paths(root: &Path, candidates: &[String]) -> Result<Vec<Finding>, ToolError> {
+    let results: Result<Vec<Vec<Finding>>, ToolError> = candidates.par_iter().map(|path| {
+        let mut scanner = Scanner::new(root);
+        scanner.scan_file(path)
+    }).collect();
+    let nested = results?;
+    Ok(nested.into_iter().flatten().collect())
+}
+
+fn tally(found: &[Finding]) -> (BTreeMap<String, usize>, HashMap<String, Finding>) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut first: HashMap<String, Finding> = HashMap::new();
+    for f in found {
+        if is_report_only(&f.rule) { continue; }
+        let key = format!("{}::{}", f.path, f.rule);
+        *counts.entry(key.clone()).or_insert(0) += 1;
+        first.entry(key).or_insert_with(|| f.clone());
+    }
+    (counts, first)
+}
+
+fn load_baseline(path: &Path) -> Result<BTreeMap<String, usize>, ToolError> {
+    if !path.is_file() {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        return Err(ToolError(format!("baseline missing: {}; create it with --update-baseline --allow-new", name)));
+    }
+    let text = fs::read_to_string(path).map_err(|e| ToolError(e.to_string()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| ToolError(e.to_string()))?;
+    let files = v.get("files").and_then(|x| x.as_object()).ok_or_else(|| ToolError("'files'".to_string()))?;
+    let mut out = BTreeMap::new();
+    for (k, val) in files {
+        let n = val.as_u64().ok_or_else(|| ToolError("invalid baseline count".into()))? as usize;
+        out.insert(k.clone(), n);
+    }
+    Ok(out)
+}
+
+fn py_json_escape(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) <= 0x7e => out.push(c),
+            c => {
+                let cp = c as u32;
+                if cp <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", cp));
+                } else {
+                    let v = cp - 0x10000;
+                    let hi = 0xd800 + (v >> 10);
+                    let lo = 0xdc00 + (v & 0x3ff);
+                    out.push_str(&format!("\\u{:04x}\\u{:04x}", hi, lo));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn write_baseline(path: &Path, counts: &BTreeMap<String, usize>) -> Result<(), ToolError> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| ToolError(e.to_string()))?; }
+    let mut s = String::new();
+    s.push_str("{\n  \"version\": 1,\n  \"files\": ");
+    if counts.is_empty() {
+        s.push_str("{}");
+    } else {
+        s.push_str("{\n");
+        let n = counts.len();
+        for (i, (k, v)) in counts.iter().enumerate() {
+            s.push_str(&format!("    \"{}\": {}", py_json_escape(k), v));
+            if i + 1 < n { s.push(','); }
+            s.push('\n');
+        }
+        s.push_str("  }");
+    }
+    s.push_str("\n}\n");
+    fs::write(path, s).map_err(|e| ToolError(e.to_string()))?;
+    Ok(())
+}
+
+fn update_baseline(root: &Path, allow_new: bool, baseline_path: &Path) -> Result<i32, ToolError> {
+    let candidates = discover(root)?;
+    if candidates.is_empty() {
+        return Err(ToolError("no test files were scanned; refusing to write the baseline".into()));
+    }
+    let found = scan_paths(root, &candidates)?;
+    let (counts, _) = tally(&found);
+    let current = if baseline_path.is_file() { load_baseline(baseline_path)? } else { BTreeMap::new() };
+    let raised: Vec<String> = counts.iter().filter(|(k, n)| **n > *current.get(*k).unwrap_or(&0)).map(|(k, _)| k.clone()).collect();
+    if !raised.is_empty() && !allow_new {
+        let shown: Vec<String> = raised.iter().take(10).cloned().collect();
+        eprintln!("ERROR refusing to raise or add baseline entries for: {}; fix the tests, or pass --allow-new to accept them", shown.join(", "));
+        return Ok(2);
+    }
+    write_baseline(baseline_path, &counts)?;
+    let total: usize = counts.values().sum();
+    println!("{}: baseline now {} findings in {} keys", CHECK, total, counts.len());
+    Ok(0)
+}
+
+struct Failure {
+    path: String,
+    message: String,
+    remedy: String,
+    line: Option<usize>,
+}
+
+fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path) -> Result<i32, ToolError> {
+    let scoped = paths.is_some();
+    let candidates: Vec<String> = if let Some(ps) = paths {
+        ps.iter().filter(|p| in_scope(p) && root.join(p).is_file()).cloned().collect()
+    } else {
+        discover(root)?
+    };
+    let found = scan_paths(root, &candidates)?;
+    let (counts, first) = tally(&found);
+    let baseline = load_baseline(baseline_path)?;
+    let mut failures: Vec<Failure> = Vec::new();
+    for (key, &count) in counts.iter() {
+        let allowed = *baseline.get(key).unwrap_or(&0);
+        if count > allowed {
+            let finding = &first[key];
+            let rule = key.rsplit("::").next().unwrap_or("");
+            failures.push(Failure {
+                path: finding.path.clone(),
+                message: format!("{}: {} test(s), baseline allows {}; first: {}", rule, count, allowed, finding.test),
+                remedy: hint_for(rule).to_string(),
+                line: Some(finding.line),
+            });
+        }
+    }
+    if !scoped {
+        for (key, &allowed) in baseline.iter() {
+            let actual = *counts.get(key).unwrap_or(&0);
+            if actual < allowed {
+                let (path, rule) = key.rsplit_once("::").unwrap_or((key.as_str(), ""));
+                failures.push(Failure {
+                    path: path.to_string(),
+                    message: format!("{}: findings fell from {} to {}", rule, allowed, actual),
+                    remedy: "lock the gain in: rerun with --update-baseline".into(),
+                    line: None,
+                });
+            }
+        }
+    }
+    let scanned = candidates.len();
+    if scanned == 0 && !scoped {
+        failures = vec![Failure {
+            path: ".".into(),
+            message: "scanned zero items; the check cannot prove anything".into(),
+            remedy: "check the scan root".into(),
+            line: None,
+        }];
+    }
+    for f in &failures {
+        let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
+        println!("FAIL {} - {} {}\nRemedy: {}", CHECK, location, f.message, f.remedy);
+    }
+    println!("{}: scanned {}, violations {}", CHECK, scanned, failures.len());
+    Ok(if failures.is_empty() { 0 } else { 1 })
+}
+
+fn json_findings(found: &[Finding]) -> String {
+    let rows: Vec<JsonFinding> = found.iter().map(|f| JsonFinding {
+        path: f.path.clone(), test: f.test.clone(), line: f.line, rule: f.rule.clone(), hint: f.hint.clone(), category: f.category.clone(),
+    }).collect();
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b" "));
+    rows.serialize(&mut ser).expect("json");
+    String::from_utf8(out).expect("utf8")
+}
+
+fn py_counts_json(by_rule: &BTreeMap<String, usize>) -> String {
+    let mut s = String::from("{");
+    for (i, (k, v)) in by_rule.iter().enumerate() {
+        if i > 0 { s.push_str(", "); }
+        s.push('"');
+        s.push_str(&py_json_escape(k));
+        s.push_str("\": ");
+        s.push_str(&v.to_string());
+    }
+    s.push('}');
+    s
+}
+
+fn report_mode_with_findings(candidates_len: usize, found: &[Finding], as_json: bool) -> i32 {
+    if as_json {
+        println!("{}", json_findings(found));
+        return 0;
+    }
+    let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
+    for f in found {
+        println!("{}:{} {} [{}] {}", f.path, f.line, f.test, f.rule, f.hint);
+        *by_rule.entry(f.rule.clone()).or_insert(0) += 1;
+    }
+    println!("{}: scanned {} files, {} findings {}", CHECK, candidates_len, found.len(), py_counts_json(&by_rule));
+    0
+}
+
+fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool) -> Result<i32, ToolError> {
+    let candidates: Vec<String> = if let Some(ps) = paths {
+        ps.iter().filter(|p| in_scope(p)).cloned().collect()
+    } else {
+        discover(root)?
+    };
+    let found = scan_paths(root, &candidates)?;
+    Ok(report_mode_with_findings(candidates.len(), &found, as_json))
+}
+
+fn run() -> i32 {
+    let args = parse_args();
+    if args.update_baseline && !args.files.is_empty() {
+        usage_error("--update-baseline performs a full scan; do not pass file arguments");
+    }
+    if !args.root.is_dir() {
+        usage_error("--root must be an existing directory");
+    }
+    let root = fs::canonicalize(&args.root).unwrap_or_else(|_| args.root.clone());
+    if Path::new(&args.baseline).is_absolute() {
+        // join semantics handle this
+    }
+    for path in &args.files {
+        let pp = Path::new(path);
+        if pp.is_absolute() {
+            usage_error("files must be repository-relative paths within --root");
+        }
+        let joined = normalize_lexical(&root.join(pp));
+        if !joined.starts_with(&root) {
+            usage_error("files must be repository-relative paths within --root");
+        }
+    }
+    let baseline_path = root.join(&args.baseline);
+    if args.model_endpoint.is_some() && (args.check || args.update_baseline) {
+        usage_error("--model-endpoint cannot be combined with --check or --update-baseline");
+    }
+    if args.dump_pairs && (args.check || args.update_baseline) {
+        usage_error("--dump-pairs cannot be combined with --check or --update-baseline");
+    }
+    if args.model_endpoint.is_some() && args.dump_pairs {
+        usage_error("--model-endpoint cannot be combined with --dump-pairs");
+    }
+    let result: Result<i32, ToolError> = if args.dump_pairs {
+        dump_mode(&root, args.repo_id.as_deref(), &args.files)
+    } else if args.update_baseline {
+        update_baseline(&root, args.allow_new, &baseline_path)
+    } else if !args.check {
+        if args.model_endpoint.is_some() {
+            run_report_with_model(&root, if args.files.is_empty() { None } else { Some(&args.files) }, args.json, args.model_endpoint.as_deref().unwrap(), args.model_threshold)
+        } else {
+            report_mode(&root, if args.files.is_empty() { None } else { Some(&args.files) }, args.json)
+        }
+    } else {
+        check_mode(&root, if args.files.is_empty() { None } else { Some(&args.files) }, &baseline_path)
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("ERROR {}", e);
+            2
+        }
+    }
+}
+
+fn default_repo_id(root: &Path) -> String {
+    root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn dump_mode(root: &Path, repo_id: Option<&str>, files: &[String]) -> Result<i32, ToolError> {
+    let rid = repo_id.map(|s| s.to_string()).unwrap_or_else(|| default_repo_id(root));
+    let records = dump::build_records(root, &rid)?;
+    let filter: Option<std::collections::HashSet<&str>> = if files.is_empty() { None } else { Some(files.iter().map(|s| s.as_str()).collect()) };
+    for r in &records {
+        if let Some(f) = &filter {
+            if !f.contains(r.file_path.as_str()) { continue; }
+        }
+        let line = serde_json::to_string(r).map_err(|e| ToolError(e.to_string()))?;
+        println!("{}", line);
+    }
+    Ok(0)
+}
+
+fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, url: &str, threshold: f64) -> Result<i32, ToolError> {
+    let candidates: Vec<String> = if let Some(ps) = paths {
+        ps.iter().filter(|p| in_scope(p)).cloned().collect()
+    } else {
+        discover(root)?
+    };
+    let mut found = scan_paths(root, &candidates)?;
+    let rid = default_repo_id(root);
+    let records = dump::build_records(root, &rid)?;
+    let eligible: Vec<dump::DumpRecord> = records.into_iter().filter(|r| {
+        r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule))
+    }).collect();
+    let mut span_by_test: HashMap<(String, String), usize> = HashMap::new();
+    for r in &eligible {
+        span_by_test.insert((r.file_path.clone(), r.test_id.clone()), r.span[0]);
+    }
+    let results = test_audit::model::evaluate(url, &eligible)?;
+    for r in results {
+        if r.defect_probability >= threshold {
+            let line = *span_by_test.get(&(r.file_path.clone(), r.test_id.clone())).unwrap_or(&1);
+            found.push(Finding {
+                path: r.file_path,
+                test: r.test_id,
+                line,
+                rule: "model-defect".into(),
+                hint: hint_for("model-defect").to_string(),
+                category: Some(r.category),
+            });
+        }
+    }
+    Ok(report_mode_with_findings(candidates.len(), &found, as_json))
+}
+
+fn main() -> ExitCode {
+    ExitCode::from(run() as u8)
+}
