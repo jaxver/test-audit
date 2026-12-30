@@ -868,13 +868,13 @@ class Scanner:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._modules: dict[str, PythonModule | None] = {}
-        self._summaries: dict[int, Summary] = {}
+        self._summaries: dict[ast.AST, Summary] = {}  # keyed by node: id() is reused once a tree is dropped
         self._tokens: dict[str, frozenset[str]] = {}
         self._resolve_cache: dict[tuple[str, str], str | None] = {}
         self._cs_index: dict[str, dict[str, list[tuple[str, str]]]] = {}
         self._cs_summaries: dict[tuple[str, str], Summary] = {}
         self._cs_texts: dict[str, str] = {}
-        self._boundary_reach: dict[int, bool] = {}
+        self._boundary_reach: dict[ast.AST, bool] = {}
         self._enum_cache: dict[tuple[str, str], dict[tuple[str, str], str]] = {}
         self._wrapper_cache: dict[tuple[str, str], tuple[str, str, str, tuple[str, ...]] | None] = {}
         self._repo_num_consts: dict[str, dict[str, int | float]] = {}
@@ -991,7 +991,7 @@ class Scanner:
         stack: tuple[int, ...] = (),
         fn_nodes: list[ast.AST] | None = None,
     ) -> Summary:
-        cached = self._summaries.get(id(fn)) if stack else None
+        cached = self._summaries.get(fn) if stack else None
         if cached is not None:
             return cached
         summary = Summary()
@@ -1041,7 +1041,7 @@ class Scanner:
             elif isinstance(node, ast.Call):
                 self._call(module, node, summary, patched, params, depth, stack + (id(fn),))
         if stack:
-            self._summaries[id(fn)] = summary
+            self._summaries[fn] = summary
         return summary
 
     def _decorator(self, decorator: ast.expr, summary: Summary) -> None:
@@ -1189,10 +1189,10 @@ class Scanner:
         return "unknown", path, None
 
     def _reaches_boundary(self, path: str, fn: ast.AST, depth: int) -> bool:
-        cached = self._boundary_reach.get(id(fn))
+        cached = self._boundary_reach.get(fn)
         if cached is not None:
             return cached
-        self._boundary_reach[id(fn)] = False
+        self._boundary_reach[fn] = False
         owner = self.module(path)
         found = False
         if owner is not None:
@@ -1206,7 +1206,7 @@ class Scanner:
                     if self._reaches_boundary(path, owner.functions[node.func.id], depth - 1):
                         found = True
                         break
-        self._boundary_reach[id(fn)] = found
+        self._boundary_reach[fn] = found
         return found
 
     def _is_boundary_call(self, owner: PythonModule, call: ast.Call) -> bool:

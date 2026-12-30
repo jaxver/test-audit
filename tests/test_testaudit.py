@@ -1789,3 +1789,21 @@ def test_python_getter_tautology_flags_keyword_echo_and_allows_computed_and_acce
             assert v.x == 1
     """)
     assert found == {"test_echoes_args": {"py-getter-tautology"}}
+
+
+def test_scan_of_many_files_matches_scanning_each_alone(tmp_path):
+    """Trees are dropped after each file; a cache keyed on id() then answers for another function."""
+    paths = []
+    for n in range(400):
+        check = "with pytest.raises(ValueError):\n        run()" if n % 2 else "assert run() == 1"
+        helper = f"def _check_{n}():\n    {check}\n" + "".join(f"def _pad_{k}():\n    pass\n" for k in range(n % 7))
+        body = f"import pytest\n\n{helper}\ndef test_rejects_input_{n}():\n    _check_{n}()\n"
+        paths.append(write(tmp_path, f"pkg/tests/test_many_{n}.py", body))
+
+    def keys(findings):
+        return {(f.path, f.test, f.rule) for f in findings}
+
+    alone = set()
+    for path in paths:
+        alone |= keys(Scanner(tmp_path).scan([path]))
+    assert keys(Scanner(tmp_path).scan(paths)) == alone
