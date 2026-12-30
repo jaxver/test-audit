@@ -88,14 +88,53 @@ def detect_vitest_repo(repo_dir: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def build_stryker_config(report_path: str, *, concurrency: int = 1) -> dict[str, Any]:
+def find_broken_symlinks(repo_dir: Path) -> list[str]:
+    """Return repo-relative POSIX paths of dangling symlinks (excluding node_modules/.git)."""
+    broken: list[str] = []
+    for root, dirs, files in os.walk(repo_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", ".stryker-tmp")]
+        for name in files + dirs:
+            p = Path(root) / name
+            if p.is_symlink() and not p.exists():
+                broken.append(str(p.relative_to(repo_dir)).replace("\\", "/"))
+    return sorted(set(broken))
+
+
+def build_stryker_config(
+    report_path: str,
+    *,
+    concurrency: int = 1,
+    vitest_config_file: str | None = None,
+    extra_ignores: list[str] | None = None,
+) -> dict[str, Any]:
+    vitest_cfg: dict[str, Any] = {"related": False}
+    if vitest_config_file:
+        vitest_cfg["configFile"] = vitest_config_file
+    ignores = [
+        ".augment",
+        ".claude",
+        ".cursor",
+        ".agents",
+        ".gemini",
+        ".github",
+        ".stryker-tmp",
+        "dist",
+        "build",
+        "coverage",
+    ]
+    for item in extra_ignores or []:
+        if item not in ignores:
+            ignores.append(item)
     return {
         "testRunner": "vitest",
+        "vitest": vitest_cfg,
         "coverageAnalysis": "perTest",
+        "disableBail": True,
         "reporters": ["json"],
         "jsonReporter": {"fileName": report_path},
         "concurrency": int(concurrency),
         "timeoutMS": 15000,
+        "ignorePatterns": ignores,
     }
 
 
@@ -331,7 +370,7 @@ def run_repo(
         check=True,
         timeout=300,
     )
-    records = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    records = [json.loads(line) for line in proc.stdout.split("\n") if line.strip()]
     ts_records = [r for r in records if r.get("language") == "typescript" and r.get("sut_file_path")]
     if guard is not None:
         ts_records = [
@@ -347,7 +386,12 @@ def run_repo(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
     errors: list[str] = []
+    broken_symlinks = find_broken_symlinks(repo_dir)
     for (sut_file, start, end), group in list(targets.items())[:limit]:
+        # Remove leftover sandbox dir so Vitest does not discover copied test files
+        stale_tmp = repo_dir / ".stryker-tmp"
+        if stale_tmp.exists():
+            shutil.rmtree(stale_tmp, ignore_errors=True)
         by_sel = {r["test_selector"]: r for r in group}
         with tempfile.TemporaryDirectory(prefix="tsmut_") as tmp:
             tmp_dir = Path(tmp)
@@ -355,8 +399,25 @@ def run_repo(
             cfg_path = tmp_dir / "stryker.config.json"
             report_arg = "/strykerout/stryker_report.json" if sandbox_docker else str(report_path)
             cfg_arg = "/strykerout/stryker.config.json" if sandbox_docker else str(cfg_path)
+            test_files = sorted({r["file_path"] for r in group if r.get("file_path")})
+            vitest_cfg_arg: str | None = None
+            if test_files:
+                vcfg_path = tmp_dir / "vitest.stryker.mjs"
+                vcfg_path.write_text(
+                    f"export default {{ test: {{ include: {json.dumps(test_files)}, globals: true }} }};\n",
+                    encoding="utf-8",
+                )
+                vitest_cfg_arg = "/strykerout/vitest.stryker.mjs" if sandbox_docker else str(vcfg_path)
             cfg_path.write_text(
-                json.dumps(build_stryker_config(report_arg, concurrency=concurrency), indent=2),
+                json.dumps(
+                    build_stryker_config(
+                        report_arg,
+                        concurrency=concurrency,
+                        vitest_config_file=vitest_cfg_arg,
+                        extra_ignores=broken_symlinks,
+                    ),
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
             span = [start, end] if start > 0 and end >= start else None
