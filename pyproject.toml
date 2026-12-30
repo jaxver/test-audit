@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "test-audit"
@@ -18,11 +18,8 @@ Issues = "https://github.com/jaxver/test-audit/issues"
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
-[project.scripts]
-test-audit = "testaudit:main"
-
-[tool.setuptools]
-py-modules = ["testaudit"]
+[tool.maturin]
+bindings = "bin"
 
 [tool.pytest.ini_options]
 pythonpath = [".", "tools"]

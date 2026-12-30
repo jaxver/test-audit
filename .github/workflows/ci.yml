@@ -39,3 +39,30 @@ jobs:
 
       - name: Run REUSE lint
         run: pipx run reuse lint
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Test
+        run: cargo test
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Conformance
+        run: sha256sum -c conformance/SHA256SUMS && python conformance/run.py -- "$PWD/target/release/test-audit"

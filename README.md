@@ -11,17 +11,24 @@ Python test files.
 
 ## Run from a checkout
 
-Requires Python 3.11 or later and Git for tracked-file discovery. No Python
-runtime dependencies.
+Build the Rust binary (Rust toolchain required; Git for tracked-file discovery):
 
 ```sh
-python /path/to/test-audit/testaudit.py --root /path/to/project
-python /path/to/test-audit/testaudit.py --root /path/to/project --json
+cargo build --release
+./target/release/test-audit --root /path/to/project
+./target/release/test-audit --root /path/to/project --json
 ```
 
-Or install locally with `pip install /path/to/test-audit` and use the
-`test-audit` command. The default root is the current directory. Paths after
-the flags can limit a scan to specific files relative to the root.
+Or build/install a wheel with `pip install .` (maturin, `bin` bindings) and use
+the `test-audit` command. The Python reference remains runnable with
+`python testaudit.py --root /path/to/project` (Python 3.11+, no runtime
+dependencies). The default root is the current directory. Paths after the
+flags limit a scan to specific files relative to the root.
+
+Additional modes: `--dump-pairs [--repo-id ID]` emits one JSONL record per
+Python/C# test; `--model-endpoint URL [--model-threshold P]` augments a report
+(including `--json`) with model findings. Conformance is checked with
+`python conformance/run.py -- "$PWD/target/release/test-audit"`.
 
 ## Rules
 
