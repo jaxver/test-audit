@@ -21,6 +21,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from sac_verdict import classify_sac
+
 DEFAULT_V3_ROOT = Path(os.environ.get("TEST_AUDIT_CORPUS_ROOT", "."))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
 DEFAULT_DOCKER_IMAGE = os.environ.get("TEST_AUDIT_DOCKER_IMAGE", "postgres:17")
@@ -245,6 +247,7 @@ def sandbox_run(
         "PATH": f"{venv}/bin:/usr/bin",
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "COVERAGE_CORE": "ctrace",
         "PYTHONPATH": ":".join(dedup_paths),
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@t",
@@ -334,16 +337,175 @@ def test_argv(
     ]
 
 
-def classify_outcome(proc: subprocess.CompletedProcess[str]) -> str:
-    text = proc.stdout + proc.stderr
-    if proc.returncode == 0:
+def _classify_raw(returncode: int, stdout: str, stderr: str) -> str:
+    text = stdout + stderr
+    if returncode == 0:
         return "survived"
-    if proc.returncode in (124, 137):
+    if returncode in (124, 137):
         return "caught-crash"
-    if proc.returncode != 1:
+    if returncode != 1:
         return "invalid"
     is_assert = any(mark in text for mark in ("AssertionError", "\nE   assert", "Failed: DID NOT"))
     return "caught-assert" if is_assert else "caught-crash"
+
+
+def classify_outcome(proc: subprocess.CompletedProcess[str]) -> str:
+    return _classify_raw(proc.returncode, proc.stdout, proc.stderr)
+
+
+_BATCH_DRIVER_SCRIPT = r"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+manifest = json.loads(pathlib.Path("/out/mutants.json").read_text(encoding="utf-8"))
+pytest_argv = manifest["pytest_argv"]
+timeout_sec = int(manifest["timeout_sec"])
+work = pathlib.Path(manifest["work_dir"])
+
+def unlink_pyc(target: pathlib.Path) -> None:
+    cache_dir = target.parent / "__pycache__"
+    if not cache_dir.is_dir():
+        return
+    stem = target.stem
+    for pyc in cache_dir.glob(f"{stem}.*.pyc"):
+        try:
+            pyc.unlink()
+        except OSError:
+            pass
+
+def run_once():
+    try:
+        p = subprocess.run(pytest_argv, capture_output=True, text=True, errors="replace", timeout=timeout_sec)
+        return p.returncode, p.stdout[-4000:], p.stderr[-2000:], False
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout", True
+
+reprint_failed = []
+results = []
+for f_entry in manifest["files"]:
+    rel = f_entry["file"]
+    target = work / rel
+    orig = target.read_bytes()
+    reprint_path = pathlib.Path(f_entry["reprint_path"])
+    try:
+        target.write_bytes(reprint_path.read_bytes())
+        unlink_pyc(target)
+        rc, out, err, to = run_once()
+        if rc != 0 or to:
+            reprint_failed.append(rel)
+            continue
+        for m in f_entry["mutants"]:
+            m_path = pathlib.Path(m["src_path"])
+            try:
+                target.write_bytes(m_path.read_bytes())
+                unlink_pyc(target)
+                mrc, mout, merr, mto = run_once()
+                results.append({"id": m["id"], "rc": mrc, "stdout": mout, "stderr": merr, "timeout": mto})
+            finally:
+                target.write_bytes(orig)
+                unlink_pyc(target)
+    finally:
+        target.write_bytes(orig)
+        unlink_pyc(target)
+
+pathlib.Path("/out/results.json").write_text(
+    json.dumps({"reprint_failed": reprint_failed, "results": results}),
+    encoding="utf-8",
+)
+"""
+
+
+def run_batch_mutants(
+    repo: str,
+    file_path: str,
+    test_id: str,
+    work: Path,
+    venv: Path,
+    out: Path,
+    file_batches: list[dict[str, Any]],
+    *,
+    timeout_sec: int = 90,
+    repo_subdirs: dict[str, str] | None = None,
+    extra_ro_mounts: dict[str, list[str]] | None = None,
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
+) -> tuple[dict[int, str], set[str]]:
+    """Run all mutants (plus per-file reprint controls) inside ONE offline Docker container.
+
+    Returns ({mutant_id: outcome}, reprint_failed_files).
+    """
+    python_bin = str(venv / "bin/python")
+    driver_path = out / "_batch_driver.py"
+    driver_path.write_text(_BATCH_DRIVER_SCRIPT, encoding="utf-8")
+
+    backups: dict[Path, bytes] = {}
+    manifest_files: list[dict[str, Any]] = []
+    total_runs = 0
+    for fidx, fb in enumerate(file_batches):
+        rel = fb["file"]
+        target = work / rel
+        backups[target] = target.read_bytes()
+        rep_path = out / f"rep_{fidx}.py"
+        rep_path.write_text(fb["reprint_src"], encoding="utf-8")
+        m_entries = []
+        for m in fb["mutants"]:
+            mp = out / f"mut_{m['id']}.py"
+            mp.write_text(m["source"], encoding="utf-8")
+            m_entries.append({"id": m["id"], "src_path": f"/out/mut_{m['id']}.py"})
+            total_runs += 1
+        total_runs += 1  # reprint control
+        manifest_files.append({
+            "file": rel,
+            "reprint_path": f"/out/rep_{fidx}.py",
+            "mutants": m_entries,
+        })
+
+    manifest = {
+        "work_dir": str(work),
+        "timeout_sec": timeout_sec,
+        "pytest_argv": test_argv(repo, file_path, test_id, python_bin, repo_subdirs=repo_subdirs),
+        "files": manifest_files,
+    }
+    (out / "mutants.json").write_text(json.dumps(manifest), encoding="utf-8")
+    batch_timeout = min(1200, max(timeout_sec + 30, timeout_sec * max(1, total_runs) + 60))
+
+    try:
+        sandbox_run(
+            repo,
+            file_path,
+            [python_bin, "/out/_batch_driver.py"],
+            out,
+            work,
+            venv,
+            timeout_sec=batch_timeout,
+            repo_subdirs=repo_subdirs,
+            extra_ro_mounts=extra_ro_mounts,
+            docker_image=docker_image,
+        )
+    finally:
+        for target, orig in backups.items():
+            try:
+                target.write_bytes(orig)
+            except OSError:
+                pass
+
+    res_path = out / "results.json"
+    if not res_path.is_file():
+        return {}, {fb["file"] for fb in file_batches}
+    data = json.loads(res_path.read_text(encoding="utf-8"))
+    outcomes: dict[int, str] = {}
+    for item in data.get("results") or []:
+        if item.get("timeout"):
+            outcomes[int(item["id"])] = "caught-crash"
+        else:
+            outcomes[int(item["id"])] = _classify_raw(
+                int(item.get("rc", 2)),
+                str(item.get("stdout", "")),
+                str(item.get("stderr", "")),
+            )
+    return outcomes, set(data.get("reprint_failed") or [])
 
 
 def has_mock_evidence(rec: dict[str, Any] | None) -> bool:
@@ -392,10 +554,16 @@ def classify_case_verdict(
     total_kills = caught_assert + caught_crash
     survived = sum(m["outcome"] == "survived" for m in valid)
 
+    vb_survived = sum(m["outcome"] == "survived" for m in vb)
     vb_kills = sum(m["outcome"] in ("caught-assert", "caught-crash") for m in vb)
     vb_assert_kills = sum(m["outcome"] == "caught-assert" for m in vb)
     ret_survived = sum(m["outcome"] == "survived" for m in ret_m)
     del_kills = sum(m["outcome"] in ("caught-assert", "caught-crash") for m in del_m)
+    surviving_diffs = [
+        {"file": m.get("file"), "line": m.get("line"), "op": m.get("op"), "before": m.get("before"), "after": m.get("after")}
+        for m in vb
+        if m["outcome"] == "survived"
+    ][:4]
 
     stats: dict[str, Any] = {
         "valid": len(valid),
@@ -414,6 +582,10 @@ def classify_case_verdict(
         "del_kills": del_kills,
         "kill_rate": round(total_kills / len(valid), 4) if valid else None,
         "strict_ok": len(vb) >= 1 and vb_assert_kills == len(vb),
+        "S": vb_survived,
+        "A": vb_assert_kills,
+        "C": caught_crash + sum(m["outcome"] == "caught-assert" for m in del_m),
+        "surviving_diffs": surviving_diffs,
     }
 
     if summary.get("mock_bypass"):
@@ -428,27 +600,20 @@ def classify_case_verdict(
     if total_kills == 0 and (stats["invalid"] >= 5 or stats["invalid"] > stats["valid"]):
         return None, f"high_invalid_mutant_rate_inv={stats['invalid']}_valid={stats['valid']}", stats
 
-    # Vacuous zero-kill: require value/branch or return mutants so deletion-only hooks skip
-    if total_kills == 0 and (len(vb) >= MIN_ZERO_KILL_MUTANTS or len(ret_m) >= 1):
-        return "DEFECT", "VACUOUS_ZERO_KILL", stats
-
-    # 0 value/branch kills: guard against boundary-equivalence when deletion mutants died
-    if len(vb) >= MIN_VB_MUTANTS and vb_kills == 0:
-        if total_kills == 0 or ret_survived >= 1 or len(vb) >= MIN_BOUNDARY_EQ_VB:
-            return "DEFECT", f"0_of_{len(vb)}_value_branch_caught", stats
-        return None, f"ambiguous_boundary_equivalence_vb=0/{len(vb)}_del_kills={del_kills}", stats
-
-    if len(vb) >= 1:
-        if len(vb) <= 2 and vb_kills == len(vb):
-            return "OK", f"{vb_kills}_of_{len(vb)}_value_branch_caught", stats
-        if len(vb) >= MIN_VB_MUTANTS and vb_kills >= 2 and (vb_kills / len(vb)) >= 0.5:
-            return "OK", f"{vb_kills}_of_{len(vb)}_value_branch_caught", stats
-        if vb_kills >= 1:
-            return None, f"ambiguous_partial_kill_vb={vb_kills}/{len(vb)}", stats
-
-    if total_kills > 0:
-        return None, f"ambiguous_partial_kill_total={total_kills}/{len(valid)}_vb={vb_kills}/{len(vb)}", stats
-    return None, f"indeterminate_valid={len(valid)}_vb={len(vb)}", stats
+    label, reason, sac_stats = classify_sac(
+        s=vb_survived,
+        a=vb_assert_kills,
+        c=stats["C"],
+        invalid=stats["invalid"],
+        valid_behavioral=len(vb),
+        ret_valid=len(ret_m),
+        ret_survived=ret_survived,
+        surviving_diffs=surviving_diffs,
+        rec=rec,
+        test_selector=str((rec or {}).get("test_selector") or summary.get("case") or ""),
+    )
+    stats.update({"assert_kill_rate": sac_stats.get("assert_kill_rate"), "valid_behavioral": len(vb)})
+    return label, reason, stats
 
 
 def run_baseline(
@@ -540,6 +705,7 @@ def run_case(
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     venv_override: Path | None = None,
     work_dir_override: Path | None = None,
+    batch_mode: bool = True,
 ) -> dict[str, Any]:
     """Run baseline coverage + deterministic AST mutation probe for a single test record."""
     avail = mem_available_gib()
@@ -632,10 +798,7 @@ def run_case(
         rng = random.Random(f"{repo}::{selector}")
         unreadable: dict[str, bool] = {}
 
-        for stage, pool in (("sut", sut_hit), ("other", rest)):
-            ran = [m for m in summary["mutants"] if m["outcome"] != "invalid"]
-            if stage == "other" and len(ran) >= MIN_MUTANTS and any(m["outcome"] != "survived" for m in ran):
-                break
+        def _prepare_stage_batches(stage: str, pool: dict[str, set[int]], start_id: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
             trees: dict[str, ast.AST] = {}
             for f in sorted(pool):
                 try:
@@ -643,20 +806,128 @@ def run_case(
                 except SyntaxError:
                     continue
             every = [(f, *c) for f, tree in trees.items() for c in candidates(tree, pool[f])]
-            # Prioritize value/branch operators over delete-statement so budget discriminates assertions
             vb_cands = [c for c in every if c[2] in VALUE_BRANCH_OPS]
             del_cands = [c for c in every if c[2] not in VALUE_BRANCH_OPS]
             picked = rng.sample(vb_cands, min(stage_cap, len(vb_cands)))
             if len(picked) < stage_cap and del_cands:
                 picked.extend(rng.sample(del_cands, min(stage_cap - len(picked), len(del_cands))))
+
+            by_file: dict[str, list[dict[str, Any]]] = {}
+            metas: list[dict[str, Any]] = []
+            mid = start_id
             for f, idx, op, line in picked:
-                target = work / f
-                original = target.read_bytes()
                 try:
-                    if f not in unreadable:
-                        target.write_text(ast.unparse(trees[f]), encoding="utf-8")
+                    source, before, after = apply_mutant(trees[f], idx, op)
+                except Exception:
+                    metas.append({
+                        "id": mid,
+                        "stage": stage,
+                        "file": f,
+                        "line": line,
+                        "op": op,
+                        "before": "",
+                        "after": "",
+                        "outcome": "invalid",
+                    })
+                    mid += 1
+                    continue
+                meta = {
+                    "id": mid,
+                    "stage": stage,
+                    "file": f,
+                    "line": line,
+                    "op": op,
+                    "before": before,
+                    "after": after,
+                    "source": source,
+                }
+                by_file.setdefault(f, []).append(meta)
+                metas.append(meta)
+                mid += 1
+
+            batches = [
+                {"file": f, "reprint_src": ast.unparse(trees[f]), "mutants": ms}
+                for f, ms in by_file.items()
+            ]
+            return batches, metas, mid
+
+        next_id = 0
+        for stage, pool in (("sut", sut_hit), ("other", rest)):
+            ran = [m for m in summary["mutants"] if m["outcome"] != "invalid"]
+            if stage == "other" and len(ran) >= MIN_MUTANTS and any(m["outcome"] != "survived" for m in ran):
+                break
+            batches, metas, next_id = _prepare_stage_batches(stage, pool, next_id)
+            if not metas:
+                continue
+
+            if batch_mode and batches:
+                batch_out = out / f"batch_{stage}"
+                batch_out.mkdir(parents=True, exist_ok=True)
+                try:
+                    outcomes_map, bad_files = run_batch_mutants(
+                        repo,
+                        file_path,
+                        test_id,
+                        work,
+                        venv,
+                        batch_out,
+                        batches,
+                        timeout_sec=timeout_sec,
+                        repo_subdirs=repo_subdirs,
+                        extra_ro_mounts=extra_ro_mounts,
+                        docker_image=docker_image,
+                    )
+                except subprocess.TimeoutExpired:
+                    outcomes_map, bad_files = {}, set()
+                for bf in bad_files:
+                    unreadable[bf] = True
+                for meta in metas:
+                    if "outcome" in meta:
+                        summary["mutants"].append({k: v for k, v in meta.items() if k not in ("id", "source")})
+                        continue
+                    if meta["file"] in bad_files:
+                        continue
+                    res = outcomes_map.get(meta["id"], "invalid")
+                    summary["mutants"].append({
+                        "stage": meta["stage"],
+                        "file": meta["file"],
+                        "line": meta["line"],
+                        "op": meta["op"],
+                        "before": meta["before"],
+                        "after": meta["after"],
+                        "outcome": res,
+                    })
+            else:
+                for meta in metas:
+                    if "outcome" in meta:
+                        summary["mutants"].append({k: v for k, v in meta.items() if k not in ("id", "source")})
+                        continue
+                    f = meta["file"]
+                    target = work / f
+                    original = target.read_bytes()
+                    try:
+                        if f not in unreadable:
+                            rep_src = next(b["reprint_src"] for b in batches if b["file"] == f)
+                            target.write_text(rep_src, encoding="utf-8")
+                            clean_pycache(work)
+                            ctrl = sandbox_run(
+                                repo,
+                                file_path,
+                                test_argv(repo, file_path, test_id, python_bin, repo_subdirs=repo_subdirs),
+                                out,
+                                work,
+                                venv,
+                                timeout_sec=timeout_sec,
+                                repo_subdirs=repo_subdirs,
+                                extra_ro_mounts=extra_ro_mounts,
+                                docker_image=docker_image,
+                            )
+                            unreadable[f] = classify_outcome(ctrl) != "survived"
+                        if unreadable[f]:
+                            continue
+                        target.write_text(meta["source"], encoding="utf-8")
                         clean_pycache(work)
-                        ctrl = sandbox_run(
+                        proc = sandbox_run(
                             repo,
                             file_path,
                             test_argv(repo, file_path, test_id, python_bin, repo_subdirs=repo_subdirs),
@@ -668,45 +939,21 @@ def run_case(
                             extra_ro_mounts=extra_ro_mounts,
                             docker_image=docker_image,
                         )
-                        unreadable[f] = classify_outcome(ctrl) != "survived"
-                    if unreadable[f]:
-                        continue
-                    source, before, after = apply_mutant(trees[f], idx, op)
-                    target.write_text(source, encoding="utf-8")
-                    clean_pycache(work)
-                    proc = sandbox_run(
-                        repo,
-                        file_path,
-                        test_argv(repo, file_path, test_id, python_bin, repo_subdirs=repo_subdirs),
-                        out,
-                        work,
-                        venv,
-                        timeout_sec=timeout_sec,
-                        repo_subdirs=repo_subdirs,
-                        extra_ro_mounts=extra_ro_mounts,
-                        docker_image=docker_image,
-                    )
-                    result = classify_outcome(proc)
-                except subprocess.TimeoutExpired:
-                    result = "caught-crash"
-                    before = ""
-                    after = ""
-                except Exception:
-                    result = "invalid"
-                    before = ""
-                    after = ""
-                finally:
-                    target.write_bytes(original)
-                summary["mutants"].append(
-                    {
-                        "stage": stage,
+                        result = classify_outcome(proc)
+                    except subprocess.TimeoutExpired:
+                        result = "caught-crash"
+                    except Exception:
+                        result = "invalid"
+                    finally:
+                        target.write_bytes(original)
+                    summary["mutants"].append({
+                        "stage": meta["stage"],
                         "file": f,
-                        "line": line,
-                        "op": op,
-                        "before": before,
-                        "after": after,
+                        "line": meta["line"],
+                        "op": meta["op"],
+                        "before": meta["before"],
+                        "after": meta["after"],
                         "outcome": result,
-                    }
-                )
+                    })
         summary["reprint_failed"] = sorted(f for f, bad in unreadable.items() if bad)
         return summary

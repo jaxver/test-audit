@@ -29,6 +29,13 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from holdout_guard import HoldoutGuard  # noqa: E402
+from rust_schemata import SchemataOutcome, build_rust_env, run_schemata_for_test  # noqa: E402
+from sac_verdict import classify_sac, taint_suspicion_score  # noqa: E402
+
+RUST_ASSERT_LOG_RE = re.compile(
+    r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches)",
+    re.IGNORECASE,
+)
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/testaudit-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
@@ -85,24 +92,9 @@ def _recent_git_files(repo_dir: Path, n_commits: int = 15) -> set[str]:
 
 
 def suspicion_score(rec: dict[str, Any], recent_files: set[str]) -> float:
-    ss = rec.get("static_signals") or {}
-    score = 0.0
-    if ss.get("cannot_fail"):
-        score += 4.0
-    mocks = int(ss.get("mock_setups", 0))
-    if mocks >= 1 or has_rust_mocks(rec):
-        score += 3.0 * min(max(mocks, 1), 4)
-    asserts = int(ss.get("assertions", 0))
-    if asserts == 0:
-        score += 2.5
-    elif asserts == 1:
-        score += 1.5
+    score = taint_suspicion_score(rec, recent_files)
     if RUST_WEAK_MATCHER_RE.search(rec.get("test_code_normalized", "")):
         score += 1.5
-    fp = str(rec.get("file_path") or "").replace("\\", "/")
-    sp = str(rec.get("sut_file_path") or "").replace("\\", "/")
-    if fp in recent_files or sp in recent_files:
-        score += 2.0
     return score
 
 
@@ -141,7 +133,7 @@ def _run_cmd(
     extra_mounts: list[tuple[Path, str, bool]] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if not sandbox_docker:
-        env = {**os.environ, "CARGO_BUILD_JOBS": str(build_jobs)}
+        env = build_rust_env(build_jobs)
         return subprocess.run(argv, cwd=repo_dir, env=env, capture_output=True, text=True, check=False, timeout=timeout_sec)
 
     cargo_home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
@@ -196,6 +188,10 @@ def _run_cmd(
         "RUSTUP_HOME=/opt/rustup",
         "-e",
         "CARGO_NET_OFFLINE=true",
+        "-e",
+        "CARGO_INCREMENTAL=1",
+        "-e",
+        "RUSTFLAGS=-C debuginfo=0",
         "-e",
         f"CARGO_BUILD_JOBS={build_jobs}",
         "-e",
@@ -329,19 +325,41 @@ def build_cargo_mutants_cmd(
     return cmd
 
 
+def _classify_rust_kill(item: dict[str, Any], outcomes_dir: Path, is_del: bool) -> str:
+    if is_del or item.get("summary") == "Timeout":
+        return "C"
+    log_rel = item.get("log_path")
+    if isinstance(log_rel, str) and log_rel:
+        for base in (outcomes_dir, outcomes_dir.parent):
+            lp = base / log_rel
+            if lp.is_file():
+                try:
+                    txt = lp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    break
+                if RUST_ASSERT_LOG_RE.search(txt):
+                    return "A"
+                return "C"
+    # Fallback if log_path absent
+    return "A"
+
+
 def parse_outcomes(
     outcomes_path: Path,
     covered_lines: dict[str, set[int]] | None,
     rec: dict[str, Any] | None = None,
 ) -> tuple[str | None, str, dict[str, Any]]:
-    """Classify cargo-mutants outcomes with mandatory covered-line filtering & aligned rubric."""
+    """Classify cargo-mutants outcomes with mandatory covered-line filtering & (S, A, C) rubric."""
     if covered_lines is None:
-        return None, "llvm_cov_failed", {"valid": 0, "caught": 0, "missed": 0, "timeout": 0, "filtered_uncovered": 0}
+        return None, "llvm_cov_failed", {"valid": 0, "caught": 0, "missed": 0, "timeout": 0, "filtered_uncovered": 0, "S": 0, "A": 0, "C": 0}
 
     data = json.loads(outcomes_path.read_text(encoding="utf-8"))
     outcomes = data.get("outcomes") or []
     caught = missed = timeout = unviable = filtered_out = 0
     vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = 0
+    s_cnt = a_cnt = c_cnt = 0
+    surviving_diffs: list[dict[str, Any]] = []
+    outcomes_dir = outcomes_path.parent
     for item in outcomes:
         scenario = item.get("scenario")
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
@@ -374,10 +392,19 @@ def parse_outcomes(
             del_valid += 1
             if killed:
                 del_kills += 1
+                c_cnt += 1
         else:
             vb_valid += 1
             if killed:
                 vb_kills += 1
+                if _classify_rust_kill(item, outcomes_dir, False) == "A":
+                    a_cnt += 1
+                else:
+                    c_cnt += 1
+            else:
+                s_cnt += 1
+                if len(surviving_diffs) < 4:
+                    surviving_diffs.append({"file": mfile, "line": line, "genre": genre, "replacement": repl[:120]})
         if is_ret:
             ret_valid += 1
             if not killed:
@@ -385,7 +412,7 @@ def parse_outcomes(
 
     valid = caught + missed + timeout
     total_kills = caught + timeout
-    stats = {
+    stats: dict[str, Any] = {
         "valid": valid,
         "caught": caught,
         "missed": missed,
@@ -400,30 +427,127 @@ def parse_outcomes(
         "unviable": unviable,
         "filtered_uncovered": filtered_out,
         "kill_rate": round(total_kills / valid, 4) if valid else None,
+        "S": s_cnt,
+        "A": a_cnt,
+        "C": c_cnt,
     }
 
     if valid == 0 and filtered_out > 0:
         if has_rust_mocks(rec):
             return "DEFECT", "MOCK_BYPASS_DEFECT", stats
         return None, "sut_unreached_no_mocks", stats
-    # Vacuous zero-kill floor (require value/branch or return mutants so deletion-only rows skip)
-    if total_kills == 0 and (vb_valid >= MIN_ZERO_KILL_MUTANTS or ret_valid >= 1):
-        return "DEFECT", "VACUOUS_ZERO_KILL", stats
-    # 0 value/branch kills with boundary-equivalence guard when deletion mutants died
-    if vb_valid >= MIN_VB_MUTANTS and vb_kills == 0:
-        if total_kills == 0 or ret_survived >= 1 or vb_valid >= MIN_BOUNDARY_EQ_VB:
-            return "DEFECT", f"0_of_{vb_valid}_covered_value_branch_caught", stats
-        return None, f"ambiguous_boundary_equivalence_vb=0/{vb_valid}_del_kills={del_kills}", stats
-    if vb_valid >= 1:
-        if vb_valid <= 2 and vb_kills == vb_valid:
-            return "OK", f"{vb_kills}_of_{vb_valid}_covered_mutants_caught", stats
-        if vb_valid >= MIN_VB_MUTANTS and vb_kills >= 2 and (vb_kills / vb_valid) >= 0.5:
-            return "OK", f"{vb_kills}_of_{vb_valid}_covered_mutants_caught", stats
-        if vb_kills >= 1:
-            return None, f"ambiguous_partial_kill={vb_kills}/{vb_valid}", stats
-    if total_kills >= 1:
-        return None, f"ambiguous_partial_kill_total={total_kills}/{valid}", stats
-    return None, f"indeterminate_valid={valid}_kills={total_kills}", stats
+    label, reason, sac_stats = classify_sac(
+        s=s_cnt,
+        a=a_cnt,
+        c=c_cnt,
+        invalid=unviable,
+        valid_behavioral=vb_valid,
+        ret_valid=ret_valid,
+        ret_survived=ret_survived,
+        surviving_diffs=surviving_diffs,
+        rec=rec,
+        test_selector=str((rec or {}).get("test_selector") or ""),
+    )
+    stats["assert_kill_rate"] = sac_stats["assert_kill_rate"]
+    stats["surviving_diffs"] = sac_stats["surviving_diffs"]
+    return label, reason, stats
+
+
+def parse_schemata_outcomes(
+    schemata_outcomes: list[SchemataOutcome],
+    filtered_out: int,
+    rec: dict[str, Any] | None = None,
+) -> tuple[str | None, str, dict[str, Any]]:
+    """Classify single-compile schemata outcomes using the shared (S, A, C) rubric."""
+    caught = missed = timeout = unviable = 0
+    vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = 0
+    s_cnt = a_cnt = c_cnt = 0
+    surviving_diffs: list[dict[str, Any]] = []
+    for item in schemata_outcomes:
+        m = item.mutant
+        mfile = str(m.get("file", "")).replace("\\", "/")
+        line = ((m.get("span") or {}).get("start") or {}).get("line")
+        summ = item.summary
+        if summ == "Unviable":
+            unviable += 1
+            continue
+        if summ not in ("CaughtMutant", "MissedMutant", "Timeout"):
+            continue
+        killed = summ in ("CaughtMutant", "Timeout")
+        if summ == "CaughtMutant":
+            caught += 1
+        elif summ == "MissedMutant":
+            missed += 1
+        elif summ == "Timeout":
+            timeout += 1
+
+        genre = str(m.get("genre") or "")
+        repl = str(m.get("replacement") or "").strip()
+        is_del = genre == "FnValue" and repl == "()"
+        is_ret = genre == "FnValue" and repl != "()"
+        if is_del:
+            del_valid += 1
+            if killed:
+                del_kills += 1
+                c_cnt += 1
+        else:
+            vb_valid += 1
+            if killed:
+                vb_kills += 1
+                if item.kill_kind == "A":
+                    a_cnt += 1
+                else:
+                    c_cnt += 1
+            else:
+                s_cnt += 1
+                if len(surviving_diffs) < 4:
+                    surviving_diffs.append({"file": mfile, "line": line, "genre": genre, "replacement": repl[:120]})
+        if is_ret:
+            ret_valid += 1
+            if not killed:
+                ret_survived += 1
+
+    valid = caught + missed + timeout
+    total_kills = caught + timeout
+    stats: dict[str, Any] = {
+        "valid": valid,
+        "caught": caught,
+        "missed": missed,
+        "timeout": timeout,
+        "total_kills": total_kills,
+        "vb_valid": vb_valid,
+        "vb_kills": vb_kills,
+        "ret_valid": ret_valid,
+        "ret_survived": ret_survived,
+        "del_valid": del_valid,
+        "del_kills": del_kills,
+        "unviable": unviable,
+        "filtered_uncovered": filtered_out,
+        "kill_rate": round(total_kills / valid, 4) if valid else None,
+        "S": s_cnt,
+        "A": a_cnt,
+        "C": c_cnt,
+        "engine": "schemata",
+    }
+    if valid == 0 and filtered_out > 0:
+        if has_rust_mocks(rec):
+            return "DEFECT", "MOCK_BYPASS_DEFECT", stats
+        return None, "sut_unreached_no_mocks", stats
+    label, reason, sac_stats = classify_sac(
+        s=s_cnt,
+        a=a_cnt,
+        c=c_cnt,
+        invalid=unviable,
+        valid_behavioral=vb_valid,
+        ret_valid=ret_valid,
+        ret_survived=ret_survived,
+        surviving_diffs=surviving_diffs,
+        rec=rec,
+        test_selector=str((rec or {}).get("test_selector") or ""),
+    )
+    stats["assert_kill_rate"] = sac_stats["assert_kill_rate"]
+    stats["surviving_diffs"] = sac_stats["surviving_diffs"]
+    return label, reason, stats
 
 
 def _load_aidev_holdout(path: Path | None) -> set[str]:
@@ -444,6 +568,7 @@ def run_repo(
     limit: int = 20,
     sandbox_docker: bool = False,
     in_place: bool = False,
+    use_schemata: bool = True,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
@@ -556,47 +681,83 @@ def run_repo(
                 _record_skip(rec["test_selector"], "sut_unreached_no_mocks")
             continue
 
-        with tempfile.TemporaryDirectory(prefix="rsmut_") as tmp:
-            mut_out = Path(tmp) / "mutants.out"
-            out_arg = "/mutout/mutants.out" if sandbox_docker else str(mut_out)
-            cmd = build_cargo_mutants_cmd(
-                sut_file,
-                fn_sym,
-                rec["test_selector"],
-                out_arg,
-                jobs=jobs,
-                list_only=False,
-                in_place=in_place,
+        label: str | None = None
+        reason = ""
+        stats: dict[str, Any] = {}
+        used_schemata = False
+        if use_schemata:
+            list_cmd = build_cargo_mutants_cmd(
+                sut_file, fn_sym, rec["test_selector"], "/tmp", jobs=1, list_only=True
             )
-            mounts = [(Path(tmp), "/mutout", False)] if sandbox_docker else None
-            _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=900, sandbox_docker=sandbox_docker, docker_image=docker_image, extra_mounts=mounts)
-            outcomes_json = mut_out / "outcomes.json"
-            if not outcomes_json.is_file():
-                alt = mut_out / "mutants.out" / "outcomes.json"
-                if alt.is_file():
-                    outcomes_json = alt
-                else:
-                    _record_skip(rec["test_selector"], "no_outcomes_json")
-                    continue
-            label, reason, stats = parse_outcomes(outcomes_json, covered_lines=covered, rec=rec)
-            stats["covered_sut_lines"] = len(sut_cov_lines)
-            if label is not None:
-                row = {
-                    "repo_id": repo_id,
-                    "test_selector": rec["test_selector"],
-                    "language": "rust",
-                    "label": label,
-                    "verdict_reason": reason,
-                    "selection_slice": slice_name,
-                    "stats": stats,
-                    "record": rec,
-                }
-                with open(out_path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row) + "\n")
-                    fh.flush()
-                results.append(row)
-            else:
-                _record_skip(rec["test_selector"], reason, stats)
+            lp = _run_cmd(list_cmd, repo_dir, build_jobs=build_jobs, timeout_sec=180, sandbox_docker=sandbox_docker, docker_image=docker_image)
+            listed: list[dict[str, Any]] = []
+            if lp.returncode == 0 and lp.stdout.strip():
+                try:
+                    parsed_list = json.loads(lp.stdout)
+                    if isinstance(parsed_list, list):
+                        listed = parsed_list
+                except json.JSONDecodeError:
+                    listed = []
+            if listed:
+                ok_sch, sch_outcomes, filt_cnt, _note = run_schemata_for_test(
+                    repo_dir,
+                    sut_file,
+                    rec["test_selector"],
+                    covered,
+                    listed,
+                    build_jobs=build_jobs,
+                    sandbox_docker=sandbox_docker,
+                    docker_image=docker_image,
+                )
+                if ok_sch:
+                    used_schemata = True
+                    label, reason, stats = parse_schemata_outcomes(sch_outcomes, filt_cnt, rec=rec)
+                    stats["covered_sut_lines"] = len(sut_cov_lines)
+
+        if not used_schemata:
+            with tempfile.TemporaryDirectory(prefix="rsmut_") as tmp:
+                mut_out = Path(tmp) / "mutants.out"
+                out_arg = "/mutout/mutants.out" if sandbox_docker else str(mut_out)
+                cmd = build_cargo_mutants_cmd(
+                    sut_file,
+                    fn_sym,
+                    rec["test_selector"],
+                    out_arg,
+                    jobs=jobs,
+                    list_only=False,
+                    in_place=in_place,
+                )
+                mounts = [(Path(tmp), "/mutout", False)] if sandbox_docker else None
+                _run_cmd(cmd, repo_dir, build_jobs=build_jobs, timeout_sec=900, sandbox_docker=sandbox_docker, docker_image=docker_image, extra_mounts=mounts)
+                outcomes_json = mut_out / "outcomes.json"
+                if not outcomes_json.is_file():
+                    alt = mut_out / "mutants.out" / "outcomes.json"
+                    if alt.is_file():
+                        outcomes_json = alt
+                    else:
+                        _record_skip(rec["test_selector"], "no_outcomes_json")
+                        continue
+                label, reason, stats = parse_outcomes(outcomes_json, covered_lines=covered, rec=rec)
+                stats["covered_sut_lines"] = len(sut_cov_lines)
+                stats["engine"] = "cargo-mutants"
+
+        if label is not None:
+            row = {
+                "repo_id": repo_id,
+                "test_selector": rec["test_selector"],
+                "language": "rust",
+                "label": label,
+                "verdict_reason": reason,
+                "selection_slice": slice_name,
+                "stats": stats,
+                "record": rec,
+            }
+            with open(out_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+                fh.flush()
+            results.append(row)
+        else:
+            _record_skip(rec["test_selector"], reason, stats)
 
     return {
         "repo_id": repo_id,
@@ -620,6 +781,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--list-only", action="store_true")
     parser.add_argument("--in-place", action="store_true", help="Mutate scratch clone in-place to reuse target/")
+    parser.add_argument("--no-schemata", action="store_true", help="Disable single-compile schemata and use cargo-mutants directly")
     parser.add_argument("--sandbox-docker", action="store_true")
     parser.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE)
     parser.add_argument("--aidev-holdout", type=Path, default=None)
@@ -647,6 +809,7 @@ def main() -> None:
         limit=args.limit,
         sandbox_docker=args.sandbox_docker,
         in_place=args.in_place,
+        use_schemata=not args.no_schemata,
         docker_image=args.docker_image,
         aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,

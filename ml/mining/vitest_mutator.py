@@ -31,6 +31,16 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from holdout_guard import HoldoutGuard  # noqa: E402
+from sac_verdict import classify_sac, taint_suspicion_score  # noqa: E402
+
+STRYKER_ASSERT_RE = re.compile(
+    r"(AssertionError|ChaiError|JestAssertionError|expected\s+.+\s+to\s+|toHaveBeenCalled|toBe|toEqual|toStrictEqual|toContain|toMatch)",
+    re.IGNORECASE,
+)
+STRYKER_CRASH_RE = re.compile(
+    r"(TypeError|ReferenceError|RangeError|SyntaxError|Cannot read propert|is not a function|Timeout)",
+    re.IGNORECASE,
+)
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/testaudit-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
@@ -110,24 +120,9 @@ def _recent_git_files(repo_dir: Path, n_commits: int = 15) -> set[str]:
 
 
 def suspicion_score(rec: dict[str, Any], recent_files: set[str]) -> float:
-    ss = rec.get("static_signals") or {}
-    score = 0.0
-    if ss.get("cannot_fail"):
-        score += 4.0
-    mocks = int(ss.get("mock_setups", 0))
-    if mocks >= 1 or has_ts_mocks(rec):
-        score += 3.0 * min(max(mocks, 1), 4)
-    asserts = int(ss.get("assertions", 0))
-    if asserts == 0:
-        score += 2.5
-    elif asserts == 1:
-        score += 1.5
+    score = taint_suspicion_score(rec, recent_files)
     if TS_WEAK_MATCHER_RE.search(rec.get("test_code_normalized", "")):
         score += 1.5
-    fp = str(rec.get("file_path") or "").replace("\\", "/")
-    sp = str(rec.get("sut_file_path") or "").replace("\\", "/")
-    if fp in recent_files or sp in recent_files:
-        score += 2.0
     return score
 
 
@@ -320,6 +315,17 @@ def _run_stryker(
     return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec + 30)
 
 
+def _classify_stryker_kill(status: str, status_reason: str, is_vb: bool) -> str:
+    if not is_vb or status == "timeout":
+        return "C"
+    if STRYKER_ASSERT_RE.search(status_reason):
+        return "A"
+    if STRYKER_CRASH_RE.search(status_reason):
+        return "C"
+    # Default conservatively when Stryker omits statusReason on a behavioral kill
+    return "A" if not status_reason.strip() else "C"
+
+
 def parse_stryker_report(
     report: dict[str, Any],
     repo_id: str,
@@ -328,7 +334,7 @@ def parse_stryker_report(
     require_record: bool | None = None,
     skipped_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert Stryker JSON report (perTest) using mock-bypass and value/branch guards."""
+    """Convert Stryker JSON report (perTest) using (S, A, C) split and safety guards."""
     if require_record is None:
         require_record = records_by_selector is not None
     norm_lookup: dict[str, dict[str, Any]] = {}
@@ -337,6 +343,7 @@ def parse_stryker_report(
 
     test_id_to_meta: dict[str, tuple[str, str]] = {}
     stats_by_test: dict[str, dict[str, int]] = {}
+    diffs_by_test: dict[str, list[dict[str, Any]]] = {}
 
     def _new_stats() -> dict[str, int]:
         return {
@@ -348,6 +355,9 @@ def parse_stryker_report(
             "vb_killed": 0,
             "ret_covered": 0,
             "ret_survived": 0,
+            "S": 0,
+            "A": 0,
+            "C": 0,
         }
 
     for test_file, finfo in (report.get("testFiles") or {}).items():
@@ -359,14 +369,17 @@ def parse_stryker_report(
             test_id_to_meta[tid] = (norm_file, name)
             stats_by_test.setdefault(key, _new_stats())
 
-    for _file_path, finfo in (report.get("files") or {}).items():
+    for file_path, finfo in (report.get("files") or {}).items():
         for m in finfo.get("mutants") or []:
             status = str(m.get("status", "")).lower()
             if status in ("ignored", "compileerror"):
                 continue
+            status_reason = str(m.get("statusReason") or "")
             mutator_name = str(m.get("mutatorName") or "")
             is_vb = mutator_name not in DELETION_MUTATORS
             is_ret = mutator_name in RETURN_REPLACE_MUTATORS
+            kill_bucket = _classify_stryker_kill(status, status_reason, is_vb)
+            line_no = ((m.get("location") or {}).get("start") or {}).get("line")
             covered_ids = list(dict.fromkeys(str(x) for x in (m.get("coveredBy") or [])))
             killed_ids = list(dict.fromkeys(str(x) for x in (m.get("killedBy") or [])))
 
@@ -382,6 +395,16 @@ def parse_stryker_report(
                     stats_by_test[key]["ret_covered"] += 1
                 if cid not in killed_ids:
                     stats_by_test[key]["survived"] += 1
+                    if is_vb:
+                        stats_by_test[key]["S"] += 1
+                        dl = diffs_by_test.setdefault(key, [])
+                        if len(dl) < 4:
+                            dl.append({
+                                "file": str(file_path).replace("\\", "/"),
+                                "line": line_no,
+                                "mutator": mutator_name,
+                                "replacement": str(m.get("replacement") or "")[:120],
+                            })
                     if is_ret:
                         stats_by_test[key]["ret_survived"] += 1
 
@@ -393,6 +416,10 @@ def parse_stryker_report(
                 stats_by_test[key]["killed"] += 1
                 if is_vb:
                     stats_by_test[key]["vb_killed"] += 1
+                if kill_bucket == "A":
+                    stats_by_test[key]["A"] += 1
+                else:
+                    stats_by_test[key]["C"] += 1
                 if kid not in covered_ids:
                     stats_by_test[key]["covered"] += 1
                     if is_vb:
@@ -419,37 +446,25 @@ def parse_stryker_report(
             continue
         canonical_key = rec["test_selector"] if rec is not None else key
         cov = st["covered"]
-        killed = st["killed"]
-        vb_cov = st["vb_covered"]
-        vb_killed = st["vb_killed"]
-        ret_cov = st["ret_covered"]
-        ret_survived = st["ret_survived"]
-        label: str | None = None
-        reason: str
-
         if cov == 0:
             reason = "span_unreached_with_mocks" if has_ts_mocks(rec) else "sut_unreached_no_mocks"
-        elif killed == 0 and (vb_cov >= MIN_ZERO_KILL_MUTANTS or ret_cov >= 1):
-            label = "DEFECT"
-            reason = "VACUOUS_ZERO_KILL"
-        elif vb_cov >= MIN_VB_MUTANTS and vb_killed == 0:
-            if killed == 0 or ret_survived >= 1 or vb_cov >= MIN_BOUNDARY_EQ_VB:
-                label = "DEFECT"
-                reason = f"0_of_{vb_cov}_value_branch_killed"
-            else:
-                reason = f"ambiguous_boundary_equivalence_vb=0/{vb_cov}_del_kills={killed}"
-        elif vb_cov >= 1 and (
-            (vb_cov <= 2 and vb_killed == vb_cov)
-            or (vb_cov >= MIN_VB_MUTANTS and vb_killed >= 2 and (vb_killed / vb_cov) >= 0.5)
-        ):
-            label = "OK"
-            reason = f"{vb_killed}_of_{vb_cov}_value_branch_killed"
-        elif vb_killed >= 1:
-            reason = f"ambiguous_partial_kill_vb={vb_killed}/{vb_cov}"
-        elif killed >= 1:
-            reason = f"ambiguous_partial_kill_total={killed}/{cov}"
+            label = None
         else:
-            reason = f"indeterminate_cov={cov}_vb={vb_cov}"
+            s_diffs = diffs_by_test.get(key, [])
+            label, reason, sac_stats = classify_sac(
+                s=st["S"],
+                a=st["A"],
+                c=st["C"],
+                invalid=0,
+                valid_behavioral=st["vb_covered"],
+                ret_valid=st["ret_covered"],
+                ret_survived=st["ret_survived"],
+                surviving_diffs=s_diffs,
+                rec=rec,
+                test_selector=canonical_key,
+            )
+            st_out: dict[str, Any] = {**st, "assert_kill_rate": sac_stats["assert_kill_rate"], "surviving_diffs": sac_stats["surviving_diffs"]}
+            st = st_out
 
         if label is not None:
             row: dict[str, Any] = {
