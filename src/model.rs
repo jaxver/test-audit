@@ -72,6 +72,7 @@ mod tests {
 
     fn rec(i: usize) -> DumpRecord {
         DumpRecord {
+            schema_version: 2,
             repo_id: "demo".into(),
             test_id: format!("test_{}", i),
             test_selector: format!("tests/test_{}.py::test_{}", i, i),
@@ -81,12 +82,14 @@ mod tests {
             test_code_normalized: "def test_fn():\n    assert x == 1".into(),
             inlined_helpers: vec![],
             resolved_sut: vec![],
+            resolved_sut_callees: vec![],
             module_ids: vec![format!("tests/test_{}.py", i)],
             module_id: format!("tests/test_{}.py", i),
             module_resolved: false,
             sut_file_path: None,
             sut_line_span: None,
             static_signals: crate::dump::StaticSignals { assertions: 1, mock_setups: 0, mock_verifies: 0, cannot_fail: false, rules: vec![] },
+            taint_signals: crate::dump::TaintSignals::default(),
         }
     }
 

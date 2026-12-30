@@ -1,7 +1,8 @@
 #![allow(clippy::all)]
 
 use super::{
-    collect_node_ranges, named_noncomment, node_text, slice_without, sut_fields, module_fields,
+    cap_callees, collect_node_ranges, extract_callee_tokens, is_thin_wrapper, module_fields,
+    named_noncomment, node_text, slice_without, sut_fields, taint::compute_taint_signals,
     walk_tree_nodes, DumpRecord, StaticSignals, SutEntry,
 };
 use super::python::is_non_production_cs;
@@ -47,6 +48,7 @@ struct CsClassDecl {
 struct CsClassEntry {
     decl_ids: Vec<usize>,
     class_symbol_id: Option<usize>,
+    is_interface: bool,
 }
 
 struct CsIndex {
@@ -54,10 +56,20 @@ struct CsIndex {
     decls: Vec<CsClassDecl>,
     classes: HashMap<String, CsClassEntry>,
     simple_map: HashMap<String, Vec<String>>,
+    /// simple interface name -> concrete non-test class full keys
+    iface_impls: HashMap<String, Vec<String>>,
 }
 
 impl CsIndex {
-    fn new() -> Self { CsIndex { symbols: Vec::new(), decls: Vec::new(), classes: HashMap::new(), simple_map: HashMap::new() } }
+    fn new() -> Self {
+        CsIndex {
+            symbols: Vec::new(),
+            decls: Vec::new(),
+            classes: HashMap::new(),
+            simple_map: HashMap::new(),
+            iface_impls: HashMap::new(),
+        }
+    }
 
     fn add_symbol(&mut self, path: &str, symbol: String, code: String, line_span: [usize; 2]) -> usize {
         let id = self.symbols.len();
@@ -69,11 +81,39 @@ impl CsIndex {
         if !self.classes.contains_key(full) {
             let _ = ns;
             self.classes.insert(full.to_string(), CsClassEntry {
-                decl_ids: Vec::new(), class_symbol_id: None,
+                decl_ids: Vec::new(),
+                class_symbol_id: None,
+                is_interface: false,
             });
             self.simple_map.entry(simple.to_string()).or_default().push(full.to_string());
         }
         self.classes.get_mut(full).unwrap()
+    }
+
+    fn resolve_interface_impl(&self, iface_key: &str, ns: &str, usings: &[String]) -> Option<String> {
+        let simple = iface_key.rsplit('.').next().unwrap_or(iface_key);
+        let impls = self.iface_impls.get(simple)?;
+        if impls.is_empty() {
+            return None;
+        }
+        let concrete: Vec<&String> = impls
+            .iter()
+            .filter(|k| self.classes.get(*k).is_some_and(|e| !e.is_interface))
+            .collect();
+        if concrete.len() == 1 {
+            return Some(concrete[0].clone());
+        }
+        let scoped: Vec<&&String> = concrete
+            .iter()
+            .filter(|k| {
+                (!ns.is_empty() && k.starts_with(&format!("{ns}.")))
+                    || usings.iter().any(|u| k.starts_with(&format!("{u}.")))
+            })
+            .collect();
+        if scoped.len() == 1 {
+            return Some((*scoped[0]).clone());
+        }
+        None
     }
 
     fn resolve_type(&self, type_name: &str, ns: &str, usings: &[String]) -> Vec<String> {
@@ -98,7 +138,28 @@ impl CsIndex {
                 for k in v { if !found.contains(k) { found.push(k.clone()); } }
             }
         }
-        found
+        // Expand interface types to their unique concrete repo implementation
+        let mut expanded = Vec::new();
+        for key in found {
+            let is_iface = self.classes.get(&key).is_some_and(|e| e.is_interface);
+            if is_iface {
+                if let Some(impl_key) = self.resolve_interface_impl(&key, ns, usings) {
+                    if !expanded.contains(&impl_key) {
+                        expanded.push(impl_key);
+                    }
+                    continue;
+                }
+            }
+            if !expanded.contains(&key) {
+                expanded.push(key);
+            }
+        }
+        if expanded.is_empty() {
+            if let Some(impl_key) = self.resolve_interface_impl(&base, ns, usings) {
+                expanded.push(impl_key);
+            }
+        }
+        expanded
     }
 
     fn methods_for_type(&self, type_name: &str, ns: &str, usings: &[String], member: &str) -> Vec<usize> {
@@ -472,10 +533,14 @@ fn process_cs_type(
     let name = match type_node.child_by_field_name("name") { Some(n) => node_text(&n, src).to_string(), None => return };
     let display = match outer { Some(o) => format!("{}+{}", o, name), None => name.clone() };
     let full = if ns.is_empty() { display.clone() } else { format!("{}.{}", ns, display) };
+    let is_iface = type_node.kind() == "interface_declaration";
     let class_code = strip_cs_comments(src, type_node.start_byte(), type_node.end_byte(), comment_ranges);
     // ensure entry/decl
     let class_symbol_id = {
         let entry = index.ensure_class(&full, &name, ns);
+        if is_iface {
+            entry.is_interface = true;
+        }
         if entry.class_symbol_id.is_none() {
             let id = index.add_symbol(path, display.clone(), class_code, cs_line_span(type_node));
             let entry = index.classes.get_mut(&full).unwrap();
@@ -483,6 +548,26 @@ fn process_cs_type(
             Some(id)
         } else { None }
     };
+    if !is_iface && !is_non_production_cs(path) {
+        if let Some(base_list) = type_node
+            .child_by_field_name("bases")
+            .or_else(|| named_noncomment(type_node).into_iter().find(|c| c.kind() == "base_list"))
+        {
+            for item in named_noncomment(base_list) {
+                let raw = cs_base_type_name(node_text(&item, src));
+                let simple_base = raw.rsplit('.').next().unwrap_or(&raw);
+                if simple_base.len() >= 2
+                    && simple_base.starts_with('I')
+                    && simple_base.as_bytes()[1].is_ascii_uppercase()
+                {
+                    let list = index.iface_impls.entry(simple_base.to_string()).or_default();
+                    if !list.contains(&full) {
+                        list.push(full.clone());
+                    }
+                }
+            }
+        }
+    }
     let decl_id = {
         let d = CsClassDecl { methods: HashMap::new(), properties: HashMap::new() };
         let id = index.decls.len();
@@ -612,6 +697,25 @@ fn finish_cs_type_body(
         helpers.insert(mname.clone(), CsHelperInfo { code, calls, candidate, call_sites });
     }
 
+    // Infer return types of test-class factory helpers like `private FooService CreateSut() => new FooService(...)`
+    let mut factory_returns: HashMap<String, String> = HashMap::new();
+    for (m, mname, _attrs, is_test) in &method_infos {
+        if *is_test || mname.is_empty() {
+            continue;
+        }
+        if let Some(rt) = m.child_by_field_name("type").or_else(|| m.child_by_field_name("returns")) {
+            let rty = cs_base_type_name(node_text(&rt, src));
+            if !rty.is_empty() && !matches!(rty.as_str(), "void" | "Task" | "ValueTask" | "string" | "int" | "bool" | "var") {
+                factory_returns.insert(mname.clone(), rty);
+            }
+        }
+        if !factory_returns.contains_key(mname) {
+            if let Some(inf) = cs_initializer_new_type(m.child_by_field_name("body"), src) {
+                factory_returns.insert(mname.clone(), inf);
+            }
+        }
+    }
+
     for (m, mname, _attrs, is_test) in method_infos {
         if mname.is_empty() { continue; }
         let code = strip_cs_comments(src, m.start_byte(), m.end_byte(), comment_ranges);
@@ -631,7 +735,17 @@ fn finish_cs_type_body(
                                 if let Some(nm) = d.child_by_field_name("name").map(|x| node_text(&x, src).to_string()) {
                                     let nc = named_noncomment(d);
                                     let init = if nc.len() >= 2 { Some(nc[nc.len() - 1]) } else { None };
-                                    let inferred = cs_initializer_new_type(init, src);
+                                    let mut inferred = cs_initializer_new_type(init, src);
+                                    if inferred.is_none() {
+                                        if let Some(init_n) = init {
+                                            if init_n.kind() == "invocation_expression" {
+                                                if let Some(fn_n) = init_n.child_by_field_name("function") {
+                                                    let (_, fm) = cs_call_member(&fn_n, src);
+                                                    inferred = factory_returns.get(&fm).cloned();
+                                                }
+                                            }
+                                        }
+                                    }
                                     let e = local_env.entry(nm).or_default();
                                     if let Some(dec) = declared.clone() { if !dec.is_empty() && dec != "var" { e.declared = Some(dec); } }
                                     if let Some(inf) = inferred { e.inferred = Some(inf); }
@@ -813,9 +927,52 @@ pub(super) fn collect_records(
     let cs_test_files: HashSet<String> = cs_tests.iter().map(|t| t.file_path.clone()).collect();
     for raw in &cs_tests {
         let (resolved_sut, sut_counts) = resolve_cs_test(raw, &cs_index, &cs_test_files);
+        let mut raw_callees: Vec<SutEntry> = Vec::new();
+        for entry in &resolved_sut {
+            if !is_thin_wrapper(&entry.code) {
+                continue;
+            }
+            let owner_cls = entry.symbol.split_once('.').map(|(c, _)| c);
+            for tok in extract_callee_tokens(&entry.code) {
+                if entry.symbol == tok || entry.symbol.ends_with(&format!(".{tok}")) {
+                    continue;
+                }
+                if let Some(cls) = owner_cls {
+                    for mid in cs_index.methods_for_type(cls, &raw.namespace, &raw.usings, &tok) {
+                        let sym = &cs_index.symbols[mid];
+                        if !cs_test_files.contains(&sym.path) && !is_non_production_cs(&sym.path) {
+                            raw_callees.push(SutEntry {
+                                path: sym.path.clone(),
+                                symbol: sym.symbol.clone(),
+                                code: sym.code.clone(),
+                                line_span: sym.line_span,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let resolved_sut_callees = cap_callees(&resolved_sut, raw_callees);
         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, &raw.file_path);
         let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
+        let static_signals = StaticSignals {
+            assertions: raw.assertions,
+            mock_setups: raw.mock_setups,
+            mock_verifies: raw.mock_verifies,
+            cannot_fail: raw.cannot_fail,
+            rules: Vec::new(),
+        };
+        let taint_signals = compute_taint_signals(
+            "csharp",
+            &raw.normalized,
+            &raw.inlined_helpers,
+            &resolved_sut,
+            &resolved_sut_callees,
+            sut_file_path.as_deref(),
+            &static_signals,
+        );
         records.push(DumpRecord {
+            schema_version: 2,
             repo_id: repo_id.to_string(),
             test_id: raw.test_id.clone(),
             test_selector: raw.test_selector.clone(),
@@ -825,18 +982,14 @@ pub(super) fn collect_records(
             test_code_normalized: raw.normalized.clone(),
             inlined_helpers: raw.inlined_helpers.clone(),
             resolved_sut,
+            resolved_sut_callees,
             module_ids,
             module_id,
             module_resolved,
             sut_file_path,
             sut_line_span,
-            static_signals: StaticSignals {
-                assertions: raw.assertions,
-                mock_setups: raw.mock_setups,
-                mock_verifies: raw.mock_verifies,
-                cannot_fail: raw.cannot_fail,
-                rules: Vec::new(),
-            },
+            static_signals,
+            taint_signals,
         });
     }
 

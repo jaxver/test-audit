@@ -1,8 +1,9 @@
 #![warn(clippy::all)]
 
 use super::{
-    collect_node_ranges_multi, is_skipped_build_dir, line_span, module_fields, named_noncomment,
-    node_text, read_utf8_strip_bom, replace_ident, slice_without, sut_fields, walk_tree_nodes,
+    cap_callees, collect_node_ranges_multi, extract_callee_tokens, is_skipped_build_dir,
+    is_thin_wrapper, line_span, module_fields, named_noncomment, node_text, read_utf8_strip_bom,
+    replace_ident, slice_without, sut_fields, taint::compute_taint_signals, walk_tree_nodes,
     DumpRecord, StaticSignals, SutEntry,
 };
 use crate::rules::ToolError;
@@ -828,8 +829,36 @@ fn infer_rust_expr_type(expr: Node, src: &str) -> Option<String> {
         "struct_expression" => expr
             .child_by_field_name("name")
             .map(|n| rust_base_type_name(node_text(&n, src))),
+        "try_expression" | "await_expression" | "reference_expression" | "parenthesized_expression" => {
+            named_noncomment(expr)
+                .into_iter()
+                .next()
+                .and_then(|inner| infer_rust_expr_type(inner, src))
+        }
         "call_expression" => {
             let func = expr.child_by_field_name("function")?;
+            if func.kind() == "field_expression" {
+                let field = func
+                    .child_by_field_name("field")
+                    .map(|f| node_text(&f, src).trim())
+                    .unwrap_or("");
+                if matches!(field, "unwrap" | "expect" | "unwrap_or_default" | "clone" | "ok" | "as_ref" | "as_mut") {
+                    if let Some(recv) = func.child_by_field_name("value") {
+                        return infer_rust_expr_type(recv, src);
+                    }
+                }
+            }
+            if func.kind() == "identifier" {
+                let nm = node_text(&func, src).trim();
+                if matches!(nm, "Ok" | "Some") {
+                    if let Some(args) = expr.child_by_field_name("arguments") {
+                        return named_noncomment(args)
+                            .into_iter()
+                            .next()
+                            .and_then(|inner| infer_rust_expr_type(inner, src));
+                    }
+                }
+            }
             if func.kind() == "scoped_identifier" {
                 let txt = node_text(&func, src).trim();
                 let parts: Vec<&str> = txt.split("::").collect();
@@ -1137,10 +1166,54 @@ pub(super) fn collect_records(
     let mut records = Vec::with_capacity(raw_tests.len());
     for raw in &raw_tests {
         let (resolved_sut, sut_counts) = resolve_rust_test(raw, &idx);
+        let mut raw_callees: Vec<SutEntry> = Vec::new();
+        for entry in &resolved_sut {
+            if !is_thin_wrapper(&entry.code) {
+                continue;
+            }
+            let owner_ty = entry.symbol.split_once('.').map(|(t, _)| t);
+            for tok in extract_callee_tokens(&entry.code) {
+                if entry.symbol == tok || entry.symbol.ends_with(&format!(".{tok}")) {
+                    continue;
+                }
+                let mut hit_id: Option<usize> = None;
+                if let Some(ty) = owner_ty {
+                    hit_id = idx.resolve_method_in_file(&entry.path, ty, &tok);
+                }
+                if hit_id.is_none() {
+                    hit_id = idx.resolve_symbol_in_file(&entry.path, &tok);
+                }
+                if hit_id.is_none() {
+                    if let Some(target) = raw.bindings.get(&tok) {
+                        hit_id = idx.resolve_full_path(&entry.path, target).into_iter().next();
+                    }
+                }
+                if let Some(cid) = hit_id {
+                    let sym = &idx.symbols[cid];
+                    raw_callees.push(SutEntry {
+                        path: sym.path.clone(),
+                        symbol: sym.symbol.clone(),
+                        code: sym.code.clone(),
+                        line_span: sym.line_span,
+                    });
+                }
+            }
+        }
+        let resolved_sut_callees = cap_callees(&resolved_sut, raw_callees);
         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, &raw.file_path);
         let (sut_file_path, sut_line_span) =
             sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
+        let taint_signals = compute_taint_signals(
+            "rust",
+            &raw.normalized,
+            &raw.inlined_helpers,
+            &resolved_sut,
+            &resolved_sut_callees,
+            sut_file_path.as_deref(),
+            &raw.signals,
+        );
         records.push(DumpRecord {
+            schema_version: 2,
             repo_id: repo_id.to_string(),
             test_id: raw.test_id.clone(),
             test_selector: raw.test_selector.clone(),
@@ -1150,12 +1223,14 @@ pub(super) fn collect_records(
             test_code_normalized: raw.normalized.clone(),
             inlined_helpers: raw.inlined_helpers.clone(),
             resolved_sut,
+            resolved_sut_callees,
             module_ids,
             module_id,
             module_resolved,
             sut_file_path,
             sut_line_span,
             static_signals: raw.signals.clone(),
+            taint_signals,
         });
     }
     Ok(records)
