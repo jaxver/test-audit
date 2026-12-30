@@ -45,7 +45,7 @@ HELPER_RUST = (
 
 _RAW_STR_START_RE = re.compile(r'b?r(#*)"')
 _RUST_ASSERT_LOG_RE = re.compile(
-    r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches)",
+    r"(assertion\s+.*failed|panicked at.*assert|left:\s|right:\s|assert_eq|assert_ne|assert_matches|should\s+panic|did\s+not\s+panic|expected\s+panic|panicked\s+at.*tests?/)",
     re.IGNORECASE,
 )
 

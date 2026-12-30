@@ -20,9 +20,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import py_mutator  # noqa: E402
+from sac_verdict import attach_sac_metadata  # noqa: E402
 
 
-def readjudicate_python_skipped(path: Path, promoted: list[dict[str, Any]]) -> dict[str, int]:
+def readjudicate_python_skipped(
+    path: Path,
+    promoted: list[dict[str, Any]],
+    v2_records: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> dict[str, int]:
     counts: collections.Counter[str] = collections.Counter()
     if not path.is_file():
         return dict(counts)
@@ -38,7 +43,16 @@ def readjudicate_python_skipped(path: Path, promoted: list[dict[str, Any]]) -> d
         if ms is None:
             counts["needs_rerun_no_mutation_summary"] += 1
             continue
-        lbl, new_rsn, st = py_mutator.classify_case_verdict(ms, row.get("record"))
+        # Strictly filter to stage=="sut" mutants so unrelated config/bootstrap files never pollute verdicts
+        muts = ms.get("mutants") or []
+        sut_muts = [m for m in muts if m.get("stage") == "sut"]
+        if not sut_muts:
+            counts["dropped_no_sut_mutants"] += 1
+            continue
+        filtered_ms = {**ms, "mutants": sut_muts}
+        key = (str(row.get("repo_id") or ""), str(row.get("test_selector") or ""))
+        rec = (v2_records or {}).get(key) or row.get("record")
+        lbl, new_rsn, st = py_mutator.classify_case_verdict(filtered_ms, rec)
         if lbl == "DEFECT":
             counts[f"promoted_{new_rsn}"] += 1
             out = dict(row)
@@ -46,6 +60,15 @@ def readjudicate_python_skipped(path: Path, promoted: list[dict[str, Any]]) -> d
             out["verdict_reason"] = new_rsn
             out["prior_reason"] = rsn
             out["stats"] = st
+            out["mutation_summary"] = filtered_ms
+            attach_sac_metadata(
+                out,
+                label=lbl,
+                reason=new_rsn,
+                stats=st,
+                sampling_slice="backlog_readjudicated",
+                rec=rec,
+            )
             promoted.append(out)
         elif lbl == "OK":
             counts["promoted_OK"] += 1
@@ -73,16 +96,31 @@ def _find_skipped(mined_root: Path, filename: str) -> Path:
     return matches[0] if matches else mined_root / filename
 
 
+def _load_v2_dump(path: Path | None) -> dict[tuple[str, str], dict[str, Any]]:
+    if not path or not path.is_file():
+        return {}
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            out[(str(rec.get("repo_id") or ""), str(rec.get("test_selector") or ""))] = rec
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Re-adjudicate ambiguous_partial_kill backlog under (S, A, C)")
     parser.add_argument("--mined-root", type=Path, required=True)
+    parser.add_argument("--v2-dump", type=Path, default=None, help="Optional v2 --dump-pairs JSONL to attach v2 records")
     parser.add_argument("--out", type=Path, default=Path("/tmp/testaudit-mining/v2_backlog_promoted.jsonl"))
     args = parser.parse_args()
 
+    v2_records = _load_v2_dump(args.v2_dump)
     promoted: list[dict[str, Any]] = []
     report = {
-        "py_local": readjudicate_python_skipped(_find_skipped(args.mined_root, "mined_py_skipped.jsonl"), promoted),
-        "py_aidev": readjudicate_python_skipped(_find_skipped(args.mined_root, "mined_py_aidev_skipped.jsonl"), promoted),
+        "py_local": readjudicate_python_skipped(_find_skipped(args.mined_root, "mined_py_skipped.jsonl"), promoted, v2_records),
+        "py_aidev": readjudicate_python_skipped(_find_skipped(args.mined_root, "mined_py_aidev_skipped.jsonl"), promoted, v2_records),
         "ts_wave2": count_needs_rerun(_find_skipped(args.mined_root, "mined_ts_w2_skipped.jsonl")),
         "rs_wave2": count_needs_rerun(_find_skipped(args.mined_root, "mined_rs_skipped.jsonl")),
         "total_promoted_defects": len(promoted),

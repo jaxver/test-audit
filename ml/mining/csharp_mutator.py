@@ -27,7 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from holdout_guard import HoldoutGuard  # noqa: E402
-from sac_verdict import classify_sac, taint_suspicion_score  # noqa: E402
+from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score  # noqa: E402
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/testaudit-mining/target/release/test-audit"))
 DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
@@ -39,20 +39,24 @@ MSBUILD_NO_ZOMBIE_ENV = {
     "DOTNET_NOLOGO": "1",
     "DOTNET_BUILDD_DISABLE": "1",
     "DOTNET_CLI_USE_MSBUILD_SERVER": "0",
+    "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER": "1",
     "MSBUILDDISABLENODEREUSE": "1",
     "DOTNET_gcServer": "0",
+    "DOTNET_ROLL_FORWARD": "Major",
     "UseSharedCompilation": "false",
 }
 MSBUILD_FAST_FLAGS = [
     "-p:RunAnalyzersDuringBuild=false",
     "-p:UseSharedCompilation=false",
+    "/nr:false",
     "-m:2",
 ]
 
 CS_ASSERT_RE = re.compile(
-    r"(Xunit\.Sdk|AssertionException|AssertFailedException|FluentAssertions|Shouldly|Assert\.|Expected:|Actual:)",
+    r"(Xunit\.Sdk|AssertionException|AssertFailedException|FluentAssertions|Shouldly|Assert\.|Expected:|Actual:|Throws|ThrowAsync|ExpectedException|did not throw)",
     re.IGNORECASE,
 )
+CS_TEST_FRAME_RE = re.compile(r"in\s+[^\n]*Tests?\.cs:line\s+\d+", re.IGNORECASE)
 CS_CRASH_RE = re.compile(
     r"(NullReferenceException|ArgumentNullException|ArgumentException|InvalidOperationException|IndexOutOfRangeException|KeyNotFoundException|DivideByZeroException|FormatException|TimeoutException)",
     re.IGNORECASE,
@@ -75,6 +79,9 @@ def classify_dotnet_outcome(returncode: int, output: str) -> str:
     if CS_COMPILE_ERR_RE.search(output):
         return "invalid"
     if CS_ASSERT_RE.search(output):
+        return "A"
+    first_frame = re.search(r"^\s*at\s+[^\n]+", output, re.MULTILINE)
+    if first_frame and CS_TEST_FRAME_RE.search(first_frame.group(0)):
         return "A"
     if CS_CRASH_RE.search(output):
         return "C"
@@ -256,13 +263,23 @@ def _find_project_for_test(repo_dir: Path, test_rel: str) -> Path | None:
     return None
 
 
-def _select_with_control(items: list[tuple[float, str, dict[str, Any]]], limit: int, seed: str) -> list[tuple[str, dict[str, Any]]]:
+def _select_with_control(
+    items: list[tuple[float, str, dict[str, Any]]],
+    limit: int,
+    seed: str,
+    selection_mode: str = "suspicious",
+) -> list[tuple[str, dict[str, Any]]]:
     if not items or limit <= 0:
         return []
+    if selection_mode == "random":
+        rng = random.Random(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16))
+        ordered_key = sorted(items, key=lambda x: x[1])
+        picked = ordered_key if len(ordered_key) <= limit else rng.sample(ordered_key, limit)
+        return [("holdout_random", x[2]) for x in picked]
     ordered = sorted(items, key=lambda x: (-x[0], x[1]))
     if len(ordered) <= limit:
         return [("suspicious", x[2]) for x in ordered]
-    n_susp = round(limit * 0.75)
+    n_susp = round(limit * 0.85)
     if limit >= 4:
         n_susp = min(n_susp, limit - 1)
     selected = [("suspicious", x[2]) for x in ordered[:n_susp]]
@@ -283,8 +300,10 @@ def run_repo(
     timeout_sec: int = 90,
     aidev_holdout: Path | None = None,
     skip_holdout_check: bool = False,
+    skip_aidev_holdout_check: bool = False,
+    selection_mode: str = "suspicious",
 ) -> dict[str, Any]:
-    if aidev_holdout and aidev_holdout.is_file():
+    if not skip_aidev_holdout_check and aidev_holdout and aidev_holdout.is_file():
         held = {l.strip() for l in aidev_holdout.read_text(encoding="utf-8").splitlines() if l.strip()}
         if repo_id in held:
             return {"repo_id": repo_id, "skipped": "aidev_holdout_repo", "emitted": 0}
@@ -305,26 +324,28 @@ def run_repo(
         cs_records = [r for r in cs_records if guard.reject_reason(r, exclude_dev_modules=True, check_word_sut=False) is None]
 
     scored = [(taint_suspicion_score(r), r["test_selector"], r) for r in cs_records]
-    chosen = _select_with_control(scored, limit, seed=f"cs:{repo_id}")
+    chosen = _select_with_control(scored, limit, seed=f"cs:{repo_id}", selection_mode=selection_mode)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
     skipped_cnt = 0
     built_projects: set[Path] = set()
 
-    def _log_skip(rec: dict[str, Any], reason: str, stats: dict[str, Any] | None = None) -> None:
+    def _log_skip(rec: dict[str, Any], reason: str, stats: dict[str, Any] | None = None, *, slice_name: str = "suspicious") -> None:
         nonlocal skipped_cnt
         skipped_cnt += 1
         if skipped_out is not None:
             skipped_out.parent.mkdir(parents=True, exist_ok=True)
+            srow: dict[str, Any] = {
+                "repo_id": repo_id,
+                "test_selector": rec["test_selector"],
+                "language": "csharp",
+                "reason": reason,
+                "stats": stats or {},
+            }
+            attach_sac_metadata(srow, label=None, reason=reason, stats=stats or {}, sampling_slice=slice_name, rec=rec)
             with open(skipped_out, "a", encoding="utf-8") as sfh:
-                sfh.write(json.dumps({
-                    "repo_id": repo_id,
-                    "test_selector": rec["test_selector"],
-                    "language": "csharp",
-                    "reason": reason,
-                    "stats": stats or {},
-                }) + "\n")
+                sfh.write(json.dumps(srow) + "\n")
 
     for slice_name, rec in chosen:
         proj = _find_project_for_test(repo_dir, rec["file_path"])
@@ -480,12 +501,13 @@ def run_repo(
                 "stats": stats,
                 "record": rec,
             }
+            attach_sac_metadata(row, label=label, reason=reason, stats=stats, sampling_slice=slice_name, rec=rec)
             with open(out_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
                 fh.flush()
             emitted += 1
         else:
-            _log_skip(rec, reason, stats)
+            _log_skip(rec, reason, stats, slice_name=slice_name)
 
     return {
         "repo_id": repo_id,
@@ -505,7 +527,9 @@ def main() -> None:
     parser.add_argument("--skipped-out", type=Path, default=None)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--aidev-holdout", type=Path, default=None)
+    parser.add_argument("--selection-mode", choices=("suspicious", "random"), default="suspicious")
     parser.add_argument("--skip-holdout-check", action="store_true")
+    parser.add_argument("--skip-aidev-holdout-check", action="store_true")
     args = parser.parse_args()
     res = run_repo(
         args.repo_dir,
@@ -516,6 +540,8 @@ def main() -> None:
         limit=args.limit,
         aidev_holdout=args.aidev_holdout,
         skip_holdout_check=args.skip_holdout_check,
+        skip_aidev_holdout_check=args.skip_aidev_holdout_check,
+        selection_mode=args.selection_mode,
     )
     print(json.dumps(res, indent=2), flush=True)
 

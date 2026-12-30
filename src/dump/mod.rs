@@ -698,4 +698,66 @@ mod tests {
         assert_eq!(strong.taint_signals.mock_passthrough_assert_count, 0);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn v2_ts_inline_callback_mock_echo_passthrough() {
+        let root = temp_repo("v2-ts-inline-echo");
+        write_file(
+            &root,
+            "src/svc.test.ts",
+            "import { it, expect, vi } from 'vitest';\nit('mock echo', () => { const m = vi.fn().mockReturnValue(42); const x = m(); expect(x).toBe(42); });\n",
+        );
+        let records = build_records(&root, "ts-inline").unwrap();
+        let me = records.iter().find(|r| r.test_id == "mock echo").expect("mock echo");
+        assert_eq!(me.taint_signals.mock_passthrough_assert_count, 1, "{:?}", me.taint_signals);
+        assert_eq!(me.taint_signals.mock_passthrough_ratio, 1.0, "{:?}", me.taint_signals);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v2_mock_callable_alias_propagation_all_langs() {
+        // Python: m = MagicMock(return_value=42); x = m(); assert x == 42
+        let py_root = temp_repo("v2-py-mock-alias");
+        write_file(
+            &py_root,
+            "tests/test_alias.py",
+            "from unittest.mock import MagicMock\ndef test_alias():\n    m = MagicMock(return_value=42)\n    x = m()\n    assert x == 42\n",
+        );
+        let py_recs = build_records(&py_root, "py-alias").unwrap();
+        let py_r = py_recs.iter().find(|r| r.test_id == "test_alias").expect("py alias");
+        assert_eq!(py_r.taint_signals.mock_passthrough_assert_count, 1, "{:?}", py_r.taint_signals);
+        let _ = fs::remove_dir_all(&py_root);
+
+        // C#: Substitute.For<IFoo>() echo vs Moq new Mock<IDep>() hard negative
+        let cs_root = temp_repo("v2-cs-mock-alias");
+        write_file(
+            &cs_root,
+            "App/FooService.cs",
+            "namespace App;\npublic interface IDep { int Val(); }\npublic interface IFoo { int Compute(int x); }\npublic class FooService : IFoo {\n    private readonly IDep _d;\n    public FooService(IDep d) { _d = d; }\n    public int Compute(int x) => x * 3;\n}\n",
+        );
+        write_file(
+            &cs_root,
+            "App.Tests/AliasTests.cs",
+            "using Xunit;\nusing App;\nnamespace App.Tests;\npublic class AliasTests {\n    [Fact]\n    public void NSubEcho() {\n        var dep = Substitute.For<IFoo>();\n        dep.Compute(1).Returns(42);\n        var x = dep.Compute(1);\n        Assert.Equal(42, x);\n    }\n    [Fact]\n    public void MoqRealSut() {\n        var mock = new Mock<IDep>();\n        var sut = new FooService(mock.Object);\n        var r = sut.Compute(4);\n        Assert.Equal(12, r);\n    }\n}\n",
+        );
+        let cs_recs = build_records(&cs_root, "cs-alias").unwrap();
+        let nsub = cs_recs.iter().find(|r| r.test_id == "AliasTests::NSubEcho").expect("nsub");
+        assert_eq!(nsub.taint_signals.mock_passthrough_assert_count, 1, "{:?}", nsub.taint_signals);
+        let moq = cs_recs.iter().find(|r| r.test_id == "AliasTests::MoqRealSut").expect("moq");
+        assert_eq!(moq.taint_signals.mock_passthrough_assert_count, 0, "{:?}", moq.taint_signals);
+        assert!(moq.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", moq.taint_signals);
+        let _ = fs::remove_dir_all(&cs_root);
+
+        // Rust: let mock = Mock::new(); let x = mock.fetch(); assert_eq!(x, 42);
+        let rs_root = temp_repo("v2-rs-mock-alias");
+        write_file(
+            &rs_root,
+            "src/lib.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn mock_alias() {\n        let mock = Mock::new();\n        let x = mock.fetch();\n        assert_eq!(x, 42);\n    }\n}\n",
+        );
+        let rs_recs = build_records(&rs_root, "rs-alias").unwrap();
+        let rs_r = rs_recs.iter().find(|r| r.test_id == "tests::mock_alias").expect("rs alias");
+        assert_eq!(rs_r.taint_signals.mock_passthrough_assert_count, 1, "{:?}", rs_r.taint_signals);
+        let _ = fs::remove_dir_all(&rs_root);
+    }
 }

@@ -142,14 +142,14 @@ def main() -> None:
             {id_expr} AS repo_id,
             {name_expr} AS full_name,
             {url_expr} AS url,
-            r.{r_lang} AS language,
+            CASE WHEN lower(r.{r_lang}) IN ('c#', 'csharp') THEN 'C#' ELSE r.{r_lang} END AS language,
             r.{r_lic} AS license,
             {stars_expr} AS stars,
             COALESCE(pa.pr_count, 0) AS pr_count,
             COALESCE(pa.merged_pr_count, 0) AS merged_pr_count
         FROM read_parquet(?) r
         LEFT JOIN pr_agg pa ON {join_key_repo} = pa.join_key
-        WHERE lower(r.{r_lang}) IN ('rust', 'typescript', 'python')
+        WHERE lower(r.{r_lang}) IN ('rust', 'typescript', 'python', 'c#', 'csharp')
           AND (r.{r_lic} IN ({lic_placeholders}) OR lower(r.{r_lic}) IN ({lic_lower}))
         ORDER BY pr_count DESC, stars DESC
     """
@@ -161,20 +161,29 @@ def main() -> None:
     rust_path = args.out_dir / "rust_repos.jsonl"
     ts_path = args.out_dir / "ts_repos.jsonl"
     py_path = args.out_dir / "py_repos.jsonl"
+    cs_path = args.out_dir / "csharp_repos.jsonl"
     train_rust_path = args.out_dir / "aidev_train_rust_repos.jsonl"
     train_ts_path = args.out_dir / "aidev_train_ts_repos.jsonl"
     train_py_path = args.out_dir / "aidev_train_py_repos.jsonl"
+    train_cs_path = args.out_dir / "aidev_train_csharp_repos.jsonl"
+    holdout_rust_path = args.out_dir / "aidev_holdout_rust_repos.jsonl"
+    holdout_ts_path = args.out_dir / "aidev_holdout_ts_repos.jsonl"
+    holdout_py_path = args.out_dir / "aidev_holdout_py_repos.jsonl"
+    holdout_cs_path = args.out_dir / "aidev_holdout_csharp_repos.jsonl"
     holdout_txt_path = args.out_dir / "aidev_holdout_repos.txt"
+    holdout_v2_txt_path = args.out_dir / "aidev_holdout_repos_v2.txt"
 
-    rust_n = ts_n = py_n = 0
-    holdout_rust_n = holdout_ts_n = holdout_py_n = 0
-    train_rust_n = train_ts_n = train_py_n = 0
-    rust_with_prs = ts_with_prs = py_with_prs = 0
-    holdout_names: list[str] = []
+    rust_n = ts_n = py_n = cs_n = 0
+    holdout_rust_n = holdout_ts_n = holdout_py_n = holdout_cs_n = 0
+    train_rust_n = train_ts_n = train_py_n = train_cs_n = 0
+    rust_with_prs = ts_with_prs = py_with_prs = cs_with_prs = 0
+    holdout_names_v1: list[str] = []
+    holdout_names_v2: list[str] = []
     train_names: set[str] = set()
     sample_rust: list[dict[str, Any]] = []
     sample_ts: list[dict[str, Any]] = []
     sample_py: list[dict[str, Any]] = []
+    sample_cs: list[dict[str, Any]] = []
 
     def is_holdout_repo(full_name: str) -> bool:
         return int(hashlib.sha256(full_name.encode("utf-8")).hexdigest(), 16) % 5 == 0
@@ -183,24 +192,34 @@ def main() -> None:
         open(rust_path, "w", encoding="utf-8") as rf,
         open(ts_path, "w", encoding="utf-8") as tf,
         open(py_path, "w", encoding="utf-8") as pf,
+        open(cs_path, "w", encoding="utf-8") as cf,
         open(train_rust_path, "w", encoding="utf-8") as trf,
         open(train_ts_path, "w", encoding="utf-8") as ttf,
         open(train_py_path, "w", encoding="utf-8") as tpf,
+        open(train_cs_path, "w", encoding="utf-8") as tcf,
+        open(holdout_rust_path, "w", encoding="utf-8") as hrf,
+        open(holdout_ts_path, "w", encoding="utf-8") as htf,
+        open(holdout_py_path, "w", encoding="utf-8") as hpf,
+        open(holdout_cs_path, "w", encoding="utf-8") as hcf,
     ):
         for row in rows:
             rec = dict(zip(cols, row))
-            lang = str(rec["language"]).lower()
+            lang_raw = str(rec["language"]).lower()
+            lang = "csharp" if lang_raw in ("c#", "csharp") else lang_raw
             fname = str(rec["full_name"] or rec["repo_id"])
             held = is_holdout_repo(fname)
             rec["split"] = "holdout" if held else "train"
             if held:
-                holdout_names.append(fname)
+                holdout_names_v2.append(fname)
+                if lang in ("rust", "typescript", "python"):
+                    holdout_names_v1.append(fname)
             else:
                 train_names.add(fname)
             if lang == "rust":
                 rf.write(json.dumps(rec) + "\n")
                 rust_n += 1
                 if held:
+                    hrf.write(json.dumps(rec) + "\n")
                     holdout_rust_n += 1
                 else:
                     trf.write(json.dumps(rec) + "\n")
@@ -213,6 +232,7 @@ def main() -> None:
                 tf.write(json.dumps(rec) + "\n")
                 ts_n += 1
                 if held:
+                    htf.write(json.dumps(rec) + "\n")
                     holdout_ts_n += 1
                 else:
                     ttf.write(json.dumps(rec) + "\n")
@@ -225,6 +245,7 @@ def main() -> None:
                 pf.write(json.dumps(rec) + "\n")
                 py_n += 1
                 if held:
+                    hpf.write(json.dumps(rec) + "\n")
                     holdout_py_n += 1
                 else:
                     tpf.write(json.dumps(rec) + "\n")
@@ -233,10 +254,27 @@ def main() -> None:
                     py_with_prs += 1
                 if len(sample_py) < 5:
                     sample_py.append(rec)
+            elif lang == "csharp":
+                cf.write(json.dumps(rec) + "\n")
+                cs_n += 1
+                if held:
+                    hcf.write(json.dumps(rec) + "\n")
+                    holdout_cs_n += 1
+                else:
+                    tcf.write(json.dumps(rec) + "\n")
+                    train_cs_n += 1
+                if rec["pr_count"] > 0:
+                    cs_with_prs += 1
+                if len(sample_cs) < 5:
+                    sample_cs.append(rec)
 
-    holdout_set = set(holdout_names)
-    assert not (holdout_set & train_names), "AIDev holdout/train overlap!"
-    holdout_txt_path.write_text("\n".join(sorted(holdout_set)) + "\n", encoding="utf-8")
+    holdout_set_v1 = set(holdout_names_v1)
+    holdout_set_v2 = set(holdout_names_v2)
+    assert not (holdout_set_v2 & train_names), "AIDev holdout/train overlap!"
+    # Preserve Wave 1/2 3-language aidev_holdout_repos.txt SHA-256 unchanged if already written
+    if not holdout_txt_path.is_file():
+        holdout_txt_path.write_text("\n".join(sorted(holdout_set_v1)) + "\n", encoding="utf-8")
+    holdout_v2_txt_path.write_text("\n".join(sorted(holdout_set_v2)) + "\n", encoding="utf-8")
 
     rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     summary = {
@@ -248,17 +286,23 @@ def main() -> None:
         "ts_repos_with_prs": ts_with_prs,
         "py_repos": py_n,
         "py_repos_with_prs": py_with_prs,
+        "csharp_repos": cs_n,
+        "csharp_repos_with_prs": cs_with_prs,
         "holdout_rule": "sha256(full_name) % 5 == 0",
-        "holdout_total": len(holdout_set),
+        "holdout_total": len(holdout_set_v1),
+        "holdout_total_v2": len(holdout_set_v2),
         "holdout_rust": holdout_rust_n,
         "holdout_ts": holdout_ts_n,
         "holdout_py": holdout_py_n,
+        "holdout_csharp": holdout_cs_n,
         "train_rust": train_rust_n,
         "train_ts": train_ts_n,
         "train_py": train_py_n,
+        "train_csharp": train_cs_n,
         "top_rust": sample_rust,
         "top_ts": sample_ts,
         "top_py": sample_py,
+        "top_csharp": sample_cs,
         "peak_rss_mib": round(rss_mib, 1),
         "elapsed_s": round(time.time() - t0, 1),
     }
@@ -268,7 +312,8 @@ def main() -> None:
         f"[aidev] rust={rust_n} (train={train_rust_n} holdout={holdout_rust_n}) "
         f"ts={ts_n} (train={train_ts_n} holdout={holdout_ts_n}) "
         f"py={py_n} (train={train_py_n} holdout={holdout_py_n}) "
-        f"peak_rss={rss_mib:.0f}MiB elapsed={summary['elapsed_s']}s",
+        f"csharp={cs_n} (train={train_cs_n} holdout={holdout_cs_n}) "
+        f"holdout_v2={len(holdout_set_v2)} peak_rss={rss_mib:.0f}MiB elapsed={summary['elapsed_s']}s",
         flush=True,
     )
 
