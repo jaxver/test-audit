@@ -1821,3 +1821,57 @@ def test_unreadable_source_is_a_tool_error_not_a_silent_skip(tmp_path, monkeypat
     monkeypatch.setattr(Path, "read_text", fail)
     assert main(["--root", str(tmp_path)]) == 2
     assert "read failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "assertion",
+    [
+        "assert len(run()) >= 0",
+        "assert 0 <= len(run())",
+        "assert len(run()) > -1",
+        "assert 'key' in run() or True",
+        "assert run() is not None or run() is None",
+        "assert not run().ok or run().ok",
+        "assert isinstance(run(), type(run()))",
+        "assert (run() == 1, 'message')",
+        "assert True",
+    ],
+)
+def test_python_assertion_that_cannot_fail_is_flagged(tmp_path, assertion):
+    found = py(tmp_path, f"""
+        def test_value():
+            assert run() == 1
+            {assertion}
+    """)
+    assert "py-cannot-fail" in found.get("test_value", set())
+
+
+@pytest.mark.parametrize(
+    "assertion",
+    ["self.assertTrue(True)", "self.assertGreaterEqual(len(run()), 0)", "self.assertTrue(len(run()) >= 0)"],
+)
+def test_unittest_assertion_that_cannot_fail_is_flagged(tmp_path, assertion):
+    found = py(tmp_path, f"""
+        class Sample(unittest.TestCase):
+            def test_value(self):
+                {assertion}
+    """)
+    assert "py-cannot-fail" in found.get("test_value", set())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "assert len(run()) >= 1",
+        "assert len(run()) > 0",
+        "assert run() or other()",
+        "assert run() is None or run() > 0",
+        "assert isinstance(run(), type(other()))",
+        "assert False, 'unreachable'",
+        "try:\n        run()\n        assert False\n    except ValueError:\n        assert True",
+        "if run():\n        pytest.fail('bad')\n    assert True",
+    ],
+)
+def test_python_assertion_that_can_fail_is_clean(tmp_path, body):
+    found = py(tmp_path, f"def test_value():\n    {body}\n")
+    assert "py-cannot-fail" not in found.get("test_value", set())
