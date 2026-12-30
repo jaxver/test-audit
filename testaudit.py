@@ -75,20 +75,11 @@ MOCK_WIRING_CALLS = frozenset(
         "assert_not_awaited",
     }
 )
-NOT_CALLED = frozenset({"assert_not_called", "assert_not_awaited"})
 MOCK_WIRING_READS = frozenset(
     {"call_count", "called", "call_args", "call_args_list", "mock_calls", "method_calls", "await_count", "awaited", "await_args"}
 )
 UNITTEST_WEAK = frozenset({"assertIsNotNone", "assertIsInstance", "assertTrue"})
 UNITTEST_RAISES = frozenset({"assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex"})
-TIMERS = frozenset({"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "timeit"})
-RECORDERS = frozenset({"print", "record_property", "emit_metric", "record_metric"})
-NEGATIVE_WORDS = re.compile(
-    r"error|invalid|reject|refus|denied|deny|fail|forbid|block|conflict|violation|problem|exit|returncode|status|"
-    r"code|warn|reason|stderr|detail|raise|exception|missing|unknown|skip|empty|none|false|not_|cannot|unavailable|"
-    r"declin|abort|ignored|outcome|result|ok\b|valid|\berr\b",
-    re.IGNORECASE,
-)
 BOUNDARY = re.compile(
     r"subprocess|popen|check_output|check_call|^os$|^sys$|shutil|socket|ssl|signal|request|httpx|http|url|"
     r"aiohttp|websocket|^time$|sleep|monotonic|perf_counter|datetime|^date$|clock|now$|utcnow|today|environ|env$|"
@@ -104,7 +95,6 @@ BOUNDARY = re.compile(
 PY_BUILTIN_CALLS = frozenset(dir(builtins))
 RAISING_CALL = re.compile(r"^(?:assert|expect|validate)")
 TIMEOUT_WAITS = frozenset({"wait_for", "wait_until"})
-SPY_NAME = re.compile(r"(?:^|_)(?:calls|captured|recorded|received|invocations|spy)$", re.IGNORECASE)
 PATCH_CALLS = frozenset({"patch", "object", "setattr", "setenv", "delenv", "setitem", "delitem", "chdir", "syspath_prepend"})
 BOUNDARY_MODULES = frozenset(
     {
@@ -178,30 +168,15 @@ class Summary:
     weak: int = 0
     wiring: int = 0
     raises: int = 0
-    negative: bool = False
-    ordering: bool = False
-    timer: bool = False
-    records: bool = False
-    internal_wiring: int = 0
-    spy: int = 0
-    patches: int = 0
-    internal_targets: list[str] = field(default_factory=list)
     calls: set[str] = field(default_factory=set)
     raise_targets: set[str] = field(default_factory=set)
-    not_called: list[tuple[str, int]] = field(default_factory=list)
     xfail_loose: bool = False
-    read_counts: list[int] = field(default_factory=list)
-    compute_count: bool = False
 
     def merge_helper(self, other: Summary) -> None:
         self.strong += other.strong
         self.weak += other.weak
         self.wiring += other.wiring
         self.raises += other.raises
-        self.negative |= other.negative
-        self.ordering |= other.ordering
-        self.internal_wiring += other.internal_wiring
-        self.spy += other.spy
 
     @property
     def asserts(self) -> int:
@@ -457,46 +432,6 @@ def cannot_fail_line(nodes: list[ast.AST]) -> int | None:
     return min(lines, default=None)
 
 
-def is_negative_expr(node: ast.AST) -> bool:
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.Not):
-            return True
-        if isinstance(sub, (ast.List, ast.Dict, ast.Set, ast.Tuple)) and not (
-            getattr(sub, "elts", None) or getattr(sub, "keys", None)
-        ):
-            return True
-        if isinstance(sub, ast.Compare):
-            if any(isinstance(op, (ast.NotEq, ast.NotIn)) for op in sub.ops):
-                return True
-            if is_nonzero_exit(sub):
-                return True
-            if any(isinstance(c, ast.Constant) and c.value in (None, False) for c in sub.comparators) and not any(
-                isinstance(op, ast.IsNot) for op in sub.ops
-            ):
-                return True
-        if isinstance(sub, ast.Constant):
-            value = sub.value
-            if value is False or (isinstance(value, int) and not isinstance(value, bool) and 400 <= value < 600):
-                return True
-            if isinstance(value, str) and NEGATIVE_WORDS.search(value):
-                return True
-        if isinstance(sub, ast.Name) and NEGATIVE_WORDS.search(sub.id):
-            return True
-        if isinstance(sub, ast.Attribute) and NEGATIVE_WORDS.search(sub.attr):
-            return True
-    return False
-
-
-def is_nonzero_exit(compare: ast.Compare) -> bool:
-    return (
-        isinstance(compare.left, ast.Call)
-        and call_name(compare.left) == "main"
-        and any(
-            isinstance(c, ast.Constant) and type(c.value) is int and c.value != 0 for c in compare.comparators
-        )
-    )
-
-
 def is_fixture(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return any(
         dotted(d.func if isinstance(d, ast.Call) else d).split(".")[-1] == "fixture" for d in fn.decorator_list
@@ -506,13 +441,6 @@ def is_fixture(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
 def names_assigned(node: ast.Assign | ast.AnnAssign) -> set[str]:
     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
     return {sub.id for target in targets for sub in ast.walk(target) if isinstance(sub, ast.Name)}
-
-
-def has_ordering(node: ast.AST) -> bool:
-    return any(
-        isinstance(sub, ast.Compare) and any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in sub.ops)
-        for sub in ast.walk(node)
-    ) or any(isinstance(sub, ast.Call) and call_name(sub) in {"min", "max"} for sub in ast.walk(node))
 
 
 def is_boundary_target(target: str) -> bool:
@@ -766,8 +694,6 @@ class Scanner:
         for node in list(fn.decorator_list) + nodes:
             if isinstance(node, ast.Call) and call_name(node) in PATCH_CALLS:
                 target = self._patch_target(module, node)
-                if target is not None and target.startswith("repo:") and not is_boundary_target(target):
-                    summary.patches += 1
         for node in nodes:
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
@@ -794,7 +720,6 @@ class Scanner:
                 exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
                 if dotted(exc).split(".")[-1] in {"AssertionError", "Failed"} or dotted(exc).endswith("fail.Exception"):
                     summary.strong += 1
-                    summary.negative = True
             elif isinstance(node, ast.Call):
                 self._call(module, node, summary, patched, params, depth, stack + (id(fn),))
         if stack:
@@ -867,27 +792,17 @@ class Scanner:
             for sub in ast.walk(test)
             if isinstance(sub, ast.Attribute) and sub.attr in MOCK_WIRING_READS
         ]
-        if is_negative_expr(test):
-            summary.negative = True
-        if has_ordering(test):
-            summary.ordering = True
-        if reads or any(SPY_NAME.search(name) for name in names_in(test)):
-            summary.spy += 1
         if reads:
             summary.wiring += 1
-            if any(patched.get(dotted(sub.value).split(".")[0], False) for sub in reads):
-                summary.internal_wiring += 1
             for sub in reads:
                 if sub.attr in {"called", "call_count", "await_count", "awaited"} and isinstance(sub.value, ast.Attribute):
-                    zero = (
+                    (
                         isinstance(test, ast.UnaryOp)
                         or (
                             isinstance(test, ast.Compare)
                             and any(isinstance(c, ast.Constant) and c.value in (0, False) for c in test.comparators)
                         )
                     )
-                    if zero:
-                        summary.not_called.append((sub.value.attr, node.lineno))
         elif is_weak_test(test):
             summary.weak += 1
         else:
@@ -916,26 +831,14 @@ class Scanner:
             summary.strong += 1
         if name == "find" and (full == "hypothesis.find" or module.imports.get("find", ("", None))[0] == "hypothesis"):
             summary.strong += 1
-        if name in TIMERS or full in {"time.time", "time.time_ns"}:
-            summary.timer = True
-        if name in RECORDERS:
-            summary.records = True
         if name == "xfail" and full.endswith("pytest.xfail"):
             summary.xfail_loose = True
         if name in MOCK_WIRING_CALLS:
             summary.wiring += 1
-            summary.spy += 1
-            owner = dotted(node.func.value) if isinstance(node.func, ast.Attribute) else ""
-            if patched.get(owner.split(".")[0], False):
-                summary.internal_wiring += 1
-            if name in NOT_CALLED:
-                summary.negative = True
-                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Attribute):
-                    summary.not_called.append((node.func.value.attr, node.lineno))
+            dotted(node.func.value) if isinstance(node.func, ast.Attribute) else ""
             return
         if self._is_raises(node):
             summary.raises += 1
-            summary.negative = True
             for arg in node.args[1:2]:
                 summary.raise_targets |= names_in(arg)
             return
@@ -948,8 +851,6 @@ class Scanner:
                 summary.weak += 1
             else:
                 summary.strong += 1
-            if is_negative_expr(node) or name in {"assertFalse", "assertIsNone", "assertNotEqual", "assertNotIn"}:
-                summary.negative = True
             return
         helper = self.lookup_helper(module, node, params) if depth > 0 else None
         if helper is not None:
@@ -958,7 +859,6 @@ class Scanner:
                 sub = self.summarize(helper_module, helper_fn, depth - 1, stack)
                 if sub.asserts:
                     summary.merge_helper(sub)
-                    summary.negative |= bool(NEGATIVE_WORDS.search(helper_fn.name))
                     if sub.raises:
                         for arg in list(node.args) + [kw.value for kw in node.keywords]:
                             summary.raise_targets |= names_in(arg)
@@ -967,8 +867,6 @@ class Scanner:
         if RAISING_CALL.match(bare) or name in {"verify", "check"}:
             if helper is None or RAISING_CALL.match(bare):
                 summary.strong += 1
-                if is_negative_expr(node) or "not" in name or "raise" in name or "error" in name or "fail" in name:
-                    summary.negative = True
 
     def is_repo_import(self, module: PythonModule, name: str) -> bool:
         target, member = module.imports[name]
