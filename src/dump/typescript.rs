@@ -1391,16 +1391,72 @@ fn walk_ts_tests<'t>(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn collect_records(
     root: &Path,
     repo_id: &str,
     all_files: &[String],
 ) -> Result<Vec<DumpRecord>, ToolError> {
-    let idx = TsProdIndex::build(root, all_files)?;
+    collect_records_filtered(root, repo_id, all_files, None, None)
+}
+
+pub(super) fn collect_records_filtered(
+    root: &Path,
+    repo_id: &str,
+    all_files: &[String],
+    target_tests: Option<&HashSet<String>>,
+    extra_prod: Option<&HashSet<String>>,
+) -> Result<Vec<DumpRecord>, ToolError> {
+    let filtered_files: Vec<String>;
+    let index_files: &[String] = match target_tests {
+        Some(tset) => {
+            let ts_paths = load_tsconfig_paths(root);
+            let known: HashSet<String> = all_files
+                .iter()
+                .filter(|p| is_ts_source(p) && !is_non_prod_ts(p) && !crate::diff::is_generated_or_ignored_path(p))
+                .cloned()
+                .collect();
+            let mut needed: HashSet<String> = HashSet::new();
+            if let Some(ep) = extra_prod {
+                for p in ep {
+                    if known.contains(p) {
+                        needed.insert(p.clone());
+                    }
+                }
+            }
+            for p in tset {
+                if !is_ts_test_file(p) {
+                    continue;
+                }
+                if let Ok(src) = read_utf8_strip_bom(root, p) {
+                    if let Some(tree) = parse_ts_tree(&src, p) {
+                        for (_loc, spec, _mem) in ts_import_bindings(tree.root_node(), &src) {
+                            if let Some(target) = resolve_ts_specifier(p, &spec, &known, &ts_paths) {
+                                needed.insert(target);
+                            }
+                        }
+                    }
+                }
+            }
+            filtered_files = all_files
+                .iter()
+                .filter(|p| needed.contains(*p))
+                .cloned()
+                .collect();
+            &filtered_files
+        }
+        None => all_files,
+    };
+    let idx = TsProdIndex::build(root, index_files)?;
     let mut records = Vec::new();
     for path in all_files {
         if !is_ts_test_file(path) {
             continue;
+        }
+        if let Some(tset) = target_tests {
+            if !tset.contains(path) {
+                continue;
+            }
         }
         let src = read_utf8_strip_bom(root, path)?;
         let Some(tree) = parse_ts_tree(&src, path) else {

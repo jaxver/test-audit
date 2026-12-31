@@ -20,7 +20,13 @@ from typing import Any
 
 def _worker_run_one(req: dict[str, Any], pytest_mod: Any) -> dict[str, Any]:
     target_file = str(req["target_file"])
-    Path(target_file).write_text(str(req.get("mut_src") or ""), encoding="utf-8")
+    target_path = Path(target_file)
+    try:
+        if target_path.exists() and target_path.stat().st_nlink > 1:
+            target_path.unlink()
+    except OSError:
+        pass
+    target_path.write_text(str(req.get("mut_src") or ""), encoding="utf-8")
     test_arg = str(req.get("test_arg") or "")
     timeout_sec = float(req.get("timeout_sec") or 30)
 

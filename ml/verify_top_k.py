@@ -431,10 +431,31 @@ def aggregate_sut_matrix(
     }
 
 
+def _link_or_copy(src: str, dst: str) -> str:
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
+
+
+def _write_detached_bytes(path: Path, data: bytes) -> None:
+    try:
+        if path.exists() and path.stat().st_nlink > 1:
+            path.unlink()
+    except OSError:
+        pass
+    path.write_bytes(data)
+
+
+def _write_detached_text(path: Path, text: str) -> None:
+    _write_detached_bytes(path, text.encode("utf-8"))
+
+
 def _copy_isolated(root: Path, prefix: str = "testaudit-verify-") -> Path:
     tmp = Path(tempfile.mkdtemp(prefix=prefix))
     dest = tmp / "repo"
-    shutil.copytree(root, dest, symlinks=True, ignore=_COPY_IGNORES)
+    shutil.copytree(root, dest, symlinks=True, ignore=_COPY_IGNORES, copy_function=_link_or_copy)
     # Symlink node_modules instead of copying GBs for TS/Vitest Stryker runs
     nm = root / "node_modules"
     if nm.is_dir() and not (dest / "node_modules").exists():
@@ -538,7 +559,7 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
                 invalid += 1
                 continue
             mutants_run += 1
-            target.write_text(mut_src, encoding="utf-8")
+            _write_detached_text(target, mut_src)
             raw = None
             if runner is not None:
                 try:
@@ -598,7 +619,7 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
     finally:
         if runner is not None:
             runner.close()
-        target.write_bytes(orig_bytes)
+        _write_detached_bytes(target, orig_bytes)
 
     label, reason, stats = classify_sac(
         s=s_cnt, a=a_cnt, c=c_cnt, invalid=invalid,
@@ -686,7 +707,7 @@ def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutant
     s_cnt = a_cnt = c_cnt = invalid = vb_valid = ret_valid = ret_surv = del_ak = 0
     surviving_diffs: list[dict[str, Any]] = []
     try:
-        sut_path.write_text(schemata_src, encoding="utf-8")
+        _write_detached_text(sut_path, schemata_src)
         bp = cm._run_dotnet(["dotnet", "build", str(proj), *tfm_args, "--nologo", "-v", "q", *cm.MSBUILD_FAST_FLAGS], cwd=work, timeout_sec=180)
         if bp.returncode != 0:
             return "schemata_build_failed"
@@ -739,7 +760,7 @@ def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutant
                 elif outc == "C":
                     c_cnt += 1
     finally:
-        sut_path.write_text(orig_src, encoding="utf-8")
+        _write_detached_text(sut_path, orig_src)
 
     label, reason, stats = classify_sac(
         s=s_cnt, a=a_cnt, c=c_cnt, invalid=invalid,

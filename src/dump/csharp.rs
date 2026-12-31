@@ -512,6 +512,11 @@ struct CsHelperInfo {
     calls: Vec<String>,
     candidate: bool,
     call_sites: Vec<CsCall>,
+    member_reads: Vec<CsCall>,
+    local_env: HashMap<String, CsTypeHint>,
+    assertions: usize,
+    mock_setups: usize,
+    mock_verifies: usize,
     span: [usize; 2],
 }
 
@@ -782,25 +787,85 @@ fn finish_cs_type_body<'a, 't>(
         let calls: Vec<String> = walk_tree_nodes(*m).into_iter().filter_map(|n| {
             if n.kind() == "invocation_expression" {
                 let f = n.child_by_field_name("function")?;
-                if f.kind() == "identifier" { Some(node_text(&f, src).to_string()) } else { None }
+                let (recv, member) = cs_call_member(&f, src);
+                if recv == "__simple__" || recv == "this" {
+                    Some(member)
+                } else {
+                    None
+                }
             } else { None }
         }).collect();
         let lname = mname.to_lowercase();
-        let has_assert_call = walk_tree_nodes(*m).into_iter().any(|n| {
-            if n.kind() == "invocation_expression" {
-                if let Some(f) = n.child_by_field_name("function") {
-                    let (recv, member) = cs_call_member(&f, src);
-                    let lr = recv.to_lowercase();
-                    lr == "assert" || lr.ends_with(".assert") || member.to_lowercase().starts_with("assert")
-                        || member == "Verify" || member == "Should"
+        let (h_assertions, h_setups, h_verifies, _h_cf) = cs_test_signal_counts(*m, src);
+        let has_assert_call = h_assertions > 0
+            || h_verifies > 0
+            || walk_tree_nodes(*m).into_iter().any(|n| {
+                if n.kind() == "invocation_expression" {
+                    if let Some(f) = n.child_by_field_name("function") {
+                        let (recv, member) = cs_call_member(&f, src);
+                        let lr = recv.to_lowercase();
+                        lr == "assert"
+                            || lr.ends_with(".assert")
+                            || member.to_lowercase().starts_with("assert")
+                            || member == "AssertClean"
+                            || member == "Verify"
+                            || member == "Should"
+                            || member.starts_with("ShouldBe")
+                            || member.starts_with("ShouldNotBe")
+                            || member.starts_with("ShouldThrow")
+                            || member == "Fail"
+                            || member.starts_with("Throws")
+                    } else { false }
                 } else { false }
-            } else { false }
-        });
-        let candidate = lname.contains("assert") || lname.contains("verify") || lname.contains("check")
-            || lname.contains("expect") || lname.contains("validate") || has_assert_call;
+            });
+        let candidate = lname.contains("assert")
+            || lname.contains("verify")
+            || lname.contains("check")
+            || lname.contains("expect")
+            || lname.contains("validate")
+            || has_assert_call;
         let call_sites = extract_cs_calls(*m, src);
+        let member_reads = extract_cs_member_reads(*m, src);
+        let mut h_env: HashMap<String, CsTypeHint> = HashMap::new();
+        cs_scan_assignments(*m, src, &mut h_env);
         let hspan = [m.start_position().row + 1, m.end_position().row + 1];
-        helpers.insert(mname.clone(), CsHelperInfo { code, calls, candidate, call_sites, span: hspan });
+        helpers.insert(
+            mname.clone(),
+            CsHelperInfo {
+                code,
+                calls,
+                candidate,
+                call_sites,
+                member_reads,
+                local_env: h_env,
+                assertions: h_assertions,
+                mock_setups: h_setups,
+                mock_verifies: h_verifies,
+                span: hspan,
+            },
+        );
+    }
+    // 2-hop transitive propagation: mark helpers that call an asserting helper as candidates.
+    for _ in 0..2 {
+        let cur_cands: HashSet<String> = helpers
+            .iter()
+            .filter(|(_, h)| h.candidate)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut promoted: Vec<String> = Vec::new();
+        for (k, h) in &helpers {
+            if !h.candidate && h.calls.iter().any(|c| cur_cands.contains(c)) {
+                promoted.push(k.clone());
+            }
+        }
+        if promoted.is_empty() {
+            break;
+        }
+        for k in promoted {
+            if let Some(h) = helpers.get_mut(&k) {
+                h.candidate = true;
+            }
+        }
     }
 
     // Infer return types of test-class factory helpers like `private FooService CreateSut() => new FooService(...)`
@@ -872,7 +937,7 @@ fn finish_cs_type_body<'a, 't>(
         let mut queued_set: HashSet<String> = HashSet::new();
         for c in &calls {
             if let CsCall::Member { receiver: CsReceiver::Name(r), member } = c {
-                if r == "__simple__" {
+                if r == "__simple__" || r == "this" {
                     if let Some(h) = helpers.get(member) {
                         if h.candidate && queued_set.insert(member.clone()) { queued.push_back(member.clone()); }
                     }
@@ -880,22 +945,32 @@ fn finish_cs_type_body<'a, 't>(
             }
         }
         let mut extra_calls: Vec<CsCall> = Vec::new();
+        let mut extra_member_reads: Vec<CsCall> = Vec::new();
+        let (mut assertions, mut setups, mut verifies, cannot_fail) = cs_test_signal_counts(m, src);
         while let Some(hname) = queued.pop_front() {
             if let Some(h) = helpers.get(&hname) {
                 let hcode = h.code.replace(&mname, "test_fn");
                 inlined.push(hcode);
                 helper_line_spans.push(h.span);
+                assertions += h.assertions;
+                setups += h.mock_setups;
+                verifies += h.mock_verifies;
+                for (ek, ev) in &h.local_env {
+                    local_env.entry(ek.clone()).or_insert_with(|| ev.clone());
+                }
                 for cname in &h.calls {
                     if let Some(h2) = helpers.get(cname) {
                         if h2.candidate && queued_set.insert(cname.clone()) { queued.push_back(cname.clone()); }
                     }
                 }
                 extra_calls.extend(h.call_sites.clone());
+                extra_member_reads.extend(h.member_reads.clone());
             }
         }
         let mut all_calls = calls;
         all_calls.extend(extra_calls);
-        let (assertions, setups, verifies, cannot_fail) = cs_test_signal_counts(m, src);
+        let mut all_member_reads = member_reads;
+        all_member_reads.extend(extra_member_reads);
         let norm = strip_cs_comments(src, m.start_byte(), m.end_byte(), comment_ranges).replace(&mname, "test_fn");
         let start_line = m.start_position().row + 1;
         let end_pos = m.end_position();
@@ -912,7 +987,7 @@ fn finish_cs_type_body<'a, 't>(
             helper_line_spans,
             local_env,
             calls: all_calls,
-            member_reads,
+            member_reads: all_member_reads,
             assertions,
             mock_setups: setups,
             mock_verifies: verifies,
@@ -936,7 +1011,8 @@ fn strip_cs_comments(src: &str, start: usize, end: usize, comments: &[(usize, us
 }
 
 fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String>) -> (Vec<SutEntry>, HashMap<(String, String), usize>) {
-    let mut ids: Vec<usize> = Vec::new();
+    let mut class_ids: Vec<usize> = Vec::new();
+    let mut member_ids: Vec<usize> = Vec::new();
     let mut id_counts: HashMap<usize, usize> = HashMap::new();
     let mut add_ids = |v: Vec<usize>, out: &mut Vec<usize>| {
         for id in v {
@@ -950,13 +1026,13 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
         match call {
             CsCall::New { type_name } => {
                 let syms = index.class_symbols(type_name, &raw.namespace, &raw.usings);
-                add_ids(syms, &mut ids);
+                add_ids(syms, &mut class_ids);
             }
             CsCall::Member { receiver, member } => {
                 match receiver {
                     CsReceiver::NewType(ty) => {
                         let syms = index.methods_for_type(ty, &raw.namespace, &raw.usings, member);
-                        add_ids(syms, &mut ids);
+                        add_ids(syms, &mut member_ids);
                     }
                     CsReceiver::Name(name) => {
                         if name == "__simple__" { continue; }
@@ -965,7 +1041,7 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
                             for ty in [h.declared.clone(), h.inferred.clone()].into_iter().flatten() {
                                 let syms = index.methods_for_type(&ty, &raw.namespace, &raw.usings, member);
                                 if !syms.is_empty() {
-                                    add_ids(syms, &mut ids);
+                                    add_ids(syms, &mut member_ids);
                                     resolved = true;
                                 }
                             }
@@ -977,7 +1053,7 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
                                     for ty in [h.declared.clone(), h.inferred.clone()].into_iter().flatten() {
                                         if let Some(pt) = index.property_type(&ty, &raw.namespace, &raw.usings, prop) {
                                             let syms = index.methods_for_type(&pt, &raw.namespace, &raw.usings, member);
-                                            if !syms.is_empty() { add_ids(syms, &mut ids); resolved = true; }
+                                            if !syms.is_empty() { add_ids(syms, &mut member_ids); resolved = true; }
                                         }
                                     }
                                 }
@@ -986,7 +1062,7 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
                         if !resolved {
                             // static class call (e.g Calculator.Compute)
                             let syms = index.methods_for_type(name, &raw.namespace, &raw.usings, member);
-                            add_ids(syms, &mut ids);
+                            add_ids(syms, &mut member_ids);
                         }
                     }
                     CsReceiver::Unknown(txt) => {
@@ -995,7 +1071,7 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
                             if let Some(h) = env.get(simple) {
                                 for ty in [h.declared.clone(), h.inferred.clone()].into_iter().flatten() {
                                     let syms = index.methods_for_type(&ty, &raw.namespace, &raw.usings, member);
-                                    add_ids(syms, &mut ids);
+                                    add_ids(syms, &mut member_ids);
                                 }
                             }
                         }
@@ -1006,9 +1082,25 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
     }
     let mut map: HashMap<(String, String), SutEntry> = HashMap::new();
     let mut counts: HashMap<(String, String), usize> = HashMap::new();
-    for id in ids {
+    // Resolve member symbols first so we can scope class constructors to invoked members.
+    for id in member_ids {
         if let Some(sym) = index.symbols.get(id) {
             if test_files.contains(&sym.path) || is_non_production_cs(&sym.path) { continue; }
+            let key = (sym.path.clone(), sym.symbol.clone());
+            *counts.entry(key.clone()).or_insert(0) += *id_counts.get(&id).unwrap_or(&0);
+            map.entry(key).or_insert_with(|| SutEntry {
+                path: sym.path.clone(), symbol: sym.symbol.clone(), code: sym.code.clone(), line_span: sym.line_span,
+            });
+        }
+    }
+    for id in class_ids {
+        if let Some(sym) = index.symbols.get(id) {
+            if test_files.contains(&sym.path) || is_non_production_cs(&sym.path) { continue; }
+            let prefix = format!("{}.", sym.symbol);
+            let has_member = map.keys().any(|(p, s)| p == &sym.path && s.starts_with(&prefix));
+            if has_member {
+                continue;
+            }
             let key = (sym.path.clone(), sym.symbol.clone());
             *counts.entry(key.clone()).or_insert(0) += *id_counts.get(&id).unwrap_or(&0);
             map.entry(key).or_insert_with(|| SutEntry {
@@ -1021,18 +1113,125 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
     (out, counts)
 }
 
+fn cs_referenced_types(tests: &[CsTestRaw]) -> HashSet<String> {
+    let mut types: HashSet<String> = HashSet::new();
+    let push_ty = |raw: &str, out: &mut HashSet<String>| {
+        let base = cs_base_type_name(raw);
+        let simple = base.rsplit('.').next().unwrap_or(&base);
+        if simple.len() >= 3 && simple != "var" {
+            out.insert(simple.to_string());
+        }
+    };
+    for t in tests {
+        for h in t.local_env.values() {
+            if let Some(d) = &h.declared { push_ty(d, &mut types); }
+            if let Some(i) = &h.inferred { push_ty(i, &mut types); }
+        }
+        for c in t.calls.iter().chain(t.member_reads.iter()) {
+            match c {
+                CsCall::New { type_name } => push_ty(type_name, &mut types),
+                CsCall::Member { receiver: CsReceiver::NewType(ty), .. } => push_ty(ty, &mut types),
+                CsCall::Member { receiver: CsReceiver::Name(name), .. } if name != "__simple__" => {
+                    push_ty(name, &mut types);
+                }
+                _ => {}
+            }
+        }
+    }
+    types
+}
 
+#[allow(dead_code)]
 pub(super) fn collect_records(
     root: &Path,
     repo_id: &str,
     all_files: &[String],
 ) -> Result<Vec<DumpRecord>, ToolError> {
+    collect_records_filtered(root, repo_id, all_files, None, None)
+}
+
+pub(super) fn collect_records_filtered(
+    root: &Path,
+    repo_id: &str,
+    all_files: &[String],
+    target_tests: Option<&HashSet<String>>,
+    extra_prod: Option<&HashSet<String>>,
+) -> Result<Vec<DumpRecord>, ToolError> {
+    use rayon::prelude::*;
     let mut records: Vec<DumpRecord> = Vec::new();
-    // C# files: parse each .cs once
     let mut cs_index = CsIndex::new();
     let mut cs_tests: Vec<CsTestRaw> = Vec::new();
-    for path in all_files {
-        if !path.ends_with(".cs") { continue; }
+    let parse_paths: Vec<String> = match target_tests {
+        Some(tset) => {
+            // Phase 1: parse target test files only to gather referenced types.
+            let mut test_only_index = CsIndex::new();
+            let mut test_raws: Vec<CsTestRaw> = Vec::new();
+            let mut target_list: Vec<&String> = all_files
+                .iter()
+                .filter(|p| p.ends_with(".cs") && tset.contains(*p))
+                .collect();
+            target_list.sort();
+            for path in &target_list {
+                let full = root.join(path);
+                let bytes = fs::read(&full).map_err(|e| ToolError(format!("{}: {}", path, e)))?;
+                let text_owned = String::from_utf8_lossy(&bytes).into_owned();
+                let src = text_owned.strip_prefix('\u{feff}').unwrap_or(&text_owned).to_string();
+                let tree = match crate::csharp::parse_tree(&src) { Some(t) => t, None => continue };
+                let rootnode = tree.root_node();
+                let usings = cs_usings(rootnode, &src);
+                let comments = collect_node_ranges(rootnode, "comment");
+                let assert_helpers = super::collect_assertion_helpers("csharp", rootnode, &src);
+                process_cs_container(
+                    rootnode, &src, path, &comments, String::new(), &usings,
+                    &mut test_only_index, &mut test_raws, rootnode, &assert_helpers,
+                );
+            }
+            let ref_types = cs_referenced_types(&test_raws);
+            let ref_vec: Vec<String> = ref_types.into_iter().collect();
+            let candidates: Vec<&String> = all_files
+                .iter()
+                .filter(|p| {
+                    p.ends_with(".cs")
+                        && !tset.contains(*p)
+                        && !is_non_production_cs(p)
+                })
+                .collect();
+            let mut matched_prod: Vec<String> = candidates
+                .par_iter()
+                .filter_map(|p| {
+                    if extra_prod.is_some_and(|ep| ep.contains(*p)) {
+                        return Some((*p).clone());
+                    }
+                    let stem = p.rsplit('/').next().unwrap_or(p).strip_suffix(".cs").unwrap_or("");
+                    if ref_vec.iter().any(|t| stem == t.as_str() || stem.ends_with(t.as_str())) {
+                        return Some((*p).clone());
+                    }
+                    if ref_vec.is_empty() {
+                        return None;
+                    }
+                    let bytes = fs::read(root.join(p)).ok()?;
+                    let text = std::str::from_utf8(&bytes).ok()?;
+                    if ref_vec.iter().any(|t| {
+                        (text.contains("class ")
+                            || text.contains("record ")
+                            || text.contains("struct ")
+                            || text.contains("interface "))
+                            && super::contains_ident(text, t)
+                    }) {
+                        Some((*p).clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            matched_prod.extend(target_list.into_iter().cloned());
+            matched_prod.sort();
+            matched_prod.dedup();
+            matched_prod
+        }
+        None => all_files.iter().filter(|p| p.ends_with(".cs")).cloned().collect(),
+    };
+    for path in &parse_paths {
         let full = root.join(path);
         let bytes = fs::read(&full).map_err(|e| ToolError(format!("{}: {}", path, e)))?;
         let text_owned = String::from_utf8_lossy(&bytes).into_owned();
