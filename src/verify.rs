@@ -45,6 +45,10 @@ pub struct SurvivingDiff {
     pub op: String,
     pub before: String,
     pub after: String,
+    #[serde(default)]
+    pub ripr_stage: Option<String>,
+    #[serde(default)]
+    pub ret_delta: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,6 +110,12 @@ pub struct VerifyResponse {
     pub redundant_tests: Vec<String>,
     #[serde(default)]
     pub unchecked_outcomes: Vec<String>,
+    #[serde(default)]
+    pub redundancy_valid: Option<bool>,
+    #[serde(default)]
+    pub matrix_complete: Option<bool>,
+    #[serde(default)]
+    pub redundancy_status: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -258,6 +268,8 @@ mod tests {
                         op: "return-constant".into(),
                         before: "return x".into(),
                         after: "return None".into(),
+                        ripr_stage: None,
+                        ret_delta: None,
                     }],
                     mutants_run: None,
                     early_exit: false,
@@ -294,6 +306,9 @@ mod tests {
             elapsed_s: 0.9,
             redundant_tests: vec![],
             unchecked_outcomes: vec![],
+            redundancy_valid: None,
+            matrix_complete: None,
+            redundancy_status: None,
         };
         assert_eq!(summary_line(&resp), "test-audit: verified 2 test(s) (1 defect, 1 ok, 0 inconclusive, 1 skipped)");
         let formatted = format_surviving_diffs(&resp.verified[0].surviving_diffs);

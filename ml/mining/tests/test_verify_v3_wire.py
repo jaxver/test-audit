@@ -79,15 +79,37 @@ class AggregateSutMatrixTests(unittest.TestCase):
             for tid in ids
         ]
 
-    def test_duplicate_weaker_test_is_redundant(self):
+    def test_recorded_mutant_outcomes_yield_verified_redundancy(self):
+        site = {"file": "src/mod.py", "line": 5, "op": "return-constant", "before": "return x", "after": "return 1"}
+        sid = "src/mod.py:5:return-constant"
+        strong = self._item("test_strong", [], a=1)
+        strong["mutant_outcomes"] = [
+            {"site_id": sid, "file": "src/mod.py", "line": 5, "op": "return-constant", "outcome": "ASSERT_KILL"}
+        ]
+        weak = self._item("test_weak", [site], a=0)
+        weak["mutant_outcomes"] = [
+            {"site_id": sid, "file": "src/mod.py", "line": 5, "op": "return-constant", "outcome": "SURVIVED"}
+        ]
+        res = vtk.aggregate_sut_matrix([strong, weak], self._records("test_strong", "test_weak"), matrix_enabled=True)
+        self.assertEqual(res["redundant_tests"], ["test_weak"])
+        self.assertTrue(res["redundancy_valid"])
+        self.assertEqual(res["redundancy_status"], "verified")
+        self.assertEqual(res["groups"][0]["redundancy_status"], "verified")
+        self.assertEqual(res["unchecked_outcomes"], [])
+
+    def test_aggregate_never_fabricates_assert_kill_from_a_cnt(self):
         site = {"file": "src/mod.py", "line": 5, "op": "return-constant", "before": "return x", "after": "return 1"}
         items = [
             self._item("test_strong", [], a=2),
             self._item("test_weak", [site], a=0),
         ]
         res = vtk.aggregate_sut_matrix(items, self._records("test_strong", "test_weak"), matrix_enabled=True)
-        self.assertEqual(res["redundant_tests"], ["test_weak"])
-        self.assertEqual(res["unchecked_outcomes"], [])
+        self.assertEqual(res["redundant_tests"], [])
+        self.assertFalse(res["redundancy_valid"])
+        self.assertEqual(res["redundancy_status"], "suppressed_incomplete")
+        self.assertEqual(res["groups"][0]["redundant_tests"], [])
+        self.assertFalse(res["groups"][0]["redundancy_valid"])
+        self.assertEqual(res["groups"][0]["redundancy_status"], "suppressed_incomplete")
 
     def test_exact_unchecked_outcomes_for_surviving_sites(self):
         site_x = {"file": "src/mod.py", "line": 5, "op": "return-constant"}
