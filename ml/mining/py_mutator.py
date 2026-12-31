@@ -613,7 +613,7 @@ def classify_case_verdict(
             "after": str(m.get("after") or "")[:500],
             "verdict": outcome_verdicts[m["outcome"]],
         }
-        for m in valid
+        for m in vb
         if m.get("outcome") in outcome_verdicts
     ]
 

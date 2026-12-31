@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import argparse
 import concurrent.futures
 import json
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -76,6 +78,8 @@ def select_climb_mixed_repos(
     done_repos: Any = (),
     max_repos: int = 20,
     max_tests_per_repo: int = 15,
+    include_pure_per_lang: int = 0,
+    seed: int = 0,
 ) -> list[dict[str, Any]]:
     """Select reproducible mixed-row repos for one language, leak-guarded."""
     lang = _norm_lang(language)
@@ -97,13 +101,51 @@ def select_climb_mixed_repos(
         if s_val < 1 or a_val < 1:
             continue
         groups.setdefault(repo_id, []).append(row)
-    ranked = sorted(groups.items(), key=lambda kv: (-min(len(kv[1]), max_tests_per_repo), kv[0]))
+    ranked = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     selected: list[dict[str, Any]] = []
     for repo_id, items in ranked:
         if len(selected) >= max(0, int(max_repos)):
             break
         items_sorted = sorted(items, key=lambda r: str(r.get("id", "")))
         selected.append({"repo_id": repo_id, "rows": items_sorted[: max(0, int(max_tests_per_repo))]})
+
+    if include_pure_per_lang and int(include_pure_per_lang) > 0:
+        pure_pools: dict[str, list[dict[str, Any]]] = {"kill": [], "survive": []}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rec = row.get("record") if isinstance(row.get("record"), dict) else {}
+            if _norm_lang(rec.get("language") or row.get("language") or "") != lang:
+                continue
+            repo_id = _repo_id_of(row)
+            if not repo_id or repo_id in banned:
+                continue
+            s_val, a_val = _sac_of(row)
+            if s_val == 0 and a_val >= 1:
+                pure_pools["kill"].append(row)
+            elif s_val >= 1 and a_val == 0:
+                pure_pools["survive"].append(row)
+        rng = random.Random(f"{seed}:{lang}:pure")
+        picked: list[dict[str, Any]] = []
+        for key in ("kill", "survive"):
+            pool_rows = sorted(pure_pools[key], key=lambda r: str(r.get("id", "")))
+            if pool_rows:
+                k = min(int(include_pure_per_lang), len(pool_rows))
+                picked.extend(rng.sample(pool_rows, k))
+        by_repo = {spec["repo_id"]: spec for spec in selected}
+        seen_ids = {str(r.get("id", "")) for spec in selected for r in spec["rows"]}
+        for row in picked:
+            rid = _repo_id_of(row)
+            row_id = str(row.get("id", ""))
+            if row_id in seen_ids:
+                continue
+            spec = by_repo.get(rid)
+            if spec is None:
+                spec = {"repo_id": rid, "rows": []}
+                by_repo[rid] = spec
+                selected.append(spec)
+            spec["rows"].append(row)
+            seen_ids.add(row_id)
     return selected
 
 
@@ -143,6 +185,102 @@ def _write_dump_stub(tmp_dir: Path, records: list[dict[str, Any]]) -> Path:
     return stub
 
 
+def _resolve_py_venv(work_root: Path, py_venv: str | None) -> Path:
+    """Return a Python venv with pytest+coverage usable by py_mutator, or raise."""
+    def _has_deps(py: Path) -> bool:
+        try:
+            proc = subprocess.run(
+                [str(py), "-c", "import pytest, coverage"],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return proc.returncode == 0
+
+    if py_venv:
+        venv = Path(py_venv)
+        py = venv / "bin/python"
+        if not py.is_file() or not _has_deps(py):
+            raise RuntimeError(f"py-venv missing pytest/coverage: {venv}")
+        return venv
+
+    venv = work_root / "py_harvest_venv"
+    py = venv / "bin/python"
+    if not py.is_file():
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--system-site-packages", str(venv)],
+            capture_output=True, text=True, timeout=180, check=False,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        )
+    if not py.is_file():
+        raise RuntimeError("failed to create python harvest venv")
+    if not _has_deps(py):
+        subprocess.run(
+            [str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "pytest", "coverage"],
+            capture_output=True, text=True, timeout=300, check=False,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        )
+    if not _has_deps(py):
+        raise RuntimeError("python harvest venv lacks pytest/coverage")
+    return venv
+
+
+def _ensure_node_deps(repo_dir: Path, timeout_s: int = 300) -> None:
+    """Install node deps (and Stryker vitest runner) for a fresh TS clone, or raise."""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "CI": "1"}
+    repo_dir = Path(repo_dir)
+
+    def _stryker_ok() -> bool:
+        nm = repo_dir / "node_modules" / "@stryker-mutator"
+        return (nm / "core").is_dir() and (nm / "vitest-runner").is_dir()
+
+    def _run(cmd: list[str], timeout: int) -> bool:
+        try:
+            proc = subprocess.run(cmd, cwd=repo_dir, env=env, capture_output=True, text=True,
+                                  timeout=max(30, timeout), check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"[harvest] command failed {cmd[0]}: {exc}", file=sys.stderr)
+            return False
+        if proc.returncode != 0:
+            print(f"[harvest] install failed ({' '.join(cmd[:2])}): {(proc.stderr or proc.stdout)[-200:]}",
+                  file=sys.stderr)
+            return False
+        return True
+
+    if _stryker_ok():
+        return
+    if not (repo_dir / "node_modules").is_dir():
+        if (repo_dir / "pnpm-lock.yaml").is_file():
+            cmd = ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
+        elif (repo_dir / "yarn.lock").is_file():
+            cmd = ["yarn", "install", "--ignore-scripts"]
+        elif (repo_dir / "package-lock.json").is_file():
+            cmd = ["npm", "ci", "--ignore-scripts"]
+        else:
+            cmd = ["npm", "install", "--ignore-scripts"]
+        _run(cmd, timeout_s)
+    if not _stryker_ok():
+        _run(["npm", "install", "--no-save", "--ignore-scripts",
+              "@stryker-mutator/core", "@stryker-mutator/vitest-runner"], timeout_s)
+    if not _stryker_ok():
+        raise RuntimeError("node deps missing @stryker-mutator/core or vitest-runner")
+
+
+def _read_mutator_rows(mut_out: Path, skipped_out: Path) -> list[dict[str, Any]]:
+    """Read both emitted and skipped mutator rows; keep skipped rows with real outcomes."""
+    out: list[dict[str, Any]] = []
+    if mut_out.is_file():
+        out.extend(json.loads(line) for line in mut_out.read_text(encoding="utf-8").splitlines() if line.strip())
+    if skipped_out.is_file():
+        for line in skipped_out.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if (row.get("stats") or {}).get("all_mutant_outcomes"):
+                out.append(row)
+    return out
+
+
 def _run_upstream(
     language: str,
     repo_id: str,
@@ -151,6 +289,8 @@ def _run_upstream(
     *,
     work_root: Path,
     timeout_s: int,
+    py_venv: str | None = None,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Run the language mutator on the given mixed rows and return emitted mutator rows."""
     recs = [r["record"] for r in rows if isinstance(r.get("record"), dict)]
@@ -159,15 +299,27 @@ def _run_upstream(
     if language == "python":
         import py_mutator
 
+        venv = _resolve_py_venv(work_root, py_venv)
         out: list[dict[str, Any]] = []
         for rec in recs:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            per_timeout = timeout_s
+            if deadline is not None:
+                per_timeout = max(1, min(timeout_s, int(deadline - time.monotonic())))
             summary = py_mutator.run_case(
                 rec,
                 scratch=work_root,
-                timeout_sec=timeout_s,
+                timeout_sec=per_timeout,
                 work_dir_override=repo_dir,
+                venv_override=venv,
+                use_image_python=False,
             )
+            if not summary.get("runnable"):
+                continue
             label, reason, stats = py_mutator.classify_case_verdict(summary, rec)
+            if not (stats.get("all_mutant_outcomes") or []):
+                continue
             out.append({
                 "test_selector": rec.get("test_selector"),
                 "label": label,
@@ -184,6 +336,7 @@ def _run_upstream(
         if language == "typescript":
             import vitest_mutator
 
+            _ensure_node_deps(repo_dir, timeout_s=max(timeout_s, 300))
             vitest_mutator.run_repo(
                 repo_dir,
                 repo_id,
@@ -203,6 +356,7 @@ def _run_upstream(
                 stub,
                 mut_out,
                 limit=limit,
+                in_place=True,
                 skip_holdout_check=True,
                 skipped_out=skipped_out,
             )
@@ -222,9 +376,7 @@ def _run_upstream(
             )
         else:
             raise ValueError(f"unsupported language: {language}")
-        if not mut_out.is_file():
-            return []
-        return [json.loads(line) for line in mut_out.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return _read_mutator_rows(mut_out, skipped_out)
 
 
 def _harvest_one(
@@ -235,9 +387,14 @@ def _harvest_one(
     *,
     work_root: Path,
     timeout_s: int,
+    py_venv: str | None = None,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Map mutator rows back onto original mixed rows, preserving ids and sac_counts."""
-    mut_rows = _run_upstream(language, repo_id, rows, repo_dir, work_root=work_root, timeout_s=timeout_s)
+    mut_rows = _run_upstream(
+        language, repo_id, rows, repo_dir, work_root=work_root, timeout_s=timeout_s,
+        py_venv=py_venv, deadline=deadline,
+    )
     by_sel = {str((r.get("record") or {}).get("test_selector") or ""): r for r in rows}
     harvested: list[dict[str, Any]] = []
     for mrow in mut_rows:
@@ -246,6 +403,8 @@ def _harvest_one(
         if orig is None:
             continue
         stats = dict(mrow.get("stats") or {})
+        if not (stats.get("all_mutant_outcomes") or []):
+            continue
         stats.setdefault("all_mutant_outcomes", [])
         harvested.append({
             "id": orig.get("id"),
@@ -269,7 +428,9 @@ def harvest_repos(
     work_root: str | os.PathLike[str] = DEFAULT_WORK_ROOT,
     min_free_gib: float = 15.0,
     repo_timeout_s: int = 300,
+    per_test_timeout_s: int = 30,
     workers: int = 2,
+    py_venv: str | None = None,
     clone_fn: Callable[[str, Path, int], Path] | None = None,
     mutator_fn: Callable[[str, list[dict[str, Any]], Path, Path, int], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
@@ -286,6 +447,7 @@ def harvest_repos(
     stop = threading.Event()
     errors: list[str] = []
     emitted = 0
+    repos_done = 0
     skipped_low_disk = 0
     clone = clone_fn or clone_repo
 
@@ -294,10 +456,12 @@ def harvest_repos(
         return shutil.disk_usage(base).free / (1024 ** 3)
 
     def _handle(repo_spec: dict[str, Any]) -> None:
-        nonlocal emitted, skipped_low_disk
+        nonlocal emitted, repos_done, skipped_low_disk
         repo_id = str(repo_spec.get("repo_id") or "")
         rows = list(repo_spec.get("rows") or [])
         if stop.is_set():
+            with lock:
+                skipped_low_disk += 1
             return
         if _free_gib() < min_free_gib:
             with lock:
@@ -309,12 +473,16 @@ def harvest_repos(
             stop.set()
             return
         clone_dir = Path(tempfile.mkdtemp(prefix="repo_", dir=work_root_p))
+        deadline = time.monotonic() + max(1, int(repo_timeout_s))
         try:
             repo_dir = clone(repo_id, clone_dir, repo_timeout_s)
             if mutator_fn is not None:
-                harvested = mutator_fn(repo_id, rows, repo_dir, work_root_p, repo_timeout_s)
+                harvested = mutator_fn(repo_id, rows, repo_dir, work_root_p, per_test_timeout_s)
             else:
-                harvested = _harvest_one(lang, repo_id, rows, repo_dir, work_root=work_root_p, timeout_s=repo_timeout_s)
+                harvested = _harvest_one(
+                    lang, repo_id, rows, repo_dir, work_root=work_root_p,
+                    timeout_s=per_test_timeout_s, py_venv=py_venv, deadline=deadline,
+                )
             with lock:
                 with out_p.open("a", encoding="utf-8") as fh:
                     for row in harvested:
@@ -334,12 +502,14 @@ def harvest_repos(
                         dfh.flush()
         finally:
             shutil.rmtree(clone_dir, ignore_errors=True)
+            with lock:
+                repos_done += 1
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
         list(pool.map(_handle, repos))
     return {
         "repos_total": len(repos),
-        "repos_done": len(repos) - skipped_low_disk,
+        "repos_done": repos_done,
         "rows_emitted": emitted,
         "skipped_low_disk": skipped_low_disk,
         "stopped_low_disk": skipped_low_disk > 0,
@@ -357,6 +527,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--min-free-gib", type=float, default=15.0)
     ap.add_argument("--repo-timeout-s", type=int, default=300)
+    ap.add_argument("--per-test-timeout-s", type=int, default=30)
+    ap.add_argument("--py-venv", default=None, help="existing venv with pytest+coverage for python harvesting")
+    ap.add_argument("--include-pure-per-lang", type=int, default=0,
+                    help="also sample up to N all_kill and N all_survive rows per language")
     ap.add_argument("--max-tests-per-repo", type=int, default=15)
     ap.add_argument("--work-root", default=DEFAULT_WORK_ROOT)
     ap.add_argument("--canary-frac", type=float, default=0.2)
@@ -387,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
         done_repos=done_repos,
         max_repos=args.max_repos,
         max_tests_per_repo=args.max_tests_per_repo,
+        include_pure_per_lang=args.include_pure_per_lang,
+        seed=args.seed,
     )
     selected_repos = {spec["repo_id"] for spec in selected}
     assert not (selected_repos & canary_repos), f"canary_dev repo leak: {sorted(selected_repos & canary_repos)[:5]}"
@@ -400,7 +576,9 @@ def main(argv: list[str] | None = None) -> int:
         work_root=args.work_root,
         min_free_gib=args.min_free_gib,
         repo_timeout_s=args.repo_timeout_s,
+        per_test_timeout_s=args.per_test_timeout_s,
         workers=args.workers,
+        py_venv=args.py_venv,
     )
     print(json.dumps({"language": args.language, "selected_repos": len(selected), **summary}))
     return 0

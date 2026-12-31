@@ -399,7 +399,15 @@ def parse_stryker_report(
             kill_bucket = _classify_stryker_kill(status, status_reason, is_vb)
             del_kill_kind = _classify_stryker_kill(status, status_reason, True) if not is_vb else None
             kill_verdict = "ASSERT_KILL" if (kill_bucket if is_vb else del_kill_kind) == "A" else "CRASH_KILL"
-            line_no = ((m.get("location") or {}).get("start") or {}).get("line")
+            loc = m.get("location") or {}
+            loc_start = loc.get("start") or {}
+            loc_end = loc.get("end") or {}
+            line_no = loc_start.get("line")
+            loc_extra: dict[str, Any] = {}
+            if loc_start:
+                loc_extra["loc"] = {"start": loc_start, "end": loc_end}
+                if loc_start.get("line") == loc_end.get("line") and loc_start.get("column") is not None and loc_end.get("column") is not None:
+                    loc_extra["col_span"] = [loc_start["column"], loc_end["column"]]
             covered_ids = list(dict.fromkeys(str(x) for x in (m.get("coveredBy") or [])))
             killed_ids = list(dict.fromkeys(str(x) for x in (m.get("killedBy") or [])))
 
@@ -415,14 +423,26 @@ def parse_stryker_report(
                     stats_by_test[key]["ret_covered"] += 1
                 if cid not in killed_ids:
                     stats_by_test[key]["survived"] += 1
-                    outcomes_by_test.setdefault(key, []).append({
-                        "file": mut_file,
-                        "line": line_no,
-                        "op": mutator_name,
-                        "before": "",
-                        "after": mut_repl,
-                        "verdict": "SURVIVED",
-                    })
+                    if is_vb and status in ("survived", "killed"):
+                        outcomes_by_test.setdefault(key, []).append({
+                            "file": mut_file,
+                            "line": line_no,
+                            "op": mutator_name,
+                            "before": "",
+                            "after": mut_repl,
+                            "verdict": "SURVIVED",
+                            **loc_extra,
+                        })
+                    elif is_vb and status == "timeout":
+                        outcomes_by_test.setdefault(key, []).append({
+                            "file": mut_file,
+                            "line": line_no,
+                            "op": mutator_name,
+                            "before": "",
+                            "after": mut_repl,
+                            "verdict": "CRASH_KILL",
+                            **loc_extra,
+                        })
                     if is_vb:
                         stats_by_test[key]["S"] += 1
                         dl = diffs_by_test.setdefault(key, [])
@@ -442,14 +462,16 @@ def parse_stryker_report(
                     continue
                 key = f"{meta[0]}::{meta[1]}"
                 stats_by_test[key]["killed"] += 1
-                outcomes_by_test.setdefault(key, []).append({
-                    "file": mut_file,
-                    "line": line_no,
-                    "op": mutator_name,
-                    "before": "",
-                    "after": mut_repl,
-                    "verdict": kill_verdict,
-                })
+                if is_vb:
+                    outcomes_by_test.setdefault(key, []).append({
+                        "file": mut_file,
+                        "line": line_no,
+                        "op": mutator_name,
+                        "before": "",
+                        "after": mut_repl,
+                        "verdict": kill_verdict,
+                        **loc_extra,
+                    })
                 if is_vb:
                     stats_by_test[key]["vb_killed"] += 1
                     if kill_bucket == "A":

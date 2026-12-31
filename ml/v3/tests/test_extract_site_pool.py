@@ -10,6 +10,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent.parent / "v2"))
+sys.path.insert(0, str(HERE.parent.parent / "mining"))
 
 import extract_site_pool as esp  # noqa: E402
 
@@ -693,6 +694,258 @@ class TestHarvestRealSites(unittest.TestCase):
             self.assertTrue(summary2["stopped_low_disk"])
             self.assertEqual(summary2["rows_emitted"], 0)
             self.assertFalse(out_path2.exists())
+
+
+class TestBehavioralOutcomesAndSpanPrecision(unittest.TestCase):
+    def test_py_classify_excludes_non_behavioral_delete(self):
+        import py_mutator
+        summary = {"runnable": True, "mutants": [
+            {"file": "a.py", "line": 1, "op": "relational-flip", "before": "x > 0", "after": "x <= 0", "outcome": "survived"},
+            {"file": "a.py", "line": 2, "op": "return-constant", "before": "x", "after": "0", "outcome": "caught-assert"},
+            {"file": "a.py", "line": 3, "op": "delete-statement", "before": "pass", "after": "", "outcome": "survived"},
+            {"file": "a.py", "line": 4, "op": "relational-flip", "before": "a == b", "after": "a != b", "outcome": "caught-crash"},
+        ]}
+        _label, _reason, stats = py_mutator.classify_case_verdict(summary)
+        outcomes = stats["all_mutant_outcomes"]
+        self.assertEqual(len(outcomes), 3)
+        self.assertNotIn("delete-statement", [o["op"] for o in outcomes])
+        self.assertEqual({o["verdict"] for o in outcomes}, {"SURVIVED", "ASSERT_KILL", "CRASH_KILL"})
+
+    def test_csharp_helper_behavioral_only(self):
+        import csharp_mutator
+        rec = {"sut_file_path": "src/A.cs"}
+        self.assertIsNone(csharp_mutator._cs_all_outcome(
+            rec, {"is_vb": False, "line": 3, "op": "delete-statement", "before": "x", "after": ""}, "S"))
+        entry = csharp_mutator._cs_all_outcome(
+            rec, {"is_vb": True, "line": 5, "op": "relational-flip", "before": "a > b", "after": "a <= b"}, "A")
+        self.assertEqual(entry["verdict"], "ASSERT_KILL")
+        self.assertEqual(entry["file"], "src/A.cs")
+        self.assertIsNone(csharp_mutator._cs_all_outcome(
+            rec, {"is_vb": True, "line": 5, "op": "relational-flip"}, "invalid"))
+
+    def test_rust_schemata_excludes_deletion_and_carries_col_span(self):
+        import rust_mutator
+        from rust_schemata import SchemataOutcome
+        outcomes = [
+            SchemataOutcome({"file": "src/lib.rs", "span": {"start": {"line": 5, "column": 8}, "end": {"line": 5, "column": 14}},
+                             "genre": "BinaryOperator", "replacement": "a <= b"}, "CaughtMutant", "A", 0.1),
+            SchemataOutcome({"file": "src/lib.rs", "span": {"start": {"line": 6, "column": 1}, "end": {"line": 6, "column": 2}},
+                             "genre": "FnValue", "replacement": "()"}, "MissedMutant", None, 0.1),
+            SchemataOutcome({"file": "src/lib.rs", "span": {"start": {"line": 7, "column": 1}, "end": {"line": 7, "column": 2}},
+                             "genre": "FnValue", "replacement": "0"}, "MissedMutant", None, 0.1),
+        ]
+        _label, _reason, stats = rust_mutator.parse_schemata_outcomes(outcomes, 0, rec={"test_selector": "t"})
+        all_out = stats["all_mutant_outcomes"]
+        self.assertEqual(len(all_out), 2)
+        self.assertEqual([o["verdict"] for o in all_out], ["ASSERT_KILL", "SURVIVED"])
+        self.assertEqual(all_out[0]["col_span"], [8, 14])
+        self.assertEqual(all_out[0]["loc"]["start"]["line"], 5)
+
+    def test_vitest_stryker_statuses_and_col_span(self):
+        import vitest_mutator
+        report = {
+            "testFiles": {"t.ts": {"tests": [{"id": "t1", "name": "does x"}]}},
+            "files": {"src/a.ts": {"mutants": [
+                {"status": "Survived", "mutatorName": "RelationalOperator", "replacement": "a <= b",
+                 "location": {"start": {"line": 3, "column": 4}, "end": {"line": 3, "column": 10}},
+                 "coveredBy": ["t1"], "killedBy": []},
+                {"status": "Killed", "mutatorName": "RelationalOperator", "replacement": "a >= b",
+                 "statusReason": "AssertionError: expected 1 to be 2",
+                 "location": {"start": {"line": 3, "column": 12}, "end": {"line": 3, "column": 18}},
+                 "coveredBy": ["t1"], "killedBy": ["t1"]},
+                {"status": "Timeout", "mutatorName": "ArithmeticOperator", "replacement": "a - b",
+                 "location": {"start": {"line": 4, "column": 1}, "end": {"line": 4, "column": 6}},
+                 "coveredBy": ["t1"], "killedBy": []},
+                {"status": "RuntimeError", "mutatorName": "ArithmeticOperator", "replacement": "a * b",
+                 "coveredBy": ["t1"], "killedBy": []},
+                {"status": "Pending", "mutatorName": "ArithmeticOperator", "replacement": "a / b",
+                 "coveredBy": ["t1"], "killedBy": []},
+                {"status": "NoCoverage", "mutatorName": "ArithmeticOperator", "replacement": "a % b",
+                 "coveredBy": ["t1"], "killedBy": []},
+                {"status": "Survived", "mutatorName": "BlockStatement", "replacement": "{}",
+                 "location": {"start": {"line": 6, "column": 1}, "end": {"line": 6, "column": 3}},
+                 "coveredBy": ["t1"], "killedBy": []},
+                {"status": "Survived", "mutatorName": "StringLiteral", "replacement": '""',
+                 "coveredBy": ["t1"], "killedBy": []},
+            ]}},
+        }
+        skipped: list[dict] = []
+        rows = vitest_mutator.parse_stryker_report(report, "repo_x", skipped_out=skipped)
+        emitted = rows or skipped
+        self.assertEqual(len(emitted), 1)
+        outcomes = emitted[0]["stats"]["all_mutant_outcomes"]
+        self.assertEqual([o["verdict"] for o in outcomes], ["SURVIVED", "ASSERT_KILL", "CRASH_KILL"])
+        self.assertEqual(outcomes[0]["col_span"], [4, 10])
+        self.assertEqual(outcomes[1]["col_span"], [12, 18])
+        self.assertEqual(outcomes[2]["col_span"], [1, 6])
+        self.assertTrue(all(o["op"] != "BlockStatement" for o in outcomes))
+
+    def test_align_col_span_and_identical_for_both_classes(self):
+        code = "export function ok(x: number) {\n  if (a > 0 && b < 5) {\n    return x;\n  }\n  return 0;\n}\n"
+        span = esp.align_mut_char_span(code, [40, 45], 41, before="", after="", col_span=[6, 11])
+        self.assertIsNotNone(span)
+        line_base = code.index("\n", 0) + 1
+        self.assertEqual(span, [line_base + 6, line_base + 11])
+        self.assertTrue(0 < span[0] < span[1] <= len(code))
+        outcomes = [
+            {"file": "./src/ok.ts", "line": 41, "op": "BooleanOperator", "before": "", "after": "false",
+             "verdict": "SURVIVED", "col_span": [6, 11]},
+            {"file": "src/ok.ts", "line": 41, "op": "BooleanOperator", "before": "", "after": "true",
+             "verdict": "ASSERT_KILL", "col_span": [15, 20]},
+        ]
+        rec = {"repo_id": "r", "language": "typescript", "test_id": "t", "test_selector": "tests::t",
+               "sut_file_path": "src/ok.ts", "sut_line_span": [40, 45],
+               "resolved_sut": [{"path": "src/ok.ts", "code": code, "line_span": [40, 45]}]}
+        row = {"id": "r1", "repo_id": "r", "language": "typescript", "record": rec,
+               "sac_counts": {"S": 1, "A": 1, "C": 0}, "stats": {"all_mutant_outcomes": outcomes}}
+        sites, _audit = esp.build_site_pool([row], real_outcomes_only=True)
+        self.assertEqual(len(sites), 2)
+        self.assertEqual(len({tuple(s["mut_char_span"]) for s in sites}), 2)
+        self.assertEqual(sites[0]["sut_file"], "src/ok.ts")
+        self.assertEqual(sites[1]["sut_file"], "src/ok.ts")
+        self.assertEqual(code[sites[0]["mut_char_span"][0]:sites[0]["mut_char_span"][1]], "a > 0")
+        self.assertEqual(code[sites[1]["mut_char_span"][0]:sites[1]["mut_char_span"][1]], "b < 5")
+
+    def test_secondary_sut_span_selected_by_line(self):
+        entry1 = {"path": "src/a.py", "code": "def a():\n    return 1\n", "line_span": [40, 45]}
+        entry2 = {"path": "src/a.py", "code": "def b(x):\n    if x > 0:\n        return x\n", "line_span": [100, 105]}
+        entries = [entry1, entry2]
+        self.assertEqual(esp._match_sut_entry(entries, "src/a.py", 102)["line_span"], [100, 105])
+        self.assertEqual(esp._match_sut_entry(entries, "src/a.py", 41)["line_span"], [40, 45])
+        self.assertIsNone(esp._match_sut_entry(entries, "other.py", 102))
+        rec = {"repo_id": "r", "language": "python", "test_id": "t", "test_selector": "tests::t",
+               "sut_file_path": "src/a.py", "sut_line_span": [1, 3], "resolved_sut": entries}
+        outcomes = [{"file": "src/a.py", "line": 102, "op": "relational-flip", "before": "x > 0",
+                     "after": "x <= 0", "verdict": "SURVIVED"}]
+        row = {"id": "r2", "repo_id": "r", "language": "python", "record": rec,
+               "sac_counts": {"S": 1, "A": 0, "C": 0}, "stats": {"all_mutant_outcomes": outcomes}}
+        sites, _ = esp.build_site_pool([row], real_outcomes_only=True)
+        self.assertEqual(len(sites), 1)
+        site = sites[0]
+        self.assertEqual(site["sut_span"], [100, 105])
+        self.assertEqual(site["mut_rel_line"], 2)
+        s, e2 = site["mut_char_span"]
+        self.assertEqual(entry2["code"][s:e2], "x > 0")
+
+    def test_boundary_flip_off_by_one_is_true_unchecked(self):
+        self.assertEqual(esp.classify_equivalence_bucket({"before": "x > a", "after": "x >= a"}), "likely_true_behavioral")
+        code = "def f(x, a):\n    if x > a:\n        return x\n    return 0\n"
+        site = {"verdict": "SURVIVED", "language": "python", "sut_s_count": 2,
+                "op": "relational-flip", "before": "x > a", "after": "x >= a",
+                "mut_rel_line": 1, "test_id": "test_ok"}
+        row = {"record": {"language": "python", "test_id": "test_ok"}}
+        self.assertEqual(esp.classify_scrub_tag(site, code, row), "TRUE_UNCHECKED_DEFECT")
+        self.assertEqual(esp.classify_equivalence_bucket({"before": "x > 0", "after": "x >= 0"}), "boundary_zero_equiv")
+
+    def test_survivor_only_audit_and_real_survivor_scrub_counts(self):
+        code = "def f(x, a):\n    if x > a:\n        return x\n    return 0\n"
+        outcomes = [
+            {"file": "src/a.py", "line": 41, "op": "relational-flip", "before": "x > a", "after": "x >= a", "verdict": "SURVIVED"},
+            {"file": "src/a.py", "line": 41, "op": "relational-flip", "before": "x > a", "after": "x >= a", "verdict": "ASSERT_KILL"},
+        ]
+        rec = {"repo_id": "r", "language": "python", "test_id": "test_ok", "test_selector": "tests::t",
+               "sut_file_path": "src/a.py", "sut_line_span": [40, 45],
+               "resolved_sut": [{"path": "src/a.py", "code": code, "line_span": [40, 45]}]}
+        row = {"id": "r3", "repo_id": "r", "language": "python", "record": rec,
+               "sac_counts": {"S": 1, "A": 1, "C": 0}, "stats": {"all_mutant_outcomes": outcomes}}
+        _sites, audit = esp.build_site_pool([row], real_outcomes_only=True)
+        self.assertEqual(audit["overall"]["total"], 1)
+        self.assertEqual(audit["counts_by_provenance_and_language"]["real_survivor"]["python"], 1)
+        self.assertEqual(sum(audit["scrub_tag_counts"]["overall"].values()), 1)
+
+
+class TestHarvestFollowups(unittest.TestCase):
+    def _row(self, rid, repo, lang="python", s=1, a=1, c=0):
+        rec = {"repo_id": repo, "language": lang, "test_id": rid, "test_selector": f"t::{rid}"}
+        return {"id": rid, "repo_id": repo, "language": lang, "record": rec,
+                "sac_counts": {"S": s, "A": a, "C": c}}
+
+    def test_read_mutator_rows_retains_skipped_with_outcomes(self):
+        import harvest_real_sites as hrs
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mut_out = tmp_path / "m.jsonl"
+            skipped = tmp_path / "s.jsonl"
+            mut_out.write_text(json.dumps({"test_selector": "t1", "stats": {"all_mutant_outcomes": [{"op": "x"}]}}) + "\n", encoding="utf-8")
+            skipped.write_text(
+                json.dumps({"test_selector": "t2", "stats": {"all_mutant_outcomes": [{"op": "y"}]}}) + "\n"
+                + json.dumps({"test_selector": "t3", "stats": {"all_mutant_outcomes": []}}) + "\n",
+                encoding="utf-8",
+            )
+            rows = hrs._read_mutator_rows(mut_out, skipped)
+            self.assertEqual([r["test_selector"] for r in rows], ["t1", "t2"])
+
+    def test_harvest_one_drops_empty_outcomes(self):
+        from unittest import mock
+
+        import harvest_real_sites as hrs
+        rows = [self._row("a1", "repo_a"), self._row("a2", "repo_a")]
+        fake = [
+            {"test_selector": "t::a1", "label": None, "stats": {"all_mutant_outcomes": []}},
+            {"test_selector": "t::a2", "label": None, "stats": {"all_mutant_outcomes": [{"op": "relational-flip", "verdict": "ASSERT_KILL"}]}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hrs, "_run_upstream", return_value=fake):
+            out = hrs._harvest_one("python", "repo_a", rows, Path(tmp), work_root=Path(tmp), timeout_s=10)
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0]["id"], "a2")
+            self.assertEqual(out[0]["stats"]["all_mutant_outcomes"][0]["verdict"], "ASSERT_KILL")
+
+    def test_include_pure_per_lang_sampling(self):
+        import harvest_real_sites as hrs
+        rows = [
+            self._row("m1", "repo_m"),
+            self._row("k1", "repo_k", s=0, a=2),
+            self._row("k2", "repo_k2", s=0, a=1),
+            self._row("v1", "repo_v", s=2, a=0),
+            self._row("v2", "repo_v2", s=3, a=0),
+        ]
+        base = hrs.select_climb_mixed_repos(rows, "python")
+        self.assertEqual([s["repo_id"] for s in base], ["repo_m"])
+        sel = hrs.select_climb_mixed_repos(rows, "python", include_pure_per_lang=1, seed=0)
+        ids = sorted(str(r["id"]) for spec in sel for r in spec["rows"])
+        self.assertEqual(len(ids), 3)
+        self.assertIn("m1", ids)
+        kills = [i for i in ids if i.startswith("k")]
+        survives = [i for i in ids if i.startswith("v")]
+        self.assertEqual((len(kills), len(survives)), (1, 1))
+        sel2 = hrs.select_climb_mixed_repos(rows, "python", include_pure_per_lang=1, seed=0)
+        self.assertEqual(ids, sorted(str(r["id"]) for spec in sel2 for r in spec["rows"]))
+
+    def test_cuda_visible_devices_set_unconditionally(self):
+        import os
+        import subprocess
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": "1"}
+        code = (f"import sys, os; sys.path.insert(0, {str(HERE.parent)!r}); "
+                "import harvest_real_sites; print(os.environ['CUDA_VISIBLE_DEVICES'])")
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(proc.stdout.strip(), "")
+
+    def test_repos_done_and_low_disk_accounting(self):
+        import harvest_real_sites as hrs
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repos = [{"repo_id": "repo_a", "rows": [self._row("a1", "repo_a")]},
+                     {"repo_id": "repo_b", "rows": [self._row("b1", "repo_b")]}]
+            summary = hrs.harvest_repos(
+                repos, "python", out_path=tmp_path / "o.jsonl", done_file=tmp_path / "d.txt",
+                work_root=tmp_path / "w", min_free_gib=1e9, workers=1,
+            )
+            self.assertEqual(summary["repos_done"], 0)
+            self.assertEqual(summary["skipped_low_disk"], 2)
+            self.assertTrue(summary["stopped_low_disk"])
+
+            def bad_clone(repo_id, dest_dir, timeout_s):
+                raise RuntimeError("clone boom")
+
+            summary2 = hrs.harvest_repos(
+                repos[:1], "python", out_path=tmp_path / "o2.jsonl", done_file=tmp_path / "d2.txt",
+                work_root=tmp_path / "w", min_free_gib=0.0, workers=1, clone_fn=bad_clone,
+            )
+            self.assertEqual(summary2["repos_done"], 1)
+            self.assertEqual(summary2["rows_emitted"], 0)
+            self.assertTrue(summary2["errors"])
+            self.assertEqual((tmp_path / "d2.txt").read_text(encoding="utf-8").strip(), "repo_a")
+            self.assertEqual(list((tmp_path / "w").iterdir()), [])
 
 
 if __name__ == "__main__":

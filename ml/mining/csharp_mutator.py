@@ -196,6 +196,23 @@ def classify_dotnet_outcome(
     return "C"
 
 
+def _cs_all_outcome(rec: dict[str, Any], m: dict[str, Any], outcome: str) -> dict[str, Any] | None:
+    """Behavioral-only all_mutant_outcomes entry for one evaluated covered mutant."""
+    if not m.get("is_vb"):
+        return None
+    verdict = {"S": "SURVIVED", "A": "ASSERT_KILL", "C": "CRASH_KILL"}.get(outcome)
+    if not verdict:
+        return None
+    return {
+        "file": str(rec.get("sut_file_path") or ""),
+        "line": m.get("line"),
+        "op": str(m.get("op") or ""),
+        "before": str(m.get("before") or "")[:500],
+        "after": str(m.get("after") or "")[:500],
+        "verdict": verdict,
+    }
+
+
 def _replace_outside_strings(line: str, old: str, new: str, *, word_boundary: bool = False) -> str | None:
     """Replace the first occurrence of `old` outside C# string/char literals and // comments."""
     n = len(line)
@@ -721,17 +738,10 @@ def run_repo(
                                 if outcome == "invalid":
                                     inv_cnt += 1
                                     continue
-                                verdict = {"S": "SURVIVED", "A": "ASSERT_KILL", "C": "CRASH_KILL"}.get(outcome)
-                                if verdict:
-                                    all_mutant_outcomes.append({
-                                        "file": str(rec.get("sut_file_path") or ""),
-                                        "line": m.get("line"),
-                                        "op": str(m.get("op") or ""),
-                                        "before": str(m.get("before") or "")[:500],
-                                        "after": str(m.get("after") or "")[:500],
-                                        "verdict": verdict,
-                                    })
                                 if m["is_vb"]:
+                                    entry = _cs_all_outcome(rec, m, outcome)
+                                    if entry:
+                                        all_mutant_outcomes.append(entry)
                                     vb_valid += 1
                                     if m["is_ret"]:
                                         ret_valid += 1

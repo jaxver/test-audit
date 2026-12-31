@@ -143,6 +143,7 @@ def align_mut_char_span(
     mut_line: int | None,
     before: str | None = None,
     after: str | None = None,
+    col_span: list[int] | tuple[int, int] | None = None,
 ) -> list[int] | None:
     """Map a mutant line/token to [start_char, end_char] inside sut_code.
 
@@ -168,6 +169,16 @@ def align_mut_char_span(
             rel = int(mut_line) - int(sut_line_span[0])
         except (TypeError, ValueError):
             rel = None
+
+    if rel is not None and 0 <= rel < len(lines) and isinstance(col_span, list | tuple) and len(col_span) == 2:
+        try:
+            cs, ce = int(col_span[0]), int(col_span[1])
+        except (TypeError, ValueError):
+            cs, ce = -1, -1
+        line_text = lines[rel].rstrip("\r\n")
+        if 0 <= cs < ce <= len(line_text):
+            base = offsets[rel]
+            return [base + cs, base + ce]
 
     if rel is not None and 0 <= rel < len(lines):
         line = lines[rel]
@@ -468,8 +479,6 @@ def classify_equivalence_bucket(site: dict[str, Any], sut_code: str | None = Non
         return "early_guard_negative_test"
 
     if before != after:
-        if _strict_boundary_flip(before, after):
-            return "boundary_zero_equiv"
         if (_ZEROISH_RE.search(before) or _ZEROISH_RE.search(after)) and _ops(before) != _ops(after):
             return "boundary_zero_equiv"
 
@@ -629,17 +638,41 @@ def _norm_rel_path(path: Any) -> str:
     return p
 
 
-def _match_sut_entry(sut_entries: list[dict[str, Any]], mut_file: str) -> dict[str, Any] | None:
-    """Match a mutant file path to a resolved_sut entry (suffix-tolerant, falls back to [0])."""
+def _match_sut_entry(
+    sut_entries: list[dict[str, Any]],
+    mut_file: str,
+    mut_line: int | None = None,
+) -> dict[str, Any] | None:
+    """Match a mutant file/line to a resolved_sut entry (suffix-tolerant, line-span aware)."""
     if not sut_entries:
         return None
     target = _norm_rel_path(mut_file)
     if target:
-        for entry in sut_entries:
-            epath = _norm_rel_path(entry.get("path") or "")
-            if epath and (epath == target or epath.endswith("/" + target) or target.endswith("/" + epath)):
-                return entry
-    return sut_entries[0]
+        matches = [
+            entry for entry in sut_entries
+            if (epath := _norm_rel_path(entry.get("path") or ""))
+            and (epath == target or epath.endswith("/" + target) or target.endswith("/" + epath))
+        ]
+        if matches:
+            if mut_line not in (None, ""):
+                try:
+                    mn = int(mut_line)
+                except (TypeError, ValueError):
+                    mn = None
+                if mn is not None:
+                    for entry in matches:
+                        span = entry.get("line_span")
+                        if isinstance(span, list | tuple) and len(span) == 2:
+                            try:
+                                lo, hi = int(span[0]), int(span[1])
+                            except (TypeError, ValueError):
+                                continue
+                            if lo <= mn <= hi:
+                                return entry
+            return matches[0]
+    if len(sut_entries) == 1:
+        return sut_entries[0]
+    return None
 
 
 def _sut_span_of(rec: dict[str, Any], sut_entries: list[dict[str, Any]]) -> list[int] | None:
@@ -862,11 +895,9 @@ def build_site_pool(
                 if raw_verdict not in ("SURVIVED", "ASSERT_KILL"):
                     continue
                 mut_file = str(item.get("file") or "")
-                entry = _match_sut_entry(sut_entries, mut_file)
+                entry = _match_sut_entry(sut_entries, mut_file, item.get("line"))
                 entry_code = str((entry or {}).get("code") or sut_code)
-                entry_span = _sut_span_of(rec, [entry]) if (entry is not None and entry is not sut_entries[0]) else sut_span
-                if entry_span is None:
-                    entry_span = sut_span
+                entry_span = (_sut_span_of({}, [entry]) or sut_span) if entry is not None else sut_span
                 mut_line = item.get("line")
                 try:
                     mut_line_int = int(mut_line) if mut_line not in (None, "") else None
@@ -875,11 +906,13 @@ def build_site_pool(
                 before = str(item.get("before") or "")
                 after = str(item.get("after") or "")
                 rel = (mut_line_int - entry_span[0]) if (mut_line_int is not None and entry_span) else None
-                span = align_mut_char_span(entry_code, entry_span, mut_line_int, before, after)
+                span = align_mut_char_span(
+                    entry_code, entry_span, mut_line_int, before, after, col_span=item.get("col_span")
+                )
                 is_survived = raw_verdict == "SURVIVED"
                 site = _site_record(
                     row,
-                    sut_file=mut_file or str((entry or {}).get("path") or sut_file_default),
+                    sut_file=_norm_rel_path(mut_file) or _norm_rel_path((entry or {}).get("path") or sut_file_default),
                     sut_span=entry_span,
                     mut_line=mut_line_int,
                     mut_rel_line=rel,
@@ -892,8 +925,9 @@ def build_site_pool(
                     sut_code=entry_code,
                 )
                 sites.append(site)
-                audit_entries.append(site)
-                audit_entries_by_lang[language].append(site)
+                if is_survived:
+                    audit_entries.append(site)
+                    audit_entries_by_lang[language].append(site)
             continue
 
         # Source 1: logged surviving mutants
@@ -1163,7 +1197,7 @@ def build_site_pool(
     scrub_overall = {tag: 0 for tag in SCRUB_TAGS}
     scrub_by_lang: dict[str, dict[str, int]] = {}
     for site in sites:
-        if site.get("provenance") != "logged_survivor":
+        if site.get("provenance") not in ("logged_survivor", "real_survivor"):
             continue
         tag = str(site.get("scrub_tag") or "")
         if tag not in scrub_overall:
