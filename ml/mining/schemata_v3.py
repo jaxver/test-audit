@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -466,6 +467,10 @@ class MutantSite:
     op: str
     is_guard_fallthrough: bool = False
     guard_return_site_id: str | None = None
+    before: str | None = None
+    after: str | None = None
+    line_text: str | None = None
+    field_names: tuple[str, ...] | list[str] = ()
 
 
 class FaultMatrix:
@@ -590,3 +595,225 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
         "redundant_tests": redundant_tests,
         "reached_sites": reached_sites,
     }
+
+
+# ---------------------------------------------------------------------------
+# SAPIENT dual-axis (outer survival x inner sibling-test affinity) scheduling
+# ---------------------------------------------------------------------------
+
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LITERAL_RE = re.compile(
+    r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|-?\d+(?:\.\d+)?"""
+)
+_KEYWORDS = frozenset(
+    {
+        "and", "as", "assert", "break", "class", "continue", "def", "del", "elif",
+        "else", "except", "False", "finally", "for", "from", "global", "if", "import",
+        "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise",
+        "return", "True", "try", "while", "with", "yield",
+    }
+)
+_BOUNDARY_OP_TOKENS = (
+    "branch", "condition", "relational", "logical", "flip", "negate",
+    "boundary", "compare",
+)
+_BOUNDARY_TEST_RE = re.compile(
+    r'""|\'\'|\[\s*\]|\{\s*\}|\b(?:null|None|nil|undefined)\b'
+    r"|(?<![A-Za-z0-9_])(?:-1|0|1)(?![A-Za-z0-9_])"
+)
+
+
+def _xmt_tier(op: Any) -> int:
+    """Map mutation operation names to XMT priority tiers."""
+    name = str(op or "").strip().lower()
+    if "delete" in name:
+        return 3
+    if "return" in name or "fnvalue" in name:
+        return 0
+    if any(token in name for token in _BOUNDARY_OP_TOKENS):
+        return 1
+    return 2
+
+
+def _site_value(site: MutantSite | Mapping[str, Any], key: str) -> Any:
+    if isinstance(site, Mapping):
+        return site.get(key)
+    return getattr(site, key, None)
+
+
+def _tokens_from(value: Any) -> set[str]:
+    tokens: set[str] = set()
+    if isinstance(value, Mapping):
+        values: Sequence[Any] = list(value.keys())
+    elif isinstance(value, str):
+        values = [value]
+    elif isinstance(value, Iterable):
+        values = list(value)
+    else:
+        values = []
+    for item in values:
+        for token in _IDENT_RE.findall(str(item)):
+            if token not in _KEYWORDS:
+                tokens.add(token.casefold())
+    return tokens
+
+
+def _test_flag(test_rec: Mapping[str, Any], key: str) -> Any:
+    value = test_rec.get(key)
+    if value is None:
+        taint = test_rec.get("taint_signals")
+        if isinstance(taint, Mapping):
+            value = taint.get(key)
+    if isinstance(value, str) and value.strip().lower() in {"", "0", "false", "none", "no"}:
+        return False
+    return value
+
+
+def _test_text(test_rec: Mapping[str, Any], key: str) -> str:
+    parts: list[str] = []
+    value = test_rec.get(key)
+    if isinstance(value, str):
+        parts.append(value)
+    taint = test_rec.get("taint_signals")
+    if isinstance(taint, Mapping):
+        tvalue = taint.get(key)
+        if isinstance(tvalue, str):
+            parts.append(tvalue)
+    return "\n".join(parts)
+
+
+def score_test_kill_affinity(
+    test_rec: Mapping[str, Any],
+    site: MutantSite | Mapping[str, Any],
+) -> float:
+    """Heuristic score: higher means a test is more likely to ASSERT_KILL the site."""
+    if not isinstance(test_rec, Mapping):
+        test_rec = {}
+    site_texts = [
+        str(_site_value(site, key) or "")
+        for key in ("before", "after", "line_text")
+    ]
+    site_fields: set[str] = set()
+    for key in ("field_names", "before", "after", "line_text"):
+        site_fields |= _tokens_from(_site_value(site, key))
+    observed_raw = test_rec.get("observed_return_fields")
+    if observed_raw is None:
+        taint = test_rec.get("taint_signals")
+        if isinstance(taint, Mapping):
+            observed_raw = taint.get("observed_return_fields")
+    observed = _tokens_from(observed_raw)
+    field_overlap = site_fields & observed
+    score = 3.0 * min(len(field_overlap), 6)
+
+    literal_matches: set[str] = set()
+    test_code = "\n".join(
+        part
+        for part in (
+            _test_text(test_rec, "test_code_normalized"),
+            _test_text(test_rec, "assert_text"),
+        )
+        if part
+    )
+    if test_code:
+        for match in _LITERAL_RE.finditer(" ".join(site_texts)):
+            token = match.group(0)
+            if token[:1] in {"'", '"'}:
+                value = token[1:-1]
+                matched = bool(value) and value in test_code
+            else:
+                value = token
+                matched = bool(
+                    re.search(rf"(?<![A-Za-z0-9_]){re.escape(value)}(?![A-Za-z0-9_])", test_code)
+                )
+            if matched:
+                literal_matches.add(token)
+    score += 2.0 * min(len(literal_matches), 4)
+
+    op_norm = str(_site_value(site, "op") or "").lower()
+    boundary_op = any(token in op_norm for token in _BOUNDARY_OP_TOKENS)
+    if boundary_op and test_code and _BOUNDARY_TEST_RE.search(test_code):
+        score += 1.0
+
+    count_raw = _test_flag(test_rec, "sut_ret_value_assert_count")
+    try:
+        has_sut_assert = float(count_raw) > 0
+    except (TypeError, ValueError):
+        has_sut_assert = False
+    if has_sut_assert:
+        score += 0.5
+    if _test_flag(test_rec, "mock_verify_only_oracle"):
+        score -= 0.5
+    return float(score) if math.isfinite(score) else 0.0
+
+
+def schedule_dual_axis_probes(
+    sites: Sequence[MutantSite],
+    reach_map: Mapping[str, Sequence[str]],
+    test_records: Mapping[str, Mapping[str, Any]],
+    site_survival_scores: Mapping[str, float] | None = None,
+    probe_fn: Callable[[str, MutantSite], str] | None = None,
+    stop_on_first_assert_kill: bool = True,
+) -> tuple[FaultMatrix, dict[str, Any]]:
+    """Schedule probes outer by survival (XMT tie-break), inner by SAPIENT affinity."""
+    if not callable(probe_fn):
+        raise ValueError("probe_fn must be callable")
+    matrix = FaultMatrix(sites)
+    scores = site_survival_scores or {}
+
+    def _survival(site: MutantSite) -> float:
+        raw = scores.get(site.site_id, 0.5) if isinstance(scores, Mapping) else 0.5
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 0.5
+        return value if math.isfinite(value) else 0.5
+
+    outer = sorted(
+        matrix.sites.values(),
+        key=lambda site: (-_survival(site), _xmt_tier(site.op), str(site.site_id)),
+    )
+    outer_order = [site.site_id for site in outer]
+    inner_orders: dict[str, list[str]] = {}
+    early_exited_sites: list[str] = []
+    probes_executed = 0
+    total_possible_probes = 0
+
+    for site in outer:
+        raw_reach = reach_map.get(site.site_id, ()) if isinstance(reach_map, Mapping) else ()
+        if isinstance(raw_reach, str):
+            raw_reach = (raw_reach,)
+        seen: set[str] = set()
+        candidate_tests: list[str] = []
+        for raw_tid in raw_reach or ():
+            tid = str(raw_tid)
+            if tid not in seen:
+                seen.add(tid)
+                candidate_tests.append(tid)
+
+        def _affinity(tid: str) -> float:
+            rec = test_records.get(tid, {}) if isinstance(test_records, Mapping) else {}
+            if not isinstance(rec, Mapping):
+                rec = {}
+            return score_test_kill_affinity(rec, site)
+
+        ordered_tests = sorted(candidate_tests, key=lambda tid: (-_affinity(tid), tid))
+        inner_orders[site.site_id] = ordered_tests
+        total_possible_probes += len(ordered_tests)
+        for tid in ordered_tests:
+            outcome = probe_fn(tid, site)
+            matrix.record(tid, site.site_id, outcome)
+            probes_executed += 1
+            if stop_on_first_assert_kill and outcome == OUTCOME_ASSERT_KILL:
+                early_exited_sites.append(site.site_id)
+                break
+
+    stats: dict[str, Any] = {
+        "probes_executed": probes_executed,
+        "total_possible_probes": total_possible_probes,
+        "probes_saved": total_possible_probes - probes_executed,
+        "outer_order": outer_order,
+        "inner_orders": inner_orders,
+        "early_exited_sites": early_exited_sites,
+        "evaluation": evaluate_matrix(matrix),
+    }
+    return matrix, stats
