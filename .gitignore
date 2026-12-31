@@ -6,3 +6,13 @@ __pycache__/
 build/
 dist/
 target/
+*.jsonl
+*.npz
+*.ubj
+*.safetensors
+*.pt
+checkpoints/
+folds/
+v2_pipeline_out/
+checkpoint/
+runs/

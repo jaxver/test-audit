@@ -1,0 +1,10 @@
+{
+  "locked_py_sha256": {
+    "hillclimb.py": "2083cea842bcb596f811b5481b9736043de98db72b7bbbcb258d39640f7ba4d0",
+    "tests/test_v2.py": "e29f381460f37785b33346542c4ee1790b9dcc49311cad94001fa7becf4a923a"
+  },
+  "schema_version": 1,
+  "sealed_holdout_v2_pairs_sha256": "11e55bfb68f51f4a273a77d5e4066a2c79bd2e179af5fae370007f14808affa6",
+  "split_manifest": "manifests/v2_holdout_manifest.json",
+  "split_manifest_sha256": "9a410bfaf3d6fe5149681828ebca2d54a98a7318a53d884150db46db543e129a"
+}

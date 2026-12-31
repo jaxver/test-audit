@@ -6,8 +6,16 @@ defect_probability, category, tier}]}. GET /healthz reports the loaded artifact.
 read from --artifacts (model.ubj, pca.npz, meta.json, calibration.json); the CodeRankEmbed snapshot must be in the
 Hugging Face cache (HF_HUB_CACHE or ~/.cache/huggingface/hub).
 
-Artifacts layout: coderank test embedding (768, CLS, max 2048 tokens) + 33 deterministic features + cosine(test, sut) +
-16-dim SUT PCA -> XGBoost margin -> Platt 2-parameter calibration -> tier = audit when prob >= tau_audit else ok."""
+v1 artifacts (meta.json schema_version absent/1): coderank test embedding (768, CLS, max 2048 tokens) + 33
+deterministic features + cosine(test, sut) + 16-dim SUT PCA -> XGBoost margin -> Platt calibration -> audit/ok.
+
+v2 artifacts (meta.json schema_version 2, feature_names = 43 v2 features): bundle_type "v2_xgb" loads model.ubj over the
+43 features; bundle_type "v2_fusion" loads folds/fold*.pt cross-encoder checkpoints (gte or coderank backbone, tokenizer
+text/text_pair pair boundary, max_len from meta) + fusion/fusion*.json XGBoost models over [z_cross, 43 features] +
+per-fold calibrators (calibration.json or meta.json "calibrators") and averages the calibrated fold probabilities.
+CPU pair micro-batches stay <= 2, or 1 when a sequence exceeds 1,024 tokens. bundle_type "v2_distilled" scores the
+4M_coderank base artifact bundled under base_4m/ plus a student XGBRegressor over [logit(p_4m), 43 v2 features];
+bundle_type "v2_direct_xgb" uses five fold XGBClassifiers with per-fold Platt calibrators over the same features."""
 import argparse, ast, glob, hashlib, json, math, os, re, threading, types
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import torch
 from transformers import AutoModel, AutoTokenizer
-from xgboost import XGBClassifier
+from xgboost import XGBClassifier, XGBRegressor
 
 CAP, GPU_BATCH, CPU_PAIR_MAX_TOKENS = 2048, 32, 1024
 
@@ -294,6 +302,255 @@ def vector(rec):
     return np.array([float(f[n]) for n in V2_COLS], dtype=np.float32)
 
 
+TAINT_COLS = [
+    "taint_mock_passthrough_count", "taint_mock_passthrough_ratio", "taint_untouched_literal_count",
+    "taint_sut_ret_value_count", "taint_sut_ret_smoke_count", "taint_mock_targets_resolved_sut",
+    "taint_mock_verify_only_oracle", "taint_sut_return_arity_vs_asserted", "taint_sut_branch_count",
+    "taint_test_distinct_sut_calls",
+]
+V2_FEATURE_NAMES = list(V2_COLS) + TAINT_COLS
+CLEAN_DROP = {
+    "lang_python", "lang_csharp", "lang_typescript", "lang_rust",
+    "al_sut_chars", "al_sut_symbol_hits", "al_shared_ident", "or_test_chars",
+    "taint_sut_branch_count", "taint_test_distinct_sut_calls",
+}
+CLEAN_EXTRA = ["clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio"]
+V2_CLEAN_FEATURE_NAMES = [n for n in V2_FEATURE_NAMES if n not in CLEAN_DROP] + CLEAN_EXTRA
+
+
+def taint_features(taint):
+    g = taint or {}
+    num = lambda k: float(g.get(k, 0) or 0)
+    return {
+        "taint_mock_passthrough_count": math.log1p(num("mock_passthrough_assert_count")),
+        "taint_mock_passthrough_ratio": num("mock_passthrough_ratio"),
+        "taint_untouched_literal_count": math.log1p(num("untouched_literal_assert_count")),
+        "taint_sut_ret_value_count": math.log1p(num("sut_ret_value_assert_count")),
+        "taint_sut_ret_smoke_count": math.log1p(num("sut_ret_smoke_assert_count")),
+        "taint_mock_targets_resolved_sut": float(bool(g.get("mock_targets_resolved_sut"))),
+        "taint_mock_verify_only_oracle": float(bool(g.get("mock_verify_only_oracle"))),
+        "taint_sut_return_arity_vs_asserted": num("sut_return_arity_vs_asserted"),
+        "taint_sut_branch_count": math.log1p(num("sut_branch_count")),
+        "taint_test_distinct_sut_calls": math.log1p(num("test_distinct_sut_calls")),
+    }
+
+
+def v2_feature_dict(rec):
+    f = features(rec)
+    out = {name: float(f[name]) for name in V2_COLS}
+    out.update(taint_features(rec.get("taint_signals")))
+    taint = rec.get("taint_signals") or {}
+    sut = "\n".join((s.get("code") or "") for s in (rec.get("resolved_sut") or []))
+    sut_lines = sum(1 for line in sut.splitlines() if line.strip())
+    helper = "\n".join(rec.get("inlined_helpers") or [])
+    test_text = rec.get("test_code_normalized", "") + (("\n" + helper) if helper else "")
+    num = lambda k: float(taint.get(k, 0) or 0)
+    assertions = float((rec.get("static_signals") or {}).get("assertions", 0) or 0)
+    out["clean_ret_value_per_sut_branch"] = num("sut_ret_value_assert_count") / max(1.0, num("sut_branch_count"))
+    out["clean_asserts_per_sut_line"] = assertions / max(1.0, float(sut_lines))
+    out["clean_test_to_sut_ratio"] = float(len(test_text)) / max(1.0, float(len(sut)))
+    return out
+
+
+def v2_vector(rec, names=None):
+    names = list(names or V2_FEATURE_NAMES)
+    d = v2_feature_dict(rec)
+    missing = [n for n in names if n not in d]
+    if missing:
+        raise ValueError(f"unknown v2 feature names: {missing}")
+    return np.array([d[n] for n in names], dtype=np.float32)
+
+
+def sut_block_v2(rec):
+    parts = []
+    for key in ("resolved_sut", "resolved_sut_callees"):
+        for s in rec.get(key) or []:
+            parts.append(f"# {s.get('path', '')}::{s.get('symbol', '')}\n{s.get('code', '')}")
+    return "\n\n".join(parts)
+
+
+def taint_summary(taint):
+    g = taint or {}
+    return (f"taint mock_passthrough={g.get('mock_passthrough_assert_count', 0)}({g.get('mock_passthrough_ratio', 0.0):.2f}) "
+            f"untouched_literal={g.get('untouched_literal_assert_count', 0)} "
+            f"sut_ret_value={g.get('sut_ret_value_assert_count', 0)} sut_ret_smoke={g.get('sut_ret_smoke_assert_count', 0)} "
+            f"mock_targets_sut={bool(g.get('mock_targets_resolved_sut', False))} "
+            f"mock_verify_only={bool(g.get('mock_verify_only_oracle', False))} "
+            f"arity_ratio={g.get('sut_return_arity_vs_asserted', 0.0):.2f} "
+            f"sut_branches={g.get('sut_branch_count', 0)} distinct_sut_calls={g.get('test_distinct_sut_calls', 0)}")
+
+
+def pair_texts_v2(rec):
+    helper = "\n".join(rec.get("inlined_helpers") or [])
+    right = rec.get("test_code_normalized", "") + (("\n" + helper) if helper else "")
+    left = (f"<|{rec.get('language', '')}|> <|taint_summary|> {taint_summary(rec.get('taint_signals'))}\n"
+            f"{sut_block_v2(rec)}")
+    return left, right
+
+
+def pair_texts_v2_assertion_first(rec):
+    helper = "\n".join(rec.get("inlined_helpers") or [])
+    first = rec.get("test_code_normalized", "") + (("\n" + helper) if helper else "")
+    second = (f"<|{rec.get('language', '')}|> <|taint_summary|> {taint_summary(rec.get('taint_signals'))}\n"
+              f"{sut_block_v2(rec)}")
+    return first, second
+
+
+def _cap_head_tail_tokens(tok, text, cap=768):
+    ids = tok(text, add_special_tokens=False)["input_ids"]
+    if len(ids) <= cap:
+        return text
+    half = cap // 2
+    return tok.decode(ids[:half], skip_special_tokens=False) + "\n...\n" + tok.decode(ids[-half:], skip_special_tokens=False)
+
+
+class CrossStudent(torch.nn.Module):
+    def __init__(self, backbone, hidden, dtype):
+        super().__init__()
+        self.backbone = backbone
+        self.dropout = torch.nn.Dropout(0.1)
+        self.head = torch.nn.Linear(hidden, 1).to(dtype=dtype)
+
+    def forward(self, **enc):
+        h = self.backbone(**enc).last_hidden_state[:, 0].float()
+        return self.head(self.dropout(h).to(self.head.weight.dtype)).squeeze(-1).float()
+
+
+V2_BACKBONES = {"gte": "Alibaba-NLP/gte-reranker-modernbert-base", "coderank": "nomic-ai/CodeRankEmbed"}
+
+
+def _add_remote_shims(model):
+    if not hasattr(model, "get_extended_attention_mask"):
+        def _geam(self, attention_mask, input_shape, device=None, dtype=None):
+            ext = attention_mask[:, None, None, :] if attention_mask.dim() == 2 else attention_mask
+            dt = dtype or self.dtype
+            return (1.0 - ext.to(dt)) * torch.finfo(dt).min
+        model.get_extended_attention_mask = types.MethodType(_geam, model)
+    if not hasattr(model, "get_head_mask"):
+        model.get_head_mask = types.MethodType(lambda self, head_mask, n, is_attention_chunked=False: [None] * n, model)
+
+
+def load_v2_cross_bundle(meta, bundle):
+    name = meta.get("backbone")
+    repo_id = meta.get("backbone_repo") or V2_BACKBONES.get(name)
+    if not repo_id:
+        raise SystemExit(f"unknown v2 backbone: {name}")
+    path = _snapshot(repo_id)
+    trust = bool(meta.get("trust_remote_code", repo_id == "nomic-ai/CodeRankEmbed"))
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=trust)
+    pad = tok.pad_token_id if tok.pad_token_id is not None else 0
+    folds_dir = bundle / meta.get("folds_dir", "folds")
+    fold_paths = sorted(folds_dir.glob("fold*.pt"),
+                        key=lambda p: int(re.search(r"(\d+)", p.stem).group(1)) if re.search(r"(\d+)", p.stem) else 0)
+    if not fold_paths:
+        raise SystemExit(f"no fold checkpoints under {folds_dir}")
+    device = torch.device("cpu")
+    models = []
+    for fp in fold_paths:
+        bb = AutoModel.from_pretrained(path, trust_remote_code=trust, dtype=torch.float32).to(device).eval()
+        if trust:
+            _add_remote_shims(bb)
+        model = CrossStudent(bb, bb.config.hidden_size, torch.float32).to(device)
+        state = torch.load(fp, map_location="cpu")
+        model.load_state_dict({k: (v.float() if v.is_floating_point() else v) for k, v in state.items()})
+        model.eval()
+        models.append(model)
+    fusion_dir = bundle / meta.get("fusion_dir", "fusion")
+    fusion_paths = sorted(fusion_dir.glob("fusion*.json"),
+                          key=lambda p: int(re.search(r"(\d+)", p.stem).group(1)) if re.search(r"(\d+)", p.stem) else 0)
+    fusion = []
+    for fp in fusion_paths:
+        x = XGBClassifier()
+        x.load_model(str(fp))
+        fusion.append(x)
+    if len(fusion) != len(models):
+        raise SystemExit(f"fusion models {len(fusion)} != fold models {len(models)}")
+    return {"tok": tok, "pad": pad, "models": models, "fusion": fusion,
+            "max_len": int(meta.get("max_len", CAP)), "device": device,
+            "pair_order": meta.get("pair_order", "legacy"), "test_cap": int(meta.get("test_cap", 768))}
+
+
+def _tokenize_pairs(tok, pairs, max_len, pair_order="legacy", test_cap=768):
+    out = []
+    for left, right in pairs:
+        if pair_order == "assertion_first":
+            left = _cap_head_tail_tokens(tok, left, cap=test_cap)
+            enc = tok(left if left.strip() else " ", right if right.strip() else " ",
+                      add_special_tokens=True, truncation="only_second", max_length=max_len)
+        else:
+            enc = tok(left if left.strip() else " ", right if right.strip() else " ",
+                      add_special_tokens=True, truncation=True, max_length=max_len)
+        out.append({k: list(v) for k, v in enc.items() if isinstance(v, list)})
+    return out
+
+
+def _v2_cross_margins(cross, pairs):
+    tok, pad, device, max_len, models = (cross["tok"], cross["pad"], cross["device"],
+                                         cross["max_len"], cross["models"])
+    encs = _tokenize_pairs(tok, pairs, max_len,
+                            pair_order=cross.get("pair_order", "legacy"),
+                            test_cap=int(cross.get("test_cap", 768)))
+    batches = _plan_batches([len(e["input_ids"]) for e in encs], device)
+    out_all = []
+    for model in models:
+        z = np.zeros(len(pairs), np.float32)
+        with torch.no_grad():
+            for batch in batches:
+                keys = list(encs[batch[0]].keys())
+                feeds = {}
+                for key in keys:
+                    seqs = [encs[i].get(key, []) for i in batch]
+                    width = max(len(s) for s in seqs)
+                    pad_val = pad if key == "input_ids" else 0
+                    arr = np.full((len(batch), width), pad_val, dtype=np.int64)
+                    for row, s in enumerate(seqs):
+                        if s:
+                            arr[row, :len(s)] = s
+                    feeds[key] = torch.tensor(arr, device=device)
+                logits = model(**feeds)
+                if isinstance(logits, torch.Tensor):
+                    logits = logits.detach().float().cpu().numpy()
+                z[batch] = np.asarray(logits, np.float32).reshape(-1)
+        out_all.append(z)
+    return np.stack(out_all) if out_all else np.zeros((0, len(pairs)), np.float32)
+
+
+def apply_calibrator(cal, margins):
+    m = np.asarray(margins, float)
+    if cal.get("kind") == "isotonic":
+        return np.interp(m, cal["x"], cal["y"])
+    if cal.get("kind") not in (None, "platt"):
+        raise ValueError(f"unknown calibrator kind: {cal.get('kind')}")
+    coef = cal.get("coef", cal.get("platt_coef"))
+    intercept = cal.get("intercept", cal.get("platt_intercept"))
+    if coef is None or intercept is None:
+        raise ValueError("calibrator needs coef/intercept or platt_coef/platt_intercept")
+    return 1.0 / (1.0 + np.exp(-(float(coef) * m + float(intercept))))
+
+
+def _threshold(value):
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        value = value.get("threshold")
+    return None if value is None else float(value)
+
+
+def validate_records(recs, schema_version):
+    for r in recs:
+        rv = int(r.get("schema_version", schema_version))
+        if rv != schema_version:
+            raise ValueError(f"schema_version mismatch: record {rv}, bundle {schema_version}")
+        for key in ("file_path", "test_id", "test_code_normalized", "resolved_sut", "inlined_helpers",
+                    "static_signals", "language"):
+            if key not in r:
+                raise ValueError(f"missing {key}")
+        if schema_version == 2:
+            r.setdefault("taint_signals", {})
+            r.setdefault("resolved_sut_callees", [])
+    return recs
+
+
 # --- CodeRankEmbed encoder: length-sorted micro-batches (GPU 32, CPU 2 or 1 for long sequences) ---
 
 def _snapshot(repo_id):
@@ -304,10 +561,11 @@ def _snapshot(repo_id):
     return found[0]
 
 
-def load_encoder():
+def load_encoder(device=None):
     path = _snapshot("nomic-ai/CodeRankEmbed")
     tok = AutoTokenizer.from_pretrained(path)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     model = AutoModel.from_pretrained(path, trust_remote_code=True, dtype=dtype).to(device).eval()
     if not hasattr(model, "get_extended_attention_mask"):
@@ -354,20 +612,78 @@ def encode_texts(tok, model, device, pad, texts):
 
 
 class Model:
-    def __init__(self, artifacts, calibration):
+    def __init__(self, artifacts, calibration, encoder=None, cross_loader=None):
         self.cal = json.loads(calibration.read_text())
         self.meta = json.loads((artifacts / "meta.json").read_text())
         digest = hashlib.sha256(calibration.read_bytes()).hexdigest()
         if self.meta.get("calibration_sha256") and self.meta["calibration_sha256"] != digest:
             raise SystemExit("calibration.json does not match the sha256 recorded in meta.json")
-        self.xgb = XGBClassifier()
-        self.xgb.load_model(str(artifacts / "model.ubj"))
-        pca = np.load(artifacts / "pca.npz")
-        self.mean, self.components = pca["mean"], pca["components"]
-        self.tok, self.model, self.device, self.pad = load_encoder()
+        self.schema_version = int(self.meta.get("schema_version", 1))
+        self.tau_block = _threshold(self.cal.get("tau_block", self.meta.get("tau_block")))
+        self.tau_audit = _threshold(self.cal.get("tau_audit", self.meta.get("tau_audit")))
         self.lock = threading.Lock()
+        if self.schema_version == 1:
+            self.xgb = XGBClassifier()
+            self.xgb.load_model(str(artifacts / "model.ubj"))
+            pca = np.load(artifacts / "pca.npz")
+            self.mean, self.components = pca["mean"], pca["components"]
+            self.tok, self.model, self.device, self.pad = encoder if encoder else load_encoder()
+            return
+        if self.schema_version != 2:
+            raise SystemExit(f"unsupported schema_version: {self.schema_version}")
+        self.feature_names = list(self.meta.get("feature_names") or V2_FEATURE_NAMES)
+        valid_names = set(V2_FEATURE_NAMES) | set(V2_CLEAN_FEATURE_NAMES)
+        unknown = [n for n in self.feature_names if n not in valid_names]
+        if unknown:
+            raise SystemExit(f"unknown feature names: {unknown}")
+        self.bundle_type = self.meta.get("bundle_type") or (
+            "v2_fusion" if (artifacts / "folds").exists() else "v2_xgb")
+        self.device = "cpu"
+        if self.bundle_type == "v2_xgb":
+            self.xgb = XGBClassifier()
+            self.xgb.load_model(str(artifacts / self.meta.get("model_file", "model.ubj")))
+        elif self.bundle_type == "v2_fusion":
+            loader = cross_loader or load_v2_cross_bundle
+            self.cross = loader(self.meta, artifacts)
+            cals = self.cal.get("calibrators") or self.meta.get("calibrators")
+            if not isinstance(cals, list) or len(cals) != len(self.cross["models"]):
+                raise SystemExit("v2 fusion bundle needs one calibrator per fold")
+            self.calibrators = cals
+            self.device = str(self.cross["device"])
+        elif self.bundle_type == "v2_distilled":
+            self.student = XGBRegressor()
+            self.student.load_model(str(artifacts / self.meta.get("student_file", "student.ubj")))
+            self._load_base_4m(artifacts, encoder)
+        elif self.bundle_type == "v2_direct_xgb":
+            self.include_logit_p4 = bool(self.meta.get("include_logit_p4", True))
+            if self.include_logit_p4:
+                self._load_base_4m(artifacts, encoder)
+            self.direct_models = []
+            mdir = artifacts / self.meta.get("models_dir", "models")
+            for fp in sorted(mdir.glob(self.meta.get("model_glob", "model*.ubj"))):
+                x = XGBClassifier()
+                x.load_model(str(fp))
+                self.direct_models.append(x)
+            cals = self.cal.get("calibrators") or self.meta.get("calibrators")
+            if not self.direct_models or not isinstance(cals, list) or len(cals) != len(self.direct_models):
+                raise SystemExit("v2 direct_xgb bundle needs one calibrator per model")
+            self.calibrators = cals
+        else:
+            raise SystemExit(f"unknown v2 bundle_type: {self.bundle_type}")
+
+    def _load_base_4m(self, artifacts, encoder=None):
+        base_dir = artifacts / self.meta.get("base_dir", "base_4m")
+        self.base_meta = json.loads((base_dir / "meta.json").read_text())
+        self.base_cal = json.loads((base_dir / "calibration.json").read_text())
+        self.base_xgb = XGBClassifier()
+        self.base_xgb.load_model(str(base_dir / "model.ubj"))
+        pca = np.load(base_dir / "pca.npz")
+        self.mean, self.components = pca["mean"], pca["components"]
+        self.tok, self.model, self.device, self.pad = encoder if encoder else load_encoder("cpu")
 
     def score(self, recs):
+        if self.schema_version == 2:
+            return self._score_v2(recs)
         tests = [r["test_code_normalized"] + ("\n" + "\n".join(r.get("inlined_helpers") or []) if r.get("inlined_helpers") else "") for r in recs]
         suts = [sut_text(r) for r in recs]
         has = [bool(s.strip()) for s in suts]
@@ -383,6 +699,70 @@ class Model:
         tau = self.cal["tau_audit"]
         return [{"file_path": r["file_path"], "test_id": r["test_id"], "defect_probability": float(p),
                  "category": "model-audit", "tier": "audit" if p >= tau else "ok"} for r, p in zip(recs, prob)]
+
+    def _score_v2(self, recs):
+        X = np.array([v2_vector(r, self.feature_names) for r in recs], dtype=np.float32)
+        if self.bundle_type == "v2_xgb":
+            margin = self.xgb.predict(X, output_margin=True)
+            cal = self.cal.get("calibrator") or self.cal
+            prob = apply_calibrator(cal, margin)
+        elif self.bundle_type in ("v2_distilled", "v2_direct_xgb"):
+            if self.bundle_type == "v2_direct_xgb" and not self.include_logit_p4:
+                per = [apply_calibrator(cal, m.predict(X, output_margin=True))
+                       for m, cal in zip(self.direct_models, self.calibrators)]
+                prob = np.mean(per, axis=0)
+            else:
+                tests = [r["test_code_normalized"] + ("\n" + "\n".join(r.get("inlined_helpers") or []) if r.get("inlined_helpers") else "") for r in recs]
+                suts = [sut_text(r) for r in recs]
+                has = [bool(s.strip()) for s in suts]
+                T = encode_texts(self.tok, self.model, self.device, self.pad, tests)
+                S = encode_texts(self.tok, self.model, self.device, self.pad, [s if h else " " for s, h in zip(suts, has)])
+                S[~np.array(has)] = 0.0
+                cos = (T * S).sum(1, keepdims=True).astype(np.float32)
+                P = ((S - self.mean) @ self.components.T).astype(np.float32)
+                if self.feature_names == V2_FEATURE_NAMES:
+                    Xv1 = X[:, :len(V2_COLS)].astype(np.float32)
+                else:
+                    Xv1 = np.array([vector(r) for r in recs], dtype=np.float32)
+                X4 = np.hstack([T, Xv1, cos, P]).astype(np.float32)
+                margin4 = self.base_xgb.predict(X4, output_margin=True)
+                p4 = 1.0 / (1.0 + np.exp(-(self.base_cal["platt_coef"] * margin4 + self.base_cal["platt_intercept"])))
+                p4 = np.clip(p4, 1e-6, 1.0 - 1e-6)
+                p4l = np.log(p4 / (1.0 - p4))[:, None].astype(np.float32)
+                Xst = np.hstack([p4l, X]).astype(np.float32)
+                if self.bundle_type == "v2_distilled":
+                    raw = self.student.predict(Xst)
+                    cal = self.cal.get("calibrator") or self.cal
+                    prob = apply_calibrator(cal, raw)
+                else:
+                    per = [apply_calibrator(cal, m.predict(Xst, output_margin=True))
+                           for m, cal in zip(self.direct_models, self.calibrators)]
+                    prob = np.mean(per, axis=0)
+        else:
+            pair_fn = pair_texts_v2_assertion_first if self.cross.get("pair_order") == "assertion_first" else pair_texts_v2
+            pairs = [pair_fn(r) for r in recs]
+            z = _v2_cross_margins(self.cross, pairs)
+            if len(self.cross["fusion"]) != len(z):
+                raise SystemExit(f"fusion models {len(self.cross['fusion'])} != fold margins {len(z)}")
+            per_fold = []
+            for k, fusion_model in enumerate(self.cross["fusion"]):
+                Xk = np.hstack([z[k][:, None].astype(np.float32), X])
+                p_raw = np.clip(fusion_model.predict_proba(Xk)[:, 1], 1e-6, 1.0 - 1e-6)
+                margin = np.log(p_raw / (1.0 - p_raw)).astype(np.float32)
+                per_fold.append(apply_calibrator(self.calibrators[k], margin))
+            prob = np.mean(per_fold, axis=0) if per_fold else np.full(len(recs), 0.5)
+        results = []
+        for r, p in zip(recs, prob):
+            p = float(p)
+            if self.tau_block is not None and p >= self.tau_block:
+                tier = "block"
+            elif self.tau_audit is not None and p >= self.tau_audit:
+                tier = "audit"
+            else:
+                tier = "ok"
+            results.append({"file_path": r["file_path"], "test_id": r["test_id"], "defect_probability": p,
+                            "category": "model-audit", "tier": tier})
+        return results
 
 
 def handler_for(scorer, health):
@@ -404,11 +784,12 @@ def handler_for(scorer, health):
                 return
             try:
                 n = int(self.headers.get("content-length", "0"))
-                recs = json.loads(self.rfile.read(n))["records"]
-                for r in recs:
-                    for key in ("file_path", "test_id", "test_code_normalized", "resolved_sut", "inlined_helpers", "static_signals", "language"):
-                        if key not in r:
-                            raise ValueError(f"missing {key}")
+                body = json.loads(self.rfile.read(n))
+                recs = body["records"]
+                req_version = body.get("schema_version")
+                if req_version is not None and int(req_version) != scorer.schema_version:
+                    raise ValueError(f"schema_version mismatch: request {req_version}, bundle {scorer.schema_version}")
+                recs = validate_records(recs, scorer.schema_version)
             except Exception as e:
                 self._json(400, {"error": f"bad request: {e}"})
                 return
@@ -433,12 +814,13 @@ def main():
         cal = artifacts.parent / "calibration.json"
     scorer = Model(artifacts, cal)
     health = {"status": "ok", "model": scorer.meta.get("model"), "backbone": scorer.meta.get("backbone"),
-              "tau_block": scorer.cal.get("tau_block"), "tau_audit": scorer.cal.get("tau_audit"),
+              "schema_version": scorer.schema_version, "bundle_type": getattr(scorer, "bundle_type", "v1"),
+              "tau_block": scorer.tau_block, "tau_audit": scorer.tau_audit,
               "calibration_sha256": hashlib.sha256(cal.read_bytes()).hexdigest(), "pca_dim": scorer.meta.get("pca_dim"),
               "device": scorer.device}
     srv = ThreadingHTTPServer((args.host, args.port), handler_for(scorer, health))
-    print(f"serving {scorer.meta.get('model')} on http://{args.host}:{args.port} device={scorer.device} "
-          f"(tau_audit={scorer.cal.get('tau_audit')}, tau_block={scorer.cal.get('tau_block')})", flush=True)
+    print(f"serving {scorer.meta.get('model')} schema_version={scorer.schema_version} on http://{args.host}:{args.port} "
+          f"device={scorer.device} (tau_audit={scorer.tau_audit}, tau_block={scorer.tau_block})", flush=True)
     srv.serve_forever()
 
 
