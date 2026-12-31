@@ -671,7 +671,10 @@ class Model:
             S[~np.array(has)] = 0.0
             cos = (T * S).sum(1, keepdims=True).astype(np.float32)
             P = ((S - self.mean) @ self.components.T).astype(np.float32)
-            Xv1 = np.array([vector(r) for r in recs], dtype=np.float32)
+            if self.feature_names == V2_FEATURE_NAMES:
+                Xv1 = X[:, :len(V2_COLS)].astype(np.float32)
+            else:
+                Xv1 = np.array([vector(r) for r in recs], dtype=np.float32)
             X4 = np.hstack([T, Xv1, cos, P]).astype(np.float32)
             margin4 = self.base_xgb.predict(X4, output_margin=True)
             p4 = 1.0 / (1.0 + np.exp(-(self.base_cal["platt_coef"] * margin4 + self.base_cal["platt_intercept"])))
