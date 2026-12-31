@@ -747,3 +747,64 @@ fn verify_script_auto_discovers_without_env_var() {
     assert!(p.ends_with("ml/verify_top_k.py"), "{}", p.display());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn report_json_verified_only_drops_unverified_audits_keeps_verified_defect_and_skipped() {
+    let dir = temp_repo("verified-only");
+    let _ = std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["config", "user.email", "t@example.com"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["add", "-A"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["commit", "-q", "-m", "base"]).current_dir(&dir).output();
+    let mock = write_mock_script(
+        &dir,
+        r#"#!/usr/bin/env python3
+import json, sys
+rows = [json.loads(l) for l in sys.stdin.read().splitlines() if l.strip()]
+verified, skipped = [], []
+for r in rows:
+    if r["test_id"] == "test_smoke":
+        verified.append({
+            "file_path": r["file_path"],
+            "test_id": r["test_id"],
+            "test_selector": r.get("test_selector", r["test_id"]),
+            "language": "python",
+            "line": 3,
+            "verdict": "verified_defect",
+            "verdict_reason": "VACUOUS_ZERO_KILL",
+            "sac_counts": {"S": 2, "A": 0, "C": 0},
+            "surviving_diffs": [],
+            "elapsed_s": 0.1,
+        })
+    else:
+        skipped.append({"file_path": r["file_path"], "test_id": r["test_id"], "reason": "no_covered_mutants"})
+print(json.dumps({"verified": verified, "skipped": skipped, "elapsed_s": 0.1}))
+"#,
+    );
+    let tree = "{\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],\"split_indices\":[0,0,0],\"split_conditions\":[0.5,0.4054651,1.38629436],\"default_left\":[0,0,0]}";
+    let bundle = write_referee_bundle(&dir, "bundle.json", tree, "0.95", "0.70", "{}");
+    let out = Command::new(bin())
+        .env("TEST_AUDIT_VERIFY_SCRIPT", &mock)
+        .args([
+            "--root",
+            dir.to_str().unwrap(),
+            "--model-bundle",
+            bundle.to_str().unwrap(),
+            "--verify",
+            "--verified-only",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let findings = v["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["rule"] == "verified-defect" && f["test"] == "test_smoke"), "{v}");
+    assert!(findings.iter().all(|f| f["category"] != "model-audit"), "unverified audit must be dropped: {v}");
+    assert_eq!(v["skipped"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["skipped"][0]["reason"], "no_covered_mutants", "{v}");
+    let _ = fs::remove_dir_all(&dir);
+}

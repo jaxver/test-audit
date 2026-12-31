@@ -533,6 +533,14 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
     # Extreme-first: coarsest return replacements first, deletions last
     ordered, order_source = order_mutants_with_site_model(cands, rec, site_scorer=site_scorer)
     chosen = ordered[:max_mutants]
+    if fail_fast and chosen:
+        # Ensure at least one covered tier-0 return mutant runs first in fail-fast mode
+        # so narrow-guard tests refute rapidly while preserving site_gbdt_native order for probes 2..K.
+        ret_idx = next((i for i, c in enumerate(ordered) if _xmt_tier(c) == 0), None)
+        if ret_idx is not None and ret_idx != 0:
+            promoted = ordered[ret_idx]
+            rest = [c for c in chosen if c is not promoted]
+            chosen = [promoted] + rest[: max(0, max_mutants - 1)]
     if not chosen:
         return "no_covered_mutants"
 

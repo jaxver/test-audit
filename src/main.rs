@@ -38,6 +38,7 @@ struct Args {
     verify_max_blocks: usize,
     strict_unverified: bool,
     verify_best_effort: bool,
+    verified_only: bool,
     verify_cache: Option<PathBuf>,
     diff: Option<String>,
     diff_committed_only: bool,
@@ -204,6 +205,8 @@ fn parse_args() -> Args {
             args.strict_unverified = true;
         } else if a == "--verify-best-effort" {
             args.verify_best_effort = true;
+        } else if a == "--verified-only" {
+            args.verified_only = true;
         } else if a == "--verify-cache" {
             args.verify_cache = Some(PathBuf::from(take_val("--verify-cache")));
         } else if let Some(v) = a.strip_prefix("--verify-cache=") {
@@ -978,6 +981,7 @@ fn compute_diff_select(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_mode(
     root: &Path,
     paths: Option<&[String]>,
@@ -987,6 +991,7 @@ fn check_mode(
     native_model: Option<&test_audit::native_xgb::NativeModel>,
     verify_cfg: Option<&VerifyConfig>,
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
+    verified_only: bool,
     cache_path: Option<&Path>,
     diff_state: Option<&DiffState>,
     suite_rollup: bool,
@@ -1284,6 +1289,9 @@ fn check_mode(
                 });
             }
         }
+    }
+    if verified_only && verify_resp.is_some() {
+        audit.clear();
     }
     for f in &failures {
         let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
@@ -1807,6 +1815,7 @@ fn run() -> i32 {
                 args.model_threshold,
                 verify_cfg.as_ref(),
                 ref_cfg.as_ref(),
+                args.verified_only,
                 args.suite_rollup,
                 &rollup_cfg,
                 args.harden_json.as_deref(),
@@ -1817,7 +1826,7 @@ fn run() -> i32 {
             report_mode(&root, expanded.as_deref(), args.json, diff_state.as_ref())
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
+        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verified_only, args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
     };
     match result {
         Ok(code) => code,
@@ -1931,6 +1940,7 @@ fn run_report_with_model(
     threshold: f64,
     verify_cfg: Option<&VerifyConfig>,
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
+    verified_only: bool,
     suite_rollup: bool,
     rollup_cfg: &RollupConfig,
     harden_json: Option<&Path>,
@@ -2119,6 +2129,9 @@ fn run_report_with_model(
         }
         None => None,
     };
+    if verified_only && verify_resp.is_some() {
+        found.retain(|f| !(f.rule == "model-defect" && f.category.as_deref() == Some("model-audit")));
+    }
     let harden_report = verify_resp.as_ref().map(|resp| {
         let base_ref = verify_cfg.and_then(|c| c.base_ref.as_deref());
         build_harden_report(root, &resp.verified, rollup_report.as_ref(), base_ref)
@@ -2127,6 +2140,7 @@ fn run_report_with_model(
         write_harden_report(path, report)?;
     }
     let v3_json = suite_rollup
+        || verified_only
         || harden_json.is_some()
         || verify_cfg
             .map(|c| c.site_model.is_some() || c.matrix_mode || c.base_ref.is_some())
