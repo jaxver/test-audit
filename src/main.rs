@@ -1,6 +1,6 @@
 #![allow(clippy::all)]
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -29,6 +29,7 @@ struct Args {
     model_threshold: f64,
     verify: bool,
     verify_top_k: usize,
+    verify_null_lang_min_prob: f64,
     verify_timeout: u64,
     verify_max_mutants: usize,
     verify_scores: Option<PathBuf>,
@@ -54,6 +55,7 @@ fn parse_args() -> Args {
         baseline: ".test-audit-baseline.json".into(),
         model_threshold: 0.0,
         verify_top_k: 10,
+        verify_null_lang_min_prob: 0.75,
         verify_timeout: 60,
         verify_max_mutants: 5,
         verify_max_blocks: 32,
@@ -119,6 +121,11 @@ fn parse_args() -> Args {
             args.verify_top_k = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-top-k"));
         } else if let Some(v) = a.strip_prefix("--verify-top-k=") {
             args.verify_top_k = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-top-k"));
+        } else if a == "--verify-null-lang-min-prob" {
+            let v = take_val("--verify-null-lang-min-prob");
+            args.verify_null_lang_min_prob = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --verify-null-lang-min-prob"));
+        } else if let Some(v) = a.strip_prefix("--verify-null-lang-min-prob=") {
+            args.verify_null_lang_min_prob = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --verify-null-lang-min-prob"));
         } else if a == "--verify-timeout" {
             let v = take_val("--verify-timeout");
             args.verify_timeout = v.parse::<u64>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-timeout"));
@@ -282,6 +289,46 @@ fn parse_baseline_counts(obj: &serde_json::Map<String, serde_json::Value>) -> Re
         out.insert(k.clone(), n);
     }
     Ok(out)
+}
+
+fn tau_threshold_non_null(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some(),
+        Some(serde_json::Value::Object(m)) => m.get("threshold").and_then(|x| x.as_f64()).is_some(),
+        _ => false,
+    }
+}
+
+fn load_null_tau_block_languages(bundle_path: &Path) -> HashSet<String> {
+    let Ok(text) = fs::read_to_string(bundle_path) else {
+        return HashSet::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return HashSet::new();
+    };
+    let Some(map) = v.get("tau_by_language").and_then(|x| x.as_object()) else {
+        return HashSet::new();
+    };
+    let global_is_null = !tau_threshold_non_null(v.get("tau_block"));
+    let mut any_non_null = false;
+    let mut null_langs = HashSet::new();
+    for (lang, entry) in map {
+        let lang_tau = entry.get("tau_block");
+        let is_null = match lang_tau {
+            Some(val) => !tau_threshold_non_null(Some(val)),
+            None => global_is_null,
+        };
+        if is_null {
+            null_langs.insert(lang.clone());
+        } else {
+            any_non_null = true;
+        }
+    }
+    if any_non_null {
+        null_langs
+    } else {
+        HashSet::new()
+    }
 }
 
 fn load_baseline(path: &Path) -> Result<Baseline, ToolError> {
@@ -1005,6 +1052,9 @@ fn run() -> i32 {
     if args.verify_top_k == 0 {
         usage_error("--verify-top-k must be >= 1");
     }
+    if !(0.0..=1.0).contains(&args.verify_null_lang_min_prob) {
+        usage_error("--verify-null-lang-min-prob must be in [0.0, 1.0]");
+    }
     if args.verify_timeout == 0 {
         usage_error("--verify-timeout must be >= 1");
     }
@@ -1030,12 +1080,19 @@ fn run() -> i32 {
         None
     };
     let ref_cfg = if args.verify {
+        let null_tau_block_languages = args
+            .model_bundle
+            .as_deref()
+            .map(load_null_tau_block_languages)
+            .unwrap_or_default();
         Some(test_audit::referee::RefereeConfig {
             top_k: args.verify_top_k,
             max_blocks: args.verify_max_blocks,
             strict_unverified: args.strict_unverified,
             best_effort: args.verify_best_effort,
-            exclude_keys: std::collections::HashSet::new(),
+            exclude_keys: HashSet::new(),
+            null_tau_block_languages,
+            null_lang_audit_min_prob: args.verify_null_lang_min_prob,
         })
     } else {
         None

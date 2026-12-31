@@ -13,6 +13,8 @@ pub struct RefereeConfig {
     pub best_effort: bool,
     /// (file_path, test_id) pairs excluded from the shortlist (stage-1 static block or baseline-exempt).
     pub exclude_keys: HashSet<(String, String)>,
+    pub null_tau_block_languages: HashSet<String>,
+    pub null_lang_audit_min_prob: f64,
 }
 
 impl Default for RefereeConfig {
@@ -23,6 +25,8 @@ impl Default for RefereeConfig {
             strict_unverified: false,
             best_effort: false,
             exclude_keys: HashSet::new(),
+            null_tau_block_languages: HashSet::new(),
+            null_lang_audit_min_prob: 0.75,
         }
     }
 }
@@ -61,7 +65,8 @@ pub fn build_shortlist(records: &[DumpRecord], model_findings: &[ModelFinding], 
         rec_map.insert((r.file_path.as_str(), r.test_id.as_str()), r);
     }
     let mut blocks: Vec<ShortlistEntry> = Vec::new();
-    let mut audits: Vec<ShortlistEntry> = Vec::new();
+    let mut audits_2a: Vec<ShortlistEntry> = Vec::new();
+    let mut audits_2b: Vec<ShortlistEntry> = Vec::new();
     let mut skipped: Vec<VerifySkipped> = Vec::new();
     let mut excluded = 0usize;
     for f in model_findings {
@@ -97,27 +102,37 @@ pub fn build_shortlist(records: &[DumpRecord], model_findings: &[ModelFinding], 
         }
         if f.tier == "block" {
             blocks.push(entry);
+        } else if f.defect_probability >= cfg.null_lang_audit_min_prob
+            && rec.is_some_and(|r| cfg.null_tau_block_languages.contains(&r.language))
+        {
+            audits_2a.push(entry);
         } else {
-            audits.push(entry);
+            audits_2b.push(entry);
         }
     }
-    blocks.sort_by(|a, b| b.defect_probability.partial_cmp(&a.defect_probability).unwrap_or(std::cmp::Ordering::Equal));
-    audits.sort_by(|a, b| b.defect_probability.partial_cmp(&a.defect_probability).unwrap_or(std::cmp::Ordering::Equal));
+    let by_prob = |a: &ShortlistEntry, b: &ShortlistEntry| b.defect_probability.partial_cmp(&a.defect_probability).unwrap_or(std::cmp::Ordering::Equal);
+    blocks.sort_by(by_prob);
+    audits_2a.sort_by(by_prob);
+    audits_2b.sort_by(by_prob);
     blocks.truncate(cfg.max_blocks);
-    let remaining = cfg.top_k.saturating_sub(blocks.len()).min(audits.len());
     let mut entries = blocks;
-    entries.extend(audits[..remaining].to_vec());
-    let unshortlisted: Vec<ModelFinding> = audits[remaining..]
-        .iter()
-        .map(|a| ModelFinding {
-            file_path: a.file_path.clone(),
-            test_id: a.test_id.clone(),
-            defect_probability: a.defect_probability,
-            category: a.category.clone(),
-            tier: "audit".into(),
-            reasons: a.reasons.clone(),
-        })
-        .collect();
+    let mut remaining = cfg.top_k.saturating_sub(entries.len());
+    let take_2a = remaining.min(audits_2a.len());
+    entries.extend(audits_2a[..take_2a].to_vec());
+    remaining -= take_2a;
+    let take_2b = remaining.min(audits_2b.len());
+    entries.extend(audits_2b[..take_2b].to_vec());
+    let to_finding = |a: &ShortlistEntry| ModelFinding {
+        file_path: a.file_path.clone(),
+        test_id: a.test_id.clone(),
+        defect_probability: a.defect_probability,
+        category: a.category.clone(),
+        tier: "audit".into(),
+        reasons: a.reasons.clone(),
+    };
+    let mut unshortlisted: Vec<ModelFinding> = Vec::new();
+    unshortlisted.extend(audits_2a[take_2a..].iter().map(to_finding));
+    unshortlisted.extend(audits_2b[take_2b..].iter().map(to_finding));
     Shortlist { entries, pre_skipped: skipped, unshortlisted_audits: unshortlisted, excluded }
 }
 
@@ -328,4 +343,121 @@ pub fn adjudicate(
     }
     out.skipped = resp.skipped.clone();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(language: &str, file_path: &str, test_id: &str) -> DumpRecord {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "repo_id": "r",
+            "test_id": test_id,
+            "test_selector": test_id,
+            "language": language,
+            "file_path": file_path,
+            "span": [1, 2],
+            "test_code_normalized": "test_fn()",
+            "sut_file_path": "sut.txt",
+            "static_signals": {
+                "assertions": 1,
+                "mock_setups": 0,
+                "mock_verifies": 0,
+                "cannot_fail": false
+            }
+        }))
+        .unwrap()
+    }
+
+    fn finding(file_path: &str, test_id: &str, p: f64, tier: &str) -> ModelFinding {
+        ModelFinding {
+            file_path: file_path.to_string(),
+            test_id: test_id.to_string(),
+            defect_probability: p,
+            category: "model-test".into(),
+            tier: tier.to_string(),
+            reasons: Vec::new(),
+        }
+    }
+
+    fn cfg_with_null_langs(langs: &[&str], top_k: usize) -> RefereeConfig {
+        RefereeConfig {
+            top_k,
+            null_tau_block_languages: langs.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn null_tau_block_language_audit_precedes_higher_prob_other_language() {
+        let records = vec![
+            rec("csharp", "tests/CalcTests.cs", "cs"),
+            rec("typescript", "src/math.test.ts", "ts"),
+        ];
+        let findings = vec![
+            finding("src/math.test.ts", "ts", 0.85, "audit"),
+            finding("tests/CalcTests.cs", "cs", 0.80, "audit"),
+        ];
+        let cfg = cfg_with_null_langs(&["csharp"], 1);
+        let sl = build_shortlist(&records, &findings, &cfg);
+        assert_eq!(sl.entries.len(), 1);
+        assert_eq!(sl.entries[0].test_id, "cs");
+        assert_eq!(sl.unshortlisted_audits.len(), 1);
+        assert_eq!(sl.unshortlisted_audits[0].test_id, "ts");
+    }
+
+    #[test]
+    fn null_tau_block_language_audit_below_min_prob_is_not_prioritized() {
+        let records = vec![
+            rec("csharp", "tests/CalcTests.cs", "cs"),
+            rec("typescript", "src/math.test.ts", "ts"),
+        ];
+        let findings = vec![
+            finding("src/math.test.ts", "ts", 0.85, "audit"),
+            finding("tests/CalcTests.cs", "cs", 0.70, "audit"),
+        ];
+        let cfg = cfg_with_null_langs(&["csharp"], 1);
+        let sl = build_shortlist(&records, &findings, &cfg);
+        assert_eq!(sl.entries.len(), 1);
+        assert_eq!(sl.entries[0].test_id, "ts");
+        let unshortlisted: Vec<&str> = sl.unshortlisted_audits.iter().map(|f| f.test_id.as_str()).collect();
+        assert_eq!(unshortlisted, vec!["cs"]);
+    }
+
+    #[test]
+    fn block_rows_precede_null_tau_block_audits() {
+        let records = vec![
+            rec("csharp", "tests/CalcTests.cs", "cs"),
+            rec("typescript", "src/math.test.ts", "blk"),
+        ];
+        let findings = vec![
+            finding("tests/CalcTests.cs", "cs", 0.95, "audit"),
+            finding("src/math.test.ts", "blk", 0.60, "block"),
+        ];
+        let cfg = cfg_with_null_langs(&["csharp"], 2);
+        let sl = build_shortlist(&records, &findings, &cfg);
+        let order: Vec<&str> = sl.entries.iter().map(|e| e.test_id.as_str()).collect();
+        assert_eq!(order, vec!["blk", "cs"]);
+    }
+
+    #[test]
+    fn empty_null_tau_block_languages_keeps_probability_order() {
+        let records = vec![
+            rec("csharp", "tests/CalcTests.cs", "cs_hi"),
+            rec("typescript", "src/math.test.ts", "ts_mid"),
+            rec("csharp", "tests/CalcTests.cs", "cs_lo"),
+        ];
+        let findings = vec![
+            finding("tests/CalcTests.cs", "cs_lo", 0.70, "audit"),
+            finding("src/math.test.ts", "ts_mid", 0.85, "audit"),
+            finding("tests/CalcTests.cs", "cs_hi", 0.90, "audit"),
+        ];
+        let cfg = cfg_with_null_langs(&[], 2);
+        let sl = build_shortlist(&records, &findings, &cfg);
+        let order: Vec<&str> = sl.entries.iter().map(|e| e.test_id.as_str()).collect();
+        assert_eq!(order, vec!["cs_hi", "ts_mid"]);
+        assert_eq!(sl.unshortlisted_audits.len(), 1);
+        assert_eq!(sl.unshortlisted_audits[0].test_id, "cs_lo");
+    }
 }
