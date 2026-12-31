@@ -20,6 +20,12 @@ pub struct SiteRankerModelSet {
     pub trees: Vec<CompactTree>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LangBlendWeights {
+    pub gbdt_weight: f64,
+    pub op_weight: f64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SiteRankerBundle {
     pub schema_version: u32,
@@ -31,11 +37,15 @@ pub struct SiteRankerBundle {
     #[serde(default)]
     pub op_survival_priors: Option<BTreeMap<String, f64>>,
     #[serde(default)]
+    pub lang_op_survival_priors: Option<BTreeMap<String, BTreeMap<String, f64>>>,
+    #[serde(default)]
     pub global_op_prior: Option<f64>,
     #[serde(default)]
     pub blend_gbdt_weight: Option<f64>,
     #[serde(default)]
     pub blend_op_weight: Option<f64>,
+    #[serde(default)]
+    pub blend_by_language: Option<BTreeMap<String, LangBlendWeights>>,
 }
 
 fn default_objective() -> String {
@@ -94,6 +104,8 @@ pub struct SiteRanker {
     bundle: SiteRankerBundle,
     base_margins: Vec<f64>,
     lower_priors: BTreeMap<String, f64>,
+    lower_lang_priors: BTreeMap<String, BTreeMap<String, f64>>,
+    lower_blend_by_lang: BTreeMap<String, LangBlendWeights>,
 }
 
 impl SiteRanker {
@@ -145,10 +157,27 @@ impl SiteRanker {
                 lower_priors.entry(k.to_lowercase()).or_insert(v);
             }
         }
+        let mut lower_lang_priors: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        if let Some(by_lang) = &bundle.lang_op_survival_priors {
+            for (lang, ops) in by_lang {
+                let inner = lower_lang_priors.entry(lang.to_lowercase()).or_default();
+                for (op, &v) in ops {
+                    inner.entry(op.to_lowercase()).or_insert(v);
+                }
+            }
+        }
+        let mut lower_blend_by_lang: BTreeMap<String, LangBlendWeights> = BTreeMap::new();
+        if let Some(by_lang) = &bundle.blend_by_language {
+            for (lang, &w) in by_lang {
+                lower_blend_by_lang.entry(lang.to_lowercase()).or_insert(w);
+            }
+        }
         Ok(Self {
             bundle,
             base_margins,
             lower_priors,
+            lower_lang_priors,
+            lower_blend_by_lang,
         })
     }
 
@@ -167,6 +196,32 @@ impl SiteRanker {
             }
         }
         fallback
+    }
+
+    pub fn op_prior_for_lang(&self, lang: &str, op: &str) -> f64 {
+        if let Some(by_lang) = &self.bundle.lang_op_survival_priors {
+            if let Some(ops) = by_lang.get(lang) {
+                if let Some(&v) = ops.get(op) {
+                    return v;
+                }
+            }
+        }
+        if let Some(ops) = self.lower_lang_priors.get(&lang.to_lowercase()) {
+            if let Some(&v) = ops.get(&op.to_lowercase()) {
+                return v;
+            }
+        }
+        self.op_prior(op)
+    }
+
+    pub fn blend_weights_for_lang(&self, lang: &str) -> (f64, f64) {
+        if let Some(w) = self.lower_blend_by_lang.get(&lang.to_lowercase()) {
+            return (w.gbdt_weight, w.op_weight);
+        }
+        (
+            self.bundle.blend_gbdt_weight.unwrap_or(DEFAULT_BLEND_GBDT_WEIGHT),
+            self.bundle.blend_op_weight.unwrap_or(DEFAULT_BLEND_OP_WEIGHT),
+        )
     }
 
     pub fn score_margin(&self, x: &[f32]) -> Result<f64, ToolError> {
@@ -205,6 +260,37 @@ impl SiteRanker {
             let p_gbdt = sigmoid(margin);
             let score = if has_priors {
                 w_gbdt * p_gbdt + w_op * self.op_prior(op)
+            } else {
+                p_gbdt
+            };
+            out.push(score);
+        }
+        Ok(out)
+    }
+
+    pub fn score_feature_rows_with_lang(
+        &self,
+        features: &[Vec<f32>],
+        ops: &[&str],
+        langs: &[&str],
+    ) -> Result<Vec<f64>, ToolError> {
+        if features.len() != ops.len() || features.len() != langs.len() {
+            return Err(ToolError(format!(
+                "site ranker features/ops/langs length mismatch: {} vs {} vs {}",
+                features.len(),
+                ops.len(),
+                langs.len()
+            )));
+        }
+        let has_priors = self.bundle.op_survival_priors.is_some()
+            || self.bundle.lang_op_survival_priors.is_some();
+        let mut out = Vec::with_capacity(features.len());
+        for ((x, op), lang) in features.iter().zip(ops.iter()).zip(langs.iter()) {
+            let margin = self.score_margin(x)?;
+            let p_gbdt = sigmoid(margin);
+            let score = if has_priors {
+                let (w_gbdt, w_op) = self.blend_weights_for_lang(lang);
+                w_gbdt * p_gbdt + w_op * self.op_prior_for_lang(lang, op)
             } else {
                 p_gbdt
             };
@@ -323,5 +409,84 @@ mod tests {
             );
             assert!(max_diff < 1e-6, "parity diff {max_diff} >= 1e-6");
         }
+    }
+
+    #[test]
+    fn hierarchical_lang_op_priors_and_per_lang_blend_weights() {
+        let json = r#"{
+            "schema_version": 3,
+            "kind": "site_gbdt_native",
+            "objective": "rank:pairwise",
+            "feature_names": ["f0", "f1"],
+            "models": [{
+                "base_score": 0.0,
+                "base_margin": 0.0,
+                "trees": [{
+                    "left_children": [1, -1, -1],
+                    "right_children": [2, -1, -1],
+                    "split_indices": [0, -1, -1],
+                    "split_conditions": [0.5, -1.0, 2.0],
+                    "default_left": [1, 0, 0]
+                }]
+            }],
+            "op_survival_priors": {"boolean-flip": 0.50, "return-constant": 0.20},
+            "lang_op_survival_priors": {
+                "rust": {"boolean-flip": 0.72},
+                "csharp": {"return-constant": 0.44}
+            },
+            "global_op_prior": 0.30,
+            "blend_gbdt_weight": 0.25,
+            "blend_op_weight": 0.75,
+            "blend_by_language": {
+                "rust": {"gbdt_weight": 0.60, "op_weight": 0.40},
+                "csharp": {"gbdt_weight": 0.40, "op_weight": 0.60}
+            }
+        }"#;
+        let ranker = SiteRanker::parse_json(json).unwrap();
+        let feats = vec![
+            vec![1.0_f32, 0.0],
+            vec![1.0_f32, 0.0],
+            vec![0.0_f32, 0.0],
+            vec![1.0_f32, 0.0],
+        ];
+        let ops = ["boolean-flip", "boolean-flip", "return-constant", "unseen-op"];
+        let langs = ["Rust", "typescript", "CSharp", "python"];
+        let got = ranker.score_feature_rows_with_lang(&feats, &ops, &langs).unwrap();
+        let p_hi = sigmoid(2.0);
+        let p_low = sigmoid(-1.0);
+        assert!((got[0] - (0.60 * p_hi + 0.40 * 0.72)).abs() < 1e-12);
+        assert!((got[1] - (0.25 * p_hi + 0.75 * 0.50)).abs() < 1e-12);
+        assert!((got[2] - (0.40 * p_low + 0.60 * 0.44)).abs() < 1e-12);
+        assert!((got[3] - (0.25 * p_hi + 0.75 * 0.30)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn v32_site_ranker_parity_from_env() {
+        let (Ok(bundle_path), Ok(fixture_path)) = (
+            std::env::var("TEST_SITE_RANKER_V32_BUNDLE"),
+            std::env::var("TEST_SITE_RANKER_V32_PARITY_JSON"),
+        ) else {
+            return;
+        };
+        #[derive(Deserialize)]
+        struct ParityRow {
+            x: Vec<f32>,
+            op: String,
+            lang: String,
+            expected: f64,
+        }
+        let ranker = SiteRanker::from_path(Path::new(&bundle_path)).unwrap();
+        let rows: Vec<ParityRow> = serde_json::from_str(&fs::read_to_string(&fixture_path).unwrap()).unwrap();
+        let feats: Vec<Vec<f32>> = rows.iter().map(|r| r.x.clone()).collect();
+        let ops: Vec<&str> = rows.iter().map(|r| r.op.as_str()).collect();
+        let langs: Vec<&str> = rows.iter().map(|r| r.lang.as_str()).collect();
+        let got = ranker.score_feature_rows_with_lang(&feats, &ops, &langs).unwrap();
+        let max_diff = got
+            .iter()
+            .zip(rows.iter())
+            .map(|(g, r)| (g - r.expected).abs())
+            .fold(0.0_f64, f64::max);
+        eprintln!("site_ranker_v32_parity rows={} max_abs_diff={:.3e}", rows.len(), max_diff);
+        assert!(max_diff < 1e-12, "v32 site ranker parity diff {max_diff} >= 1e-12");
     }
 }

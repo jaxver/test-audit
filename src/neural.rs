@@ -5,8 +5,8 @@
 use crate::dump::{DumpRecord, TaintSignals};
 use crate::model::ModelFinding;
 use crate::native_xgb::{
-    extract_v22_clean_features, CompactTree, LangThresholds, NativeCalibrator,
-    V22_CLEAN_FEATURE_NAMES,
+    extract_v32_clean_features, CompactTree, LangThresholds, NativeCalibrator, SchemaVersion,
+    V32_CLEAN_FEATURE_NAMES,
 };
 use crate::rules::ToolError;
 use serde::{Deserialize, Deserializer};
@@ -165,6 +165,10 @@ pub struct NeuralConfig {
     #[serde(default = "default_pair_order")]
     pub pair_order: String,
     #[serde(default)]
+    pub sut_anchor: Option<usize>,
+    #[serde(default)]
+    pub n_positions: Option<usize>,
+    #[serde(default)]
     pub dtype: Option<String>,
 }
 
@@ -222,7 +226,7 @@ pub struct FusionModelSet {
 
 #[derive(Debug, Deserialize)]
 pub struct StudentFusionBundle {
-    pub schema_version: u32,
+    pub schema_version: SchemaVersion,
     #[serde(default)]
     pub kind: String,
     pub feature_names: Vec<String>,
@@ -244,7 +248,7 @@ pub struct StudentFusionBundle {
 
 pub struct FusionScorer {
     bundle: StudentFusionBundle,
-    /// `None` means `z_student` logit; `Some(idx)` indexes into `V22_CLEAN_FEATURE_NAMES`.
+    /// `None` means `z_student` logit; `Some(idx)` indexes into `V32_CLEAN_FEATURE_NAMES`.
     feature_map: Vec<Option<usize>>,
     base_margins: Vec<f64>,
 }
@@ -259,12 +263,7 @@ impl FusionScorer {
     }
 
     pub fn from_bundle(bundle: StudentFusionBundle) -> Result<Self, ToolError> {
-        if bundle.schema_version != 2 {
-            return Err(ToolError(format!(
-                "unsupported fusion bundle schema_version: {}",
-                bundle.schema_version
-            )));
-        }
+        let _ = bundle.schema_version;
         if bundle.models.is_empty() || bundle.models.len() != bundle.calibrators.len() {
             return Err(ToolError(format!(
                 "fusion bundle models ({}) and calibrators ({}) must be non-empty and equal",
@@ -276,7 +275,7 @@ impl FusionScorer {
         for name in &bundle.feature_names {
             if name == "z_student" || name == "z_cross" {
                 feature_map.push(None);
-            } else if let Some(i) = V22_CLEAN_FEATURE_NAMES.iter().position(|n| n == name) {
+            } else if let Some(i) = V32_CLEAN_FEATURE_NAMES.iter().position(|n| n == name) {
                 feature_map.push(Some(i));
             } else {
                 return Err(ToolError(format!("unknown fusion bundle feature: {name}")));
@@ -321,7 +320,7 @@ impl FusionScorer {
     }
 
     pub fn score(&self, rec: &DumpRecord, z_student: f32) -> f64 {
-        let feats = extract_v22_clean_features(rec);
+        let feats = extract_v32_clean_features(rec);
         let x: Vec<f32> = self
             .feature_map
             .iter()
@@ -530,13 +529,14 @@ mod candle_runtime {
         Tensor::cat(&[&x2.neg()?, &x1], last)
     }
 
-    fn rope_cos_sin(
-        seq_len: usize,
+    fn rope_cos_sin_positions(
+        positions: &[usize],
         head_dim: usize,
         base: f64,
         device: &Device,
         dtype: DType,
     ) -> candle_core::Result<(Tensor, Tensor)> {
+        let seq_len = positions.len();
         let half = head_dim / 2;
         let mut cos_data = Vec::with_capacity(seq_len * head_dim);
         let mut sin_data = Vec::with_capacity(seq_len * head_dim);
@@ -545,8 +545,8 @@ mod candle_runtime {
             let exp = (2 * i) as f64 / (head_dim as f64);
             inv_freq.push(1.0 / base.powf(exp));
         }
-        for t in 0..seq_len {
-            let tf = t as f64;
+        for &pos in positions {
+            let tf = pos as f64;
             for _rep in 0..2 {
                 for &f in &inv_freq {
                     cos_data.push((tf * f).cos() as f32);
@@ -561,6 +561,17 @@ mod candle_runtime {
         let cos = Tensor::from_vec(cos_data, (1, 1, seq_len, head_dim), device)?.to_dtype(dtype)?;
         let sin = Tensor::from_vec(sin_data, (1, 1, seq_len, head_dim), device)?.to_dtype(dtype)?;
         Ok((cos, sin))
+    }
+
+    fn rope_cos_sin(
+        seq_len: usize,
+        head_dim: usize,
+        base: f64,
+        device: &Device,
+        dtype: DType,
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        let positions: Vec<usize> = (0..seq_len).collect();
+        rope_cos_sin_positions(&positions, head_dim, base, device, dtype)
     }
 
     fn apply_rotary(x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
@@ -712,13 +723,38 @@ mod candle_runtime {
             }
             h = self.emb_ln.forward(&h)?;
             let head_dim = self.cfg.n_embd / self.cfg.n_head;
-            let (cos, sin) = rope_cos_sin(
-                seq_len,
-                head_dim,
-                self.cfg.rotary_emb_base,
-                &self.device,
-                self.dtype,
-            )?;
+            let (cos, sin) = if let Some(anchor) = self.cfg.sut_anchor {
+                let max_pos = self.cfg.n_positions.unwrap_or(8192).saturating_sub(1);
+                let mut seg1_idx = 0usize;
+                let positions: Vec<usize> = token_type_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &tt)| {
+                        if tt == 0 {
+                            i.min(max_pos)
+                        } else {
+                            let p = (anchor + seg1_idx).min(max_pos);
+                            seg1_idx += 1;
+                            p
+                        }
+                    })
+                    .collect();
+                rope_cos_sin_positions(
+                    &positions,
+                    head_dim,
+                    self.cfg.rotary_emb_base,
+                    &self.device,
+                    self.dtype,
+                )?
+            } else {
+                rope_cos_sin(
+                    seq_len,
+                    head_dim,
+                    self.cfg.rotary_emb_base,
+                    &self.device,
+                    self.dtype,
+                )?
+            };
             for layer in &self.layers {
                 h = layer.forward(&h, &cos, &sin)?;
             }
@@ -1028,5 +1064,99 @@ mod tests {
         assert!(max_z_fp16_diff < 5e-3, "fp16 logit parity exceeded: {max_z_fp16_diff}");
         assert!(max_z_fp32_diff < 5e-3, "fp32 logit parity exceeded: {max_z_fp32_diff}");
         assert!(max_p_diff < 5e-3, "fusion prob parity exceeded: {max_p_diff}");
+    }
+
+    #[test]
+    fn fusion_scorer_accepts_v22_and_v32_schemas() {
+        let mut names_v22 = vec!["z_student".to_string()];
+        names_v22.extend(crate::native_xgb::V22_CLEAN_FEATURE_NAMES.iter().map(|s| s.to_string()));
+        let b22 = StudentFusionBundle {
+            schema_version: SchemaVersion::V2,
+            kind: "student_fusion".to_string(),
+            feature_names: names_v22,
+            calibrators: vec![NativeCalibrator { kind: "platt".into(), coef: 1.0, intercept: 0.0 }],
+            tau_block: Some(0.9),
+            tau_audit: Some(0.5),
+            tau_by_language: HashMap::new(),
+            per_language_offsets: HashMap::new(),
+            tau_route_audit: None,
+            tau_route_block: None,
+            models: vec![FusionModelSet { base_score: 0.5, trees: vec![] }],
+        };
+        assert!(FusionScorer::from_bundle(b22).is_ok());
+
+        let mut names_v32 = vec!["z_student".to_string()];
+        names_v32.extend(V32_CLEAN_FEATURE_NAMES.iter().map(|s| s.to_string()));
+        assert_eq!(names_v32.len(), 52);
+        let raw = serde_json::json!({
+            "schema_version": "v3.2",
+            "kind": "student_fusion",
+            "feature_names": names_v32,
+            "calibrators": [{"kind": "platt", "coef": 1.0, "intercept": 0.0}],
+            "models": [{"base_score": 0.5, "trees": []}]
+        });
+        let b32: StudentFusionBundle = serde_json::from_value(raw).unwrap();
+        assert_eq!(b32.schema_version, SchemaVersion::V32);
+        assert!(FusionScorer::from_bundle(b32).is_ok());
+    }
+
+    #[cfg(feature = "neural")]
+    #[test]
+    fn v32_neural_smoke_parity_from_env() {
+        let (Ok(model_dir), Ok(fixture_path)) = (
+            std::env::var("TEST_NEURAL_V32_SMOKE_DIR"),
+            std::env::var("TEST_NEURAL_V32_PARITY_JSON"),
+        ) else {
+            return;
+        };
+        let student = NeuralStudent::from_dir(Path::new(&model_dir)).expect("load v3.2 NeuralStudent");
+        let text = fs::read_to_string(&fixture_path).expect("read v3.2 parity fixture");
+        #[derive(Deserialize)]
+        struct ParityRow {
+            id: String,
+            record: DumpRecord,
+            input_ids: Vec<u32>,
+            token_type_ids: Vec<u32>,
+            z_student_fp32: f32,
+            z_student_fp16: f32,
+            p_fusion_calibrated: f64,
+            tier: String,
+        }
+        let rows: Vec<ParityRow> = serde_json::from_str(&text).expect("parse v3.2 parity fixture");
+        assert!(!rows.is_empty());
+        let mut max_z_fp32_diff = 0.0f32;
+        let mut max_z_fp16_diff = 0.0f32;
+        let mut max_p_exact_diff = 0.0f64;
+        let mut max_p_e2e_diff = 0.0f64;
+        let mut tier_mismatches = 0usize;
+        for row in &rows {
+            let z = student.score_ids(&row.input_ids, &row.token_type_ids).unwrap();
+            let dz32 = (z - row.z_student_fp32).abs();
+            let dz16 = (z - row.z_student_fp16).abs();
+            let p_exact = student.fusion().score(&row.record, row.z_student_fp32);
+            let p_e2e = student.fusion().score(&row.record, z);
+            let tier = student.fusion().tier_for(&row.record.language, p_exact);
+            if tier != row.tier {
+                tier_mismatches += 1;
+                eprintln!("V32_TIER_MISMATCH id={} got={} exp={}", row.id, tier, row.tier);
+            }
+            max_z_fp32_diff = max_z_fp32_diff.max(dz32);
+            max_z_fp16_diff = max_z_fp16_diff.max(dz16);
+            max_p_exact_diff = max_p_exact_diff.max((p_exact - row.p_fusion_calibrated).abs());
+            max_p_e2e_diff = max_p_e2e_diff.max((p_e2e - row.p_fusion_calibrated).abs());
+        }
+        eprintln!(
+            "v32_neural_parity rows={} tier_mismatches={} max_z_fp32={:.6} max_z_fp16={:.6} max_p_exact={:.3e} max_p_e2e={:.6}",
+            rows.len(),
+            tier_mismatches,
+            max_z_fp32_diff,
+            max_z_fp16_diff,
+            max_p_exact_diff,
+            max_p_e2e_diff,
+        );
+        assert_eq!(tier_mismatches, 0, "v3.2 tier mismatch");
+        assert!(max_z_fp16_diff < 5e-3, "v3.2 fp16 logit parity exceeded: {max_z_fp16_diff}");
+        assert!(max_z_fp32_diff < 5e-3, "v3.2 fp32 logit parity exceeded: {max_z_fp32_diff}");
+        assert!(max_p_exact_diff < 1e-12, "v3.2 exact fusion prob parity exceeded: {max_p_exact_diff}");
     }
 }
