@@ -2,7 +2,7 @@
 
 use super::{fields, StaticSignals, SutEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 pub(super) const TAINT_MOCK_VAL: u8 = 1;
@@ -40,6 +40,26 @@ pub struct TaintSignals {
     pub sut_return_fields: Vec<String>,
     #[serde(default)]
     pub observed_return_fields: Vec<String>,
+    #[serde(default)]
+    pub passthrough_return_fields: Vec<String>,
+    #[serde(default)]
+    pub sut_field_slice_lines: BTreeMap<String, Vec<usize>>,
+    #[serde(default)]
+    pub broad_exception_assert_count: usize,
+    #[serde(default)]
+    pub exact_value_assert_count: usize,
+    #[serde(default)]
+    pub relational_assert_count: usize,
+    #[serde(default)]
+    pub presence_only_assert_count: usize,
+    #[serde(default)]
+    pub mock_scope_external: usize,
+    #[serde(default)]
+    pub mock_scope_infra: usize,
+    #[serde(default)]
+    pub mock_scope_logic: usize,
+    #[serde(default)]
+    pub pbt_empty_property_count: usize,
 }
 
 const IGNORED_IDENTIFIERS: &[&str] = &[
@@ -284,51 +304,99 @@ fn split_inline_callback_body(stmt: &str) -> Option<Vec<String>> {
     if parts.is_empty() { None } else { Some(parts) }
 }
 
-fn push_logical_stmt(stmts: &mut Vec<String>, raw: &str) {
+#[derive(Clone, Debug)]
+struct LogicalStmt {
+    text: String,
+    indent: usize,
+    brace_depth: usize,
+}
+
+fn scan_brace_delta(s: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for &b in s.as_bytes() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            in_str = b;
+        } else if b == b'{' {
+            delta += 1;
+        } else if b == b'}' {
+            delta -= 1;
+        }
+        prev = b;
+    }
+    delta
+}
+
+fn push_logical_stmt(
+    stmts: &mut Vec<LogicalStmt>,
+    raw: &str,
+    indent: usize,
+    brace_depth: usize,
+) {
     let cleaned = raw.trim().trim_end_matches(';').trim();
     if cleaned.is_empty() {
         return;
     }
     if let Some(inner) = split_inline_callback_body(cleaned) {
         for part in inner {
-            stmts.push(part);
+            stmts.push(LogicalStmt {
+                text: part,
+                indent,
+                brace_depth,
+            });
         }
     } else {
-        stmts.push(cleaned.to_string());
+        stmts.push(LogicalStmt {
+            text: cleaned.to_string(),
+            indent,
+            brace_depth,
+        });
     }
 }
 
-fn join_logical_statements(src: &str) -> Vec<String> {
+fn join_logical_statements(src: &str) -> Vec<LogicalStmt> {
     let mut stmts = Vec::new();
     let mut buf = String::new();
     let mut depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut stmt_indent = 0usize;
+    let mut stmt_brace_depth = 0usize;
     let raw_lines: Vec<&str> = src.lines().collect();
     for (idx, line) in raw_lines.iter().enumerate() {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        // Skip bare decorator/attribute lines
+        let line_indent = line.len() - line.trim_start().len();
         if t.starts_with('@') || t.starts_with("#[") {
             continue;
         }
-        // Unwrap TS/JS callback headers (`it("test_fn", async () => {`, `beforeEach(() => {`)
-        // so inner statements are tracked individually rather than joined at paren depth=1.
         if buf.is_empty()
             && t.ends_with('{')
             && (t.contains("=> {") || t.contains("=>{") || t.starts_with("beforeEach(") || t.starts_with("beforeAll("))
         {
             depth = 0;
+            brace_depth += scan_brace_delta(t);
             continue;
         }
         if buf.is_empty() && matches!(t, "}" | "})" | "});") {
             depth = 0;
+            brace_depth = (brace_depth + scan_brace_delta(t)).max(0);
             continue;
         }
-        if !buf.is_empty() {
+        if buf.is_empty() {
+            stmt_indent = line_indent;
+            stmt_brace_depth = brace_depth.max(0) as usize;
+            buf.push_str(t);
+        } else {
             buf.push(' ');
+            buf.push_str(t);
         }
-        buf.push_str(t);
         let mut in_str: u8 = 0;
         let mut prev = 0u8;
         for &b in t.as_bytes() {
@@ -345,7 +413,6 @@ fn join_logical_statements(src: &str) -> Vec<String> {
             }
             prev = b;
         }
-        // Keep buffering multi-line `x =\n  sut().chain();` assignments and fluent `.method()` chains
         let next_starts_dot = raw_lines[idx + 1..]
             .iter()
             .map(|l| l.trim())
@@ -355,12 +422,15 @@ fn join_logical_statements(src: &str) -> Vec<String> {
         let ends_eq = t.ends_with('=') && !t.ends_with("==") && !t.ends_with("!=") && !t.ends_with("<=") && !t.ends_with(">=");
         if depth <= 0 && !ends_eq && !next_starts_dot {
             depth = 0;
-            push_logical_stmt(&mut stmts, &buf);
+            push_logical_stmt(&mut stmts, &buf, stmt_indent, stmt_brace_depth);
             buf.clear();
+        }
+        if !t.starts_with("//") && !t.starts_with('#') {
+            brace_depth = (brace_depth + scan_brace_delta(t)).max(0);
         }
     }
     if !buf.trim().is_empty() {
-        push_logical_stmt(&mut stmts, &buf);
+        push_logical_stmt(&mut stmts, &buf, stmt_indent, stmt_brace_depth);
     }
     stmts
 }
@@ -749,12 +819,116 @@ fn expr_calls_sut(expr: &str, sut_names: &HashSet<String>) -> Option<String> {
     None
 }
 
-fn extract_call_arg_idents(expr: &str, fn_short: &str) -> Vec<String> {
+fn split_top_level_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = args.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth -= 1;
+        } else if b == b',' && depth == 0 {
+            out.push(args[start..i].trim().to_string());
+            start = i + 1;
+        }
+        prev = b;
+    }
+    if !args.trim().is_empty() {
+        out.push(args[start..].trim().to_string());
+    }
+    out
+}
+
+fn top_level_equals(arg: &str) -> Option<usize> {
+    let bytes = arg.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth -= 1;
+        } else if b == b'=' && depth == 0 {
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            if next != b'=' && next != b'>' && !matches!(prev, b'!' | b'<' | b'>' | b'=') {
+                return Some(i);
+            }
+        }
+        prev = b;
+    }
+    None
+}
+
+fn arg_base_ident(arg: &str) -> String {
+    let mut a = arg.trim();
+    if let Some(eq) = top_level_equals(a) {
+        let lhs = a[..eq].trim();
+        if !lhs.is_empty() && lhs.bytes().all(|b| is_ident_char(b) || b == b'.') {
+            a = a[eq + 1..].trim();
+        }
+    }
+    loop {
+        let before_len = a.len();
+        a = a.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '&' | '*' | '(' | '!' | '[')
+        });
+        let mut stripped = false;
+        for kw in ["mut ", "ref ", "out ", "var ", "in "] {
+            if let Some(rest) = a.strip_prefix(kw) {
+                a = rest.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if a.len() == before_len && !stripped {
+            break;
+        }
+    }
+    let bytes = a.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return String::new();
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && is_ident_char(bytes[i]) {
+        i += 1;
+    }
+    let tok = &a[..i];
+    if matches!(
+        tok,
+        "new" | "this" | "self" | "cls" | "await" | "null" | "undefined" | "None" | "true" | "false"
+    ) {
+        String::new()
+    } else {
+        tok.to_string()
+    }
+}
+
+fn extract_call_arg_base_idents(expr: &str, fn_short: &str) -> Vec<String> {
     let marker = format!("{fn_short}(");
     let Some(arg_str) = extract_call_arg(expr, &marker) else {
         return Vec::new();
     };
-    extract_identifiers(&arg_str)
+    split_top_level_args(&arg_str)
+        .into_iter()
+        .map(|arg| arg_base_ident(&arg))
+        .collect()
 }
 
 fn count_sut_branches(resolved_sut: &[SutEntry]) -> usize {
@@ -1787,6 +1961,1257 @@ fn has_constructor_getter_tautology(code: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlKind {
+    If,
+    Else,
+    Match,
+}
+
+struct ControlHeader {
+    kind: ControlKind,
+    cond: String,
+    header_text: String,
+    inline_body: Option<String>,
+}
+
+fn find_colon_outside(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth -= 1;
+        } else if b == b':' && depth == 0 {
+            return Some(i);
+        }
+        prev = b;
+    }
+    None
+}
+
+fn matching_close(s: &str, open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    let mut i = open;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        prev = b;
+        i += 1;
+    }
+    None
+}
+
+fn find_body_brace(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if b == b'{' {
+            return Some(i);
+        }
+        prev = b;
+    }
+    None
+}
+
+fn parse_brace_control(t: &str) -> Option<ControlHeader> {
+    let trimmed = t.trim();
+    let owned;
+    let s: &str = if let Some(rest) = trimmed.strip_prefix("} else") {
+        owned = format!("else{rest}");
+        &owned
+    } else if let Some(rest) = trimmed.strip_prefix("}else") {
+        owned = format!("else{rest}");
+        &owned
+    } else {
+        trimmed
+    };
+    let (kind, keyword_len) = if s.starts_with("else if ") || s.starts_with("else if(") {
+        (ControlKind::If, 5usize)
+    } else if s.starts_with("if ") || s.starts_with("if(") {
+        (ControlKind::If, 2)
+    } else if s.starts_with("match ") || s.starts_with("match(") {
+        (ControlKind::Match, 5)
+    } else if s.starts_with("switch ") || s.starts_with("switch(") {
+        (ControlKind::Match, 6)
+    } else if s == "else"
+        || s.starts_with("else ")
+        || s.starts_with("else{")
+        || s.starts_with("else(")
+    {
+        (ControlKind::Else, 4)
+    } else {
+        return None;
+    };
+    if kind == ControlKind::Else {
+        let rest = s[keyword_len..].trim();
+        let inline_body = if rest.is_empty() || rest == "{" {
+            None
+        } else if let Some(open) = rest.find('{') {
+            matching_close(rest, open, b'{', b'}').and_then(|close| {
+                let body = rest[open + 1..close].trim();
+                if body.is_empty() {
+                    None
+                } else {
+                    Some(body.to_string())
+                }
+            })
+        } else {
+            Some(rest.trim_end_matches(';').trim().to_string())
+        };
+        let header_text = match rest.strip_prefix('{') {
+            Some(_) => "else {".to_string(),
+            None => "else".to_string(),
+        };
+        return Some(ControlHeader {
+            kind,
+            cond: String::new(),
+            header_text,
+            inline_body,
+        });
+    }
+    let after_kw = &s[keyword_len..];
+    let trimmed_after = after_kw.trim_start();
+    let cond;
+    let rest_after_cond: String;
+    if trimmed_after.starts_with('(') {
+        let open = s.len() - trimmed_after.len();
+        let close = matching_close(s, open, b'(', b')')?;
+        cond = s[open + 1..close].trim().to_string();
+        rest_after_cond = s[close + 1..].trim().to_string();
+    } else if let Some(brace) = find_body_brace(s) {
+        cond = s[keyword_len..brace].trim().to_string();
+        rest_after_cond = s[brace..].trim().to_string();
+    } else {
+        cond = after_kw.trim().to_string();
+        rest_after_cond = String::new();
+    }
+    let mut inline_body = None;
+    if let Some(open) = rest_after_cond.find('{') {
+        if let Some(close) = matching_close(&rest_after_cond, open, b'{', b'}') {
+            let body = rest_after_cond[open + 1..close].trim();
+            if !body.is_empty() {
+                inline_body = Some(body.to_string());
+            }
+        }
+    } else if !rest_after_cond.is_empty() && kind != ControlKind::Else {
+        inline_body = Some(rest_after_cond.trim_end_matches(';').trim().to_string());
+    }
+    let kw_end = if trimmed_after.starts_with('(') {
+        let open = s.len() - trimmed_after.len();
+        matching_close(s, open, b'(', b')').map(|i| i + 1).unwrap_or(s.len())
+    } else if let Some(brace) = find_body_brace(s) {
+        brace + 1
+    } else {
+        s.len()
+    };
+    let header_text = s[..kw_end].trim().to_string();
+    Some(ControlHeader {
+        kind,
+        cond,
+        header_text,
+        inline_body,
+    })
+}
+
+fn parse_control_header(language: &str, stmt: &str) -> Option<ControlHeader> {
+    let t = stmt.trim();
+    if language == "python" {
+        let (kind, kw_len) = if t.starts_with("if ") || t.starts_with("elif ") {
+            (ControlKind::If, t.find(' ').unwrap_or(2))
+        } else if t.starts_with("match ") {
+            (ControlKind::Match, 5)
+        } else if t == "else:" || t.starts_with("else :") {
+            (ControlKind::Else, 4)
+        } else {
+            return None;
+        };
+        let colon = find_colon_outside(t)?;
+        let cond = if kind == ControlKind::Else {
+            String::new()
+        } else {
+            t[kw_len..colon].trim().to_string()
+        };
+        let after = t[colon + 1..].trim();
+        let inline_body = if after.is_empty() || after.starts_with('#') {
+            None
+        } else {
+            Some(after.to_string())
+        };
+        Some(ControlHeader {
+            kind,
+            cond,
+            header_text: t[..=colon].trim().to_string(),
+            inline_body,
+        })
+    } else {
+        parse_brace_control(t)
+    }
+}
+
+fn split_simple_statements(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth -= 1;
+        } else if b == b';' && depth == 0 {
+            let piece = body[start..i].trim();
+            if !piece.is_empty() {
+                out.push(piece.to_string());
+            }
+            start = i + 1;
+        }
+        prev = b;
+    }
+    let rem = body[start..].trim().trim_end_matches(';').trim();
+    if !rem.is_empty() {
+        out.push(rem.to_string());
+    }
+    out
+}
+
+fn expand_control_statements(stmts: Vec<LogicalStmt>, language: &str) -> Vec<LogicalStmt> {
+    let mut out = Vec::new();
+    for st in stmts {
+        if let Some(h) = parse_control_header(language, &st.text) {
+            if let Some(body) = h.inline_body {
+                let parts = split_simple_statements(&body);
+                if parts.iter().any(|p| split_assignment(p).is_some()) {
+                    out.push(LogicalStmt {
+                        text: h.header_text,
+                        indent: st.indent,
+                        brace_depth: st.brace_depth,
+                    });
+                    for part in parts {
+                        out.push(LogicalStmt {
+                            text: part,
+                            indent: st.indent + 1,
+                            brace_depth: st.brace_depth + 1,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(st);
+    }
+    out
+}
+
+fn condition_sut_taint(cond: &str, env: &HashMap<String, u8>, sut_names: &HashSet<String>) -> u8 {
+    let mut taint = 0u8;
+    if expr_calls_sut(cond, sut_names).is_some() {
+        taint |= TAINT_SUT_RET;
+    }
+    for id in extract_identifiers(cond) {
+        if let Some(&f) = env.get(&id) {
+            if (f & TAINT_SUT_RET) != 0 {
+                taint |= TAINT_SUT_RET;
+            }
+        }
+    }
+    taint
+}
+
+
+fn first_ident_token(expr: &str) -> Option<String> {
+    let mut s = expr.trim();
+    loop {
+        let before_len = s.len();
+        s = s.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '&' | '*' | '!' | '(' | '[')
+        });
+        let mut stripped = false;
+        if let Some(pos) = s
+            .find(|c: char| c.is_whitespace() || matches!(c, '(' | '<' | '[' | ':' | '='))
+        {
+            let word = &s[..pos];
+            if matches!(
+                word,
+                "let"
+                    | "mut"
+                    | "var"
+                    | "const"
+                    | "final"
+                    | "ref"
+                    | "out"
+                    | "static"
+                    | "readonly"
+                    | "public"
+                    | "private"
+                    | "protected"
+                    | "internal"
+                    | "export"
+                    | "return"
+            ) && s[pos..].chars().next().is_some_and(char::is_whitespace)
+            {
+                s = s[pos..].trim_start();
+                stripped = true;
+            }
+        }
+        if s.len() == before_len && !stripped {
+            break;
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && is_ident_char(bytes[i]) {
+        i += 1;
+    }
+    Some(s[..i].to_string())
+}
+
+fn is_self_like(name: &str) -> bool {
+    matches!(name, "self" | "this" | "cls" | "super" | "crate" | "Self")
+}
+
+fn is_mutating_method_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "append"
+            | "extend"
+            | "insert"
+            | "add"
+            | "addrange"
+            | "put"
+            | "set"
+            | "update"
+            | "remove"
+            | "removewhere"
+            | "pop"
+            | "clear"
+            | "push"
+            | "push_str"
+            | "sort"
+            | "sort_by"
+            | "sortby"
+            | "reverse"
+            | "resize"
+            | "truncate"
+            | "retain"
+            | "drain"
+            | "dedup"
+            | "fill"
+            | "swap"
+            | "shift"
+            | "unshift"
+            | "splice"
+            | "delete"
+            | "discard"
+            | "enqueue"
+            | "dequeue"
+            | "tryadd"
+            | "unionwith"
+            | "exceptwith"
+    )
+}
+
+fn expression_segment_before(s: &str, end: usize) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = end;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric()
+            || b == b'_'
+            || b == b'.'
+            || b == b'['
+            || b == b']'
+            || b == b'"'
+            || b == b'\''
+            || b == b'\x60'
+            || b == b')'
+        {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    &s[start..end]
+}
+
+fn collect_mutated_idents(code: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for line in code.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
+            continue;
+        }
+        let bytes = t.as_bytes();
+        let mut i = 0usize;
+        let mut in_str: u8 = 0;
+        let mut prev = 0u8;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str != 0 {
+                if b == in_str && prev != b'\\' {
+                    in_str = 0;
+                }
+                prev = b;
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'"' | b'\'' | b'\x60') {
+                in_str = b;
+                prev = b;
+                i += 1;
+                continue;
+            }
+            if b == b'.' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    j += 1;
+                    while j < bytes.len() && is_ident_char(bytes[j]) {
+                        j += 1;
+                    }
+                    let name = &t[start..j];
+                    if is_mutating_method_name(name) {
+                        let mut k = j;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'(' {
+                            let seg = expression_segment_before(t, i);
+                            if let Some(base) = first_ident_token(seg) {
+                                if !is_self_like(&base) {
+                                    out.insert(base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if b == b'=' {
+                let next = bytes.get(i + 1).copied().unwrap_or(0);
+                if next == b'=' || next == b'>' {
+                    prev = b;
+                    i += 1;
+                    continue;
+                }
+                if matches!(prev, b'!' | b'<' | b'>' | b'=' | b':') {
+                    prev = b;
+                    i += 1;
+                    continue;
+                }
+                let op_start = if matches!(
+                    prev,
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                ) {
+                    i - 1
+                } else {
+                    i
+                };
+                let mut lhs = t[..op_start].trim();
+                if let Some(colon) = lhs.rfind(':') {
+                    let prefix = lhs[..colon].trim_start();
+                    if prefix.starts_with("if ")
+                        || prefix.starts_with("elif ")
+                        || prefix.starts_with("while ")
+                        || prefix.starts_with("for ")
+                        || prefix.starts_with("else")
+                        || prefix.starts_with("case ")
+                    {
+                        lhs = lhs[colon + 1..].trim();
+                    }
+                }
+                let lhs_trim = lhs.trim_start();
+                let is_decl = [
+                    "let ",
+                    "let mut ",
+                    "var ",
+                    "const ",
+                    "final ",
+                    "readonly ",
+                ]
+                .iter()
+                .any(|p| lhs_trim.starts_with(p))
+                    && !lhs_trim.contains('.')
+                    && !lhs_trim.contains('[');
+                if !is_decl {
+                    if let Some(base) = first_ident_token(lhs) {
+                        if !is_self_like(&base) {
+                            out.insert(base);
+                        }
+                    }
+                }
+            }
+            prev = b;
+            i += 1;
+        }
+    }
+    out
+}
+
+fn last_ident_token(s: &str) -> Option<String> {
+    let mut last: Option<String> = None;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let tok = &s[start..i];
+            if !matches!(tok, "mut" | "ref" | "out" | "in" | "const") {
+                last = Some(tok.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    last
+}
+
+fn parse_signature_params(language: &str, raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for param in split_top_level_args(raw) {
+        let p = param.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let name = match language {
+            "python" => {
+                let before_eq = p.split('=').next().unwrap_or(p).trim();
+                let before_colon = before_eq.split(':').next().unwrap_or(before_eq).trim();
+                before_colon.trim_start_matches('*').trim().to_string()
+            }
+            "rust" => {
+                if contains_ident(p, "self") {
+                    continue;
+                }
+                let before_colon = p.split(':').next().unwrap_or(p).trim();
+                last_ident_token(before_colon).unwrap_or_default()
+            }
+            "typescript" => {
+                let before_eq = p.split('=').next().unwrap_or(p).trim();
+                let before_colon = before_eq.split(':').next().unwrap_or(before_eq).trim();
+                let cleaned = before_colon.trim_start_matches("...").trim();
+                if cleaned.starts_with('{') || cleaned.starts_with('[') {
+                    String::new()
+                } else {
+                    cleaned.to_string()
+                }
+            }
+            "csharp" => {
+                let before_eq = p.split('=').next().unwrap_or(p).trim();
+                last_ident_token(before_eq).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        if name.is_empty() || matches!(name.as_str(), "self" | "cls" | "this") {
+            continue;
+        }
+        out.push(name);
+    }
+    out
+}
+
+fn extract_signature_params(language: &str, code: &str, short: &str) -> Vec<String> {
+    if short.is_empty() {
+        return Vec::new();
+    }
+    let bytes = code.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = code[search..].find(short) {
+        let idx = search + rel;
+        let before_ok =
+            idx == 0 || (!is_ident_char(bytes[idx - 1]) && bytes[idx - 1] != b'.');
+        let mut j = idx + short.len();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if language == "typescript" && j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+        }
+        if before_ok && j < bytes.len() && bytes[j] == b'(' {
+            if let Some(close) = matching_close(code, j, b'(', b')') {
+                return parse_signature_params(language, &code[j + 1..close]);
+            }
+        }
+        search = idx + short.len();
+    }
+    Vec::new()
+}
+
+#[derive(Default)]
+struct SutMutationInfo {
+    functions: Vec<(String, Vec<String>)>,
+    mutated_idents: HashSet<String>,
+}
+
+impl SutMutationInfo {
+    fn arg_is_mutated(&self, sut_fn: &str, idx: usize, arg_id: &str) -> bool {
+        if self.mutated_idents.is_empty() {
+            return false;
+        }
+        if !arg_id.is_empty() && self.mutated_idents.contains(arg_id) {
+            return true;
+        }
+        if let Some((_, params)) = self.functions.iter().find(|(name, _)| name == sut_fn) {
+            if let Some(param) = params.get(idx) {
+                return self.mutated_idents.contains(param);
+            }
+        }
+        self.functions
+            .iter()
+            .any(|(_, params)| params.get(idx).is_some_and(|p| self.mutated_idents.contains(p)))
+    }
+}
+
+fn build_sut_mutation_info(language: &str, resolved_sut: &[SutEntry]) -> SutMutationInfo {
+    let mut info = SutMutationInfo::default();
+    for entry in resolved_sut {
+        info.mutated_idents
+            .extend(collect_mutated_idents(&entry.code));
+        let short = entry
+            .symbol
+            .rsplit('.')
+            .next()
+            .unwrap_or(&entry.symbol)
+            .rsplit("::")
+            .next()
+            .unwrap_or(&entry.symbol)
+            .to_string();
+        let params = extract_signature_params(language, &entry.code, &short);
+        info.functions.push((short, params));
+    }
+    info
+}
+
+fn mark_sut_call_targets(
+    expr: &str,
+    sut_fn: &str,
+    env: &mut HashMap<String, u8>,
+    info: &SutMutationInfo,
+    has_resolved_sut: bool,
+) {
+    if !has_resolved_sut {
+        return;
+    }
+    if let Some(recv) = receiver_before_call(expr, sut_fn) {
+        *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+    }
+    for (idx, arg_id) in extract_call_arg_base_idents(expr, sut_fn)
+        .into_iter()
+        .enumerate()
+    {
+        if info.arg_is_mutated(sut_fn, idx, &arg_id) {
+            *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+        }
+    }
+}
+
+fn find_marker_positions(code: &str, marker: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if marker.is_empty() {
+        return out;
+    }
+    let first = marker.as_bytes()[0];
+    let needs_boundary = first.is_ascii_alphanumeric() || first == b'_';
+    let mut pos = 0usize;
+    while let Some(rel) = code[pos..].find(marker) {
+        let idx = pos + rel;
+        let ok = !needs_boundary || idx == 0 || !is_ident_char(code.as_bytes()[idx - 1]);
+        if ok {
+            out.push(idx);
+        }
+        pos = idx + marker.len();
+    }
+    out
+}
+
+fn call_args_at(code: &str, idx: usize, marker: &str) -> Option<String> {
+    if !marker.ends_with('(') {
+        return None;
+    }
+    let open = idx + marker.len() - 1;
+    matching_close(code, open, b'(', b')').map(|close| code[open + 1..close].to_string())
+}
+
+fn count_broad_exception_assertions(
+    language: &str,
+    test_code: &str,
+    inlined_helpers: &[String],
+) -> usize {
+    let mut count = 0usize;
+    for code in std::iter::once(test_code).chain(inlined_helpers.iter().map(String::as_str)) {
+        match language {
+            "python" => {
+                for marker in ["pytest.raises(", "assertRaises("] {
+                    for idx in find_marker_positions(code, marker) {
+                        let Some(args) = call_args_at(code, idx, marker) else { continue };
+                        let broad = (contains_ident(&args, "Exception")
+                            || contains_ident(&args, "BaseException"))
+                            && !args.contains("match");
+                        if broad {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            "typescript" => {
+                for idx in find_marker_positions(code, ".toThrow(") {
+                    let before = code[..idx].trim_end();
+                    if before.ends_with(".not") {
+                        continue;
+                    }
+                    let Some(args) = call_args_at(code, idx, ".toThrow(") else { continue };
+                    let t = args.trim();
+                    if t.is_empty() || matches!(t, "Error" | "new Error" | "new Error()") {
+                        count += 1;
+                    }
+                }
+            }
+            "csharp" => {
+                for marker in [
+                    "Throws<Exception>",
+                    "ThrowsAsync<Exception>",
+                    "Throw<Exception>",
+                    "ThrowAsync<Exception>",
+                ] {
+                    count += find_marker_positions(code, marker).len();
+                }
+            }
+            "rust" => {
+                for idx in find_marker_positions(code, "#[should_panic") {
+                    if let Some(rel) = code[idx..].find(']') {
+                        let attr = &code[idx..idx + rel];
+                        if !attr.contains("expected") {
+                            count += 1;
+                        }
+                    } else {
+                        count += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AssertionTier {
+    Exact,
+    Relational,
+    Presence,
+    Other,
+}
+
+fn has_equality_operator(stmt: &str) -> bool {
+    let bytes = stmt.as_bytes();
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if b == b'=' {
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            if next == b'=' && !matches!(prev, b'!' | b'<' | b'>' | b'=') {
+                return true;
+            }
+        }
+        prev = b;
+    }
+    false
+}
+
+fn has_relational_operator(stmt: &str) -> bool {
+    let bytes = stmt.as_bytes();
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if b == b'<' || b == b'>' {
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            if !(b == b'>' && next == b'>')
+                && !(b == b'<' && next == b'<')
+                && !(b == b'<' && prev == b'-')
+            {
+                return true;
+            }
+        }
+        prev = b;
+    }
+    false
+}
+
+fn classify_assertion_tier(stmt: &str) -> AssertionTier {
+    let lower = stmt.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    let presence = lower.contains("is not none")
+        || lower.contains("is none")
+        || lower.contains(".tobedefined(")
+        || lower.contains(".tobetruthy(")
+        || lower.contains(".tobefalsy(")
+        || lower.contains(".tobenull(")
+        || lower.contains(".tobeundefined(")
+        || lower.contains(".not.tobenull(")
+        || lower.contains(".not.tobeundefined(")
+        || lower.contains("assert.notnull(")
+        || lower.contains("assert.null(")
+        || lower.contains("assert.isnull(")
+        || lower.contains("assert.isnotnull(")
+        || lower.contains(".notbenull(")
+        || lower.contains(".benull(")
+        || lower.contains(".is_some()")
+        || lower.contains(".is_none()")
+        || lower.contains(".is_ok()")
+        || lower.contains(".is_err()")
+        || (compact.contains("len(")
+            && (compact.contains(")>0") || compact.contains(")>=1")));
+    if presence {
+        return AssertionTier::Presence;
+    }
+    let exact = lower.contains("assert_eq!(")
+        || lower.contains("assert_ne!(")
+        || lower.contains("assertequal(")
+        || lower.contains("assert.areequal(")
+        || lower.contains("assert.equal(")
+        || lower.contains(".tobe(")
+        || lower.contains(".toequal(")
+        || lower.contains(".tostrictequal(")
+        || compact.contains("should().be(")
+        || has_equality_operator(stmt);
+    if exact {
+        return AssertionTier::Exact;
+    }
+    let relational = lower.contains(".tocontain(")
+        || lower.contains(".tomatch(")
+        || lower.contains("startswith(")
+        || lower.contains("endswith(")
+        || lower.contains("contains(")
+        || lower.contains("regex")
+        || lower.contains("assert.contains")
+        || compact.contains("begreaterthan(")
+        || compact.contains("belessthan(")
+        || lower.contains(" in ")
+        || has_relational_operator(stmt);
+    if relational {
+        return AssertionTier::Relational;
+    }
+    AssertionTier::Other
+}
+
+fn mock_tokens(lower: &str) -> Vec<String> {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn classify_mock_target(
+    target: &str,
+    resolved_sut: &[SutEntry],
+    sut_file_stem: Option<&str>,
+) -> Option<usize> {
+    let lower = target.to_ascii_lowercase();
+    for entry in resolved_sut {
+        let raw_short = entry
+            .symbol
+            .rsplit('.')
+            .next()
+            .unwrap_or(&entry.symbol)
+            .rsplit("::")
+            .next()
+            .unwrap_or(&entry.symbol);
+        let short = raw_short.to_ascii_lowercase();
+        let generic = matches!(
+            short.as_str(),
+            "get" | "set" | "run" | "new" | "call" | "load" | "save" | "read" | "write"
+                | "find" | "add" | "remove" | "update" | "delete" | "list" | "open"
+                | "close" | "start" | "stop" | "next" | "map" | "filter" | "parse"
+                | "format" | "main" | "init" | "default" | "from" | "clone" | "apply"
+                | "build" | "create" | "exec" | "execute" | "process" | "handle"
+        );
+        if !generic && short.len() >= 3 && lower.contains(&short) {
+            return Some(2);
+        }
+        let sym = entry.symbol.to_ascii_lowercase();
+        if sym.len() >= 3 && lower.contains(&sym) {
+            return Some(2);
+        }
+        if let Some(stem) = Path::new(&entry.path).file_stem().and_then(|s| s.to_str()) {
+            let st = stem.to_ascii_lowercase();
+            if st.len() >= 3 && lower.contains(&st) {
+                return Some(2);
+            }
+        }
+    }
+    if let Some(stem) = sut_file_stem {
+        let st = stem.to_ascii_lowercase();
+        if st.len() >= 3 && lower.contains(&st) {
+            return Some(2);
+        }
+    }
+    let tokens = mock_tokens(&lower);
+    let any_sub = |subs: &[&str]| subs.iter().any(|s| lower.contains(s));
+    let external = any_sub(&[
+        "requests",
+        "axios",
+        "httpx",
+        "aiohttp",
+        "urllib",
+        "sqlalchemy",
+        "psycopg",
+        "postgres",
+        "mysql",
+        "sqlite",
+        "mongo",
+        "redis",
+        "memcache",
+        "entityframework",
+        "dbcontext",
+        "dbconnection",
+        "stripe",
+        "twilio",
+        "sendgrid",
+        "openai",
+        "smtp",
+        "amazonaws",
+        "filesystem",
+        "ioutil",
+        "timeprovider",
+        "datetime",
+        "stopwatch",
+        "pathlib",
+        "shutil",
+        "builtins.open",
+        "io.open",
+        "os.remove",
+        "os.path",
+        "os.listdir",
+    ]) || tokens.iter().any(|t| {
+        t.contains("http")
+            || t.contains("clock")
+            || t == "fetch"
+            || t == "api"
+            || t == "client"
+            || t.ends_with("client")
+            || t == "sdk"
+            || t == "fs"
+            || t == "file"
+            || t == "files"
+            || t.starts_with("file")
+            || t == "open"
+            || t == "pathlib"
+            || t == "shutil"
+            || t == "google"
+            || t == "cloud"
+            || t == "gcs"
+            || t == "directory"
+            || t == "path"
+            || t == "sql"
+            || t == "database"
+            || t == "db"
+            || t == "s3"
+            || t == "aws"
+            || t == "azure"
+            || t == "gcp"
+            || t == "boto"
+            || t == "boto3"
+            || t == "network"
+            || t == "socket"
+            || t == "grpc"
+            || t == "external"
+            || t == "thirdparty"
+            || t == "time"
+            || t == "timer"
+            || t == "stopwatch"
+            || t == "payment"
+            || t == "payments"
+            || t == "gateway"
+            || t == "mail"
+            || t == "email"
+            || t == "cache"
+    });
+    if external {
+        return Some(0);
+    }
+    let infra = any_sub(&[
+        "config",
+        "settings",
+        "logger",
+        "logging",
+        "telemetry",
+        "metrics",
+        "tracer",
+        "tracing",
+        "environment",
+        "appsettings",
+        "featureflag",
+        "secrets",
+        "vault",
+    ]) || tokens.iter().any(|t| {
+        t.contains("config")
+            || t == "env"
+            || t.contains("environ")
+            || t == "getenv"
+            || t == "log"
+            || t == "logs"
+            || t.starts_with("log")
+            || t.contains("logger")
+            || t == "audit"
+            || t == "metric"
+            || t == "tracer"
+            || t.contains("storage")
+            || t == "blob"
+            || t == "bucket"
+            || t.contains("session")
+    });
+    if infra {
+        return Some(1);
+    }
+    let logic = tokens.iter().any(|t| {
+        t.contains("service")
+            || t.contains("repository")
+            || t == "repo"
+            || t.contains("handler")
+            || t.contains("manager")
+            || t.contains("controller")
+            || t.contains("usecase")
+            || t.contains("domain")
+            || t.contains("business")
+            || t.contains("logic")
+            || t.contains("validator")
+            || t.contains("calculator")
+            || t.contains("processor")
+            || t.contains("coordinator")
+            || t.contains("orchestrator")
+            || t.contains("workflow")
+            || t.contains("policy")
+            || t.contains("order")
+            || t.contains("billing")
+            || t.contains("inventory")
+            || t.contains("account")
+            || t.contains("engine")
+    }) || lower.contains("./")
+        || lower.contains("../")
+        || lower.contains("@/")
+        || lower.contains("src/")
+        || lower.contains("app/");
+    if logic {
+        return Some(2);
+    }
+    None
+}
+
+fn count_mock_scopes(
+    test_code: &str,
+    inlined_helpers: &[String],
+    resolved_sut: &[SutEntry],
+    sut_file_stem: Option<&str>,
+) -> (usize, usize, usize) {
+    let mut counts = [0usize; 3];
+    for code in std::iter::once(test_code).chain(inlined_helpers.iter().map(String::as_str)) {
+        let mut record = |target: &str| {
+            if let Some(idx) = classify_mock_target(target, resolved_sut, sut_file_stem) {
+                counts[idx] += 1;
+            }
+        };
+        for marker in [
+            "patch.object(",
+            "patch.dict(",
+            "patch(",
+            "monkeypatch.setattr(",
+            "vi.mock(",
+            "jest.mock(",
+            "vi.spyOn(",
+            "jest.spyOn(",
+            "MagicMock(",
+            "AsyncMock(",
+            "Mock(",
+            "vi.fn(",
+            "jest.fn(",
+        ] {
+            for idx in find_marker_positions(code, marker) {
+                if marker == "patch(" {
+                    let after = idx + "patch".len();
+                    if code[after..].starts_with(".object(") || code[after..].starts_with(".dict(") {
+                        continue;
+                    }
+                }
+                let Some(args) = call_args_at(code, idx, marker) else { continue };
+                if !args.trim().is_empty() {
+                    record(&args);
+                }
+            }
+        }
+        for idx in find_marker_positions(code, "Mock<") {
+            let open = idx + "Mock".len();
+            if let Some(rel) = code[open..].find('>') {
+                record(&code[open + 1..open + rel]);
+            }
+        }
+        for idx in find_marker_positions(code, "Substitute.For<") {
+            let open = idx + "Substitute.For".len();
+            if let Some(rel) = code[open..].find('>') {
+                record(&code[open + 1..open + rel]);
+            }
+        }
+        drop(record);
+        for marker in [
+            "monkeypatch.setenv(",
+            "monkeypatch.delenv(",
+            "vi.stubEnv(",
+            "std::env::set_var(",
+        ] {
+            counts[1] += find_marker_positions(code, marker).len();
+        }
+    }
+    (counts[0], counts[1], counts[2])
+}
+
+fn has_any_assertion_text(text: &str) -> bool {
+    text.contains("assert")
+        || text.contains("expect(")
+        || text.contains("invariant")
+        || text.contains("should")
+}
+
+fn count_empty_pbt(test_code: &str, inlined_helpers: &[String]) -> usize {
+    let mut count = 0usize;
+    for code in std::iter::once(test_code).chain(inlined_helpers.iter().map(String::as_str)) {
+        for idx in find_marker_positions(code, "fc.assert(") {
+            let marker = "fc.assert(";
+            let open = idx + marker.len() - 1;
+            let Some(close) = matching_close(code, open, b'(', b')') else { continue };
+            let content = &code[open + 1..close];
+            if (content.contains("fc.property(") || content.contains("property("))
+                && !has_any_assertion_text(content)
+            {
+                count += 1;
+            }
+        }
+        let lines: Vec<&str> = code.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if !t.starts_with("@given(") {
+                continue;
+            }
+            let def_idx = lines[i + 1..].iter().position(|l| {
+                let lt = l.trim();
+                lt.starts_with("def ") || lt.starts_with("async def ")
+            });
+            let Some(def_rel) = def_idx else { continue };
+            let def_line_idx = i + 1 + def_rel;
+            let def_indent = lines[def_line_idx].len() - lines[def_line_idx].trim_start().len();
+            let mut body = String::new();
+            for l in lines[def_line_idx + 1..].iter() {
+                let lt = l.trim();
+                if lt.is_empty() || lt.starts_with('#') {
+                    continue;
+                }
+                let indent = l.len() - l.trim_start().len();
+                if indent <= def_indent {
+                    break;
+                }
+                body.push_str(lt);
+                body.push('\n');
+            }
+            if !has_any_assertion_text(&body) {
+                count += 1;
+            }
+        }
+        for idx in find_marker_positions(code, "proptest!") {
+            let Some(open_rel) = code[idx + "proptest!".len()..].find('{') else { continue };
+            let open = idx + "proptest!".len() + open_rel;
+            let Some(close) = matching_close(code, open, b'{', b'}') else { continue };
+            let block = &code[open + 1..close];
+            let mut found_fn = false;
+            let mut search = 0usize;
+            while let Some(rel) = block[search..].find("fn ") {
+                let fn_idx = search + rel;
+                let before_ok = fn_idx == 0 || !is_ident_char(block.as_bytes()[fn_idx - 1]);
+                if !before_ok {
+                    search = fn_idx + 3;
+                    continue;
+                }
+                let Some(brace_rel) = block[fn_idx..].find('{') else { break };
+                let fn_open = fn_idx + brace_rel;
+                let Some(fn_close) = matching_close(block, fn_open, b'{', b'}') else { break };
+                found_fn = true;
+                let body = &block[fn_open + 1..fn_close];
+                if !has_any_assertion_text(body) {
+                    count += 1;
+                }
+                search = fn_close + 1;
+            }
+            if !found_fn && !has_any_assertion_text(block) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 pub(super) fn compute_taint_signals(
     language: &str,
     test_code: &str,
@@ -1814,6 +3239,13 @@ pub(super) fn compute_taint_signals(
         .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
         .filter(|s| s.len() >= 3 && !matches!(*s, "__init__" | "mod" | "index" | "lib" | "main"))
         .map(str::to_string);
+    let sut_code: String = resolved_sut
+        .iter()
+        .map(|s| s.code.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let has_resolved_sut = !resolved_sut.is_empty();
+    let sut_mutation = build_sut_mutation_info(language, resolved_sut);
 
     let mut env: HashMap<String, u8> = HashMap::new();
     let mut mock_callables: HashSet<String> = HashSet::new();
@@ -1833,14 +3265,60 @@ pub(super) fn compute_taint_signals(
     let mut delegated_helper_assert_count = 0usize;
     let mut read_mock_verify_count = 0usize;
     let mut discarded_async_count = 0usize;
+    let mut exact_value_assert_count = 0usize;
+    let mut relational_assert_count = 0usize;
+    let mut presence_only_assert_count = 0usize;
 
-    let all_stmts: Vec<String> = inlined_helpers
-        .iter()
-        .flat_map(|h| join_logical_statements(h))
-        .chain(join_logical_statements(test_code))
-        .collect();
+    let all_stmts: Vec<LogicalStmt> = expand_control_statements(
+        inlined_helpers
+            .iter()
+            .flat_map(|h| join_logical_statements(h))
+            .chain(join_logical_statements(test_code))
+            .collect(),
+        language,
+    );
+    let mut active_controls: Vec<(usize, usize, u8)> = Vec::new();
+    let mut last_cond_taint: HashMap<(usize, usize), u8> = HashMap::new();
 
-    for stmt in &all_stmts {
+    for st in &all_stmts {
+        let stmt: &str = &st.text;
+        let scope_indent = st.indent;
+        let scope_depth = st.brace_depth;
+        if language == "python" {
+            while let Some(&(indent, _, _)) = active_controls.last() {
+                if scope_indent <= indent {
+                    active_controls.pop();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            while let Some(&(_, depth, _)) = active_controls.last() {
+                if scope_depth <= depth {
+                    active_controls.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+        let control_taint = active_controls
+            .iter()
+            .fold(0u8, |acc, &(_, _, tainty)| acc | tainty);
+        if let Some(hdr) = parse_control_header(language, stmt) {
+            let header_taint = if hdr.kind == ControlKind::Else {
+                last_cond_taint
+                    .get(&(scope_indent, scope_depth))
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                let t = condition_sut_taint(&hdr.cond, &env, &sut_names);
+                last_cond_taint.insert((scope_indent, scope_depth), t);
+                t
+            };
+            if (header_taint & TAINT_SUT_RET) != 0 {
+                active_controls.push((scope_indent, scope_depth, TAINT_SUT_RET));
+            }
+        }
         if is_discarded_async_stmt(language, stmt, test_code, &sut_names) {
             discarded_async_count += 1;
         }
@@ -1933,12 +3411,13 @@ pub(super) fn compute_taint_signals(
                 if let Some(sut_fn) = expr_calls_sut(&rhs, &sut_names) {
                     taint |= TAINT_SUT_RET;
                     distinct_sut_calls.insert(format!("{sut_fn}:{}", rhs.len()));
-                    for arg_id in extract_call_arg_idents(&rhs, &sut_fn) {
-                        *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
-                    }
-                    if let Some(recv) = receiver_before_call(&rhs, &sut_fn) {
-                        *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
-                    }
+                    mark_sut_call_targets(
+                        &rhs,
+                        &sut_fn,
+                        &mut env,
+                        &sut_mutation,
+                        has_resolved_sut,
+                    );
                 } else {
                     for id in extract_identifiers(&rhs) {
                         if let Some(&f) = env.get(&id) {
@@ -1952,6 +3431,12 @@ pub(super) fn compute_taint_signals(
                         taint |= TAINT_LITERAL;
                     }
                 }
+                if (control_taint & TAINT_SUT_RET) != 0 {
+                    let rhs_lit = rhs.trim().trim_end_matches(',').trim();
+                    if is_pure_literal_expr(rhs_lit) {
+                        taint |= TAINT_SUT_RET;
+                    }
+                }
                 let assigns_mock = is_mock_setup_expr(&rhs);
                 for v in vars {
                     let clean = v.rsplit('.').next().unwrap_or(&v).to_string();
@@ -1960,17 +3445,20 @@ pub(super) fn compute_taint_signals(
                     }
                     if taint != 0 {
                         env.insert(clean, taint);
+                    } else {
+                        env.remove(&clean);
                     }
                 }
             } else if let Some(sut_fn) = expr_calls_sut(stmt, &sut_names) {
                 // Bare call statement to SUT
                 distinct_sut_calls.insert(format!("{sut_fn}:{}", stmt.len()));
-                for arg_id in extract_call_arg_idents(stmt, &sut_fn) {
-                    *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
-                }
-                if let Some(recv) = receiver_before_call(stmt, &sut_fn) {
-                    *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
-                }
+                mark_sut_call_targets(
+                    stmt,
+                    &sut_fn,
+                    &mut env,
+                    &sut_mutation,
+                    has_resolved_sut,
+                );
             }
             continue;
         }
@@ -1991,6 +3479,12 @@ pub(super) fn compute_taint_signals(
         if phantom_this_stmt {
             continue;
         }
+        match classify_assertion_tier(stmt) {
+            AssertionTier::Exact => exact_value_assert_count += 1,
+            AssertionTier::Relational => relational_assert_count += 1,
+            AssertionTier::Presence => presence_only_assert_count += 1,
+            AssertionTier::Other => {}
+        }
         if env.iter().any(|(v, &f)| (f & TAINT_SUT_MUTATED_ARG) != 0 && contains_member_access(stmt, v))
             && !is_smoke_assertion(stmt)
             && !is_mock_verify_stmt(stmt)
@@ -2003,12 +3497,13 @@ pub(super) fn compute_taint_signals(
             taint |= TAINT_SUT_RET;
             inline_sut_call = true;
             distinct_sut_calls.insert(format!("{sut_fn}:{}", stmt.len()));
-            for arg_id in extract_call_arg_idents(stmt, &sut_fn) {
-                *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
-            }
-            if let Some(recv) = receiver_before_call(stmt, &sut_fn) {
-                *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
-            }
+            mark_sut_call_targets(
+                stmt,
+                &sut_fn,
+                &mut env,
+                &sut_mutation,
+                has_resolved_sut,
+            );
         }
         for id in extract_identifiers(stmt) {
             if let Some(&f) = env.get(&id) {
@@ -2075,11 +3570,6 @@ pub(super) fn compute_taint_signals(
     let constructor_getter_tautology = distinct_sut_calls.is_empty() && has_constructor_getter_tautology(test_code);
     let mock_passthrough_ratio = round4(mock_passthrough_assert_count as f64 / total_asserts.max(1) as f64);
     let mock_verify_only_oracle = static_signals.mock_verifies >= 1 && sut_ret_value_assert_count == 0;
-    let sut_code: String = resolved_sut
-        .iter()
-        .map(|s| s.code.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
     let sut_return_fields: Vec<String> = fields::extract_sut_return_fields(language, &sut_code)
         .into_iter()
         .collect();
@@ -2088,6 +3578,18 @@ pub(super) fn compute_taint_signals(
         fields::extract_observed_ret_fields(language, test_code, inlined_helpers, &observed_vars)
             .into_iter()
             .collect();
+    let (passthrough_set, sut_field_slice_lines) =
+        fields::extract_sut_field_slices(language, &sut_code);
+    let passthrough_return_fields: Vec<String> = passthrough_set.into_iter().collect();
+    let broad_exception_assert_count =
+        count_broad_exception_assertions(language, test_code, inlined_helpers);
+    let (mock_scope_external, mock_scope_infra, mock_scope_logic) = count_mock_scopes(
+        test_code,
+        inlined_helpers,
+        resolved_sut,
+        sut_file_stem.as_deref(),
+    );
+    let pbt_empty_property_count = count_empty_pbt(test_code, inlined_helpers);
 
     TaintSignals {
         mock_passthrough_assert_count,
@@ -2109,6 +3611,16 @@ pub(super) fn compute_taint_signals(
         constructor_getter_tautology,
         sut_return_fields,
         observed_return_fields,
+        passthrough_return_fields,
+        sut_field_slice_lines,
+        broad_exception_assert_count,
+        exact_value_assert_count,
+        relational_assert_count,
+        presence_only_assert_count,
+        mock_scope_external,
+        mock_scope_infra,
+        mock_scope_logic,
+        pbt_empty_property_count,
     }
 }
 
@@ -2167,4 +3679,214 @@ fn has_quoted_or_numeric_literal(s: &str) -> bool {
         || s.contains("False")
         || s.contains("None")
         || s.contains("null")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dump::{StaticSignals, SutEntry};
+
+    fn sut_entry(symbol: &str, code: &str) -> SutEntry {
+        SutEntry {
+            path: "src/sut.py".into(),
+            symbol: symbol.into(),
+            code: code.into(),
+            line_span: [1, 1],
+        }
+    }
+
+    fn taint_with(
+        language: &str,
+        code: &str,
+        sut_symbol: &str,
+        sut_code: &str,
+        helpers: &[String],
+    ) -> TaintSignals {
+        let sut = vec![sut_entry(sut_symbol, sut_code)];
+        let ss = StaticSignals {
+            assertions: 1,
+            mock_setups: 0,
+            mock_verifies: 0,
+            cannot_fail: false,
+            rules: vec![],
+        };
+        compute_taint_signals(language, code, helpers, &sut, &[], None, &ss)
+    }
+
+    #[test]
+    fn overwrite_clears_stale_sut_taint() {
+        let code = "def test():
+    res = sut()
+    res = dummy
+    assert res.total == 1
+";
+        let ts = taint_with("python", code, "sut", "def sut():
+    return {\"total\": 1}\n", &[]);
+        assert_eq!(ts.sut_ret_value_assert_count, 0, "{:?}", ts);
+        assert!(ts.untouched_literal_assert_count >= 1, "{:?}", ts);
+    }
+
+    #[test]
+    fn readonly_argument_is_not_marked_as_mutated() {
+        let code = "def test():
+    process(input_fixture)
+    assert input_fixture.currency == \"USD\"\n";
+        let sut = "def process(input_fixture):
+    return input_fixture.currency
+";
+        let ts = taint_with("python", code, "process", sut, &[]);
+        assert_eq!(ts.sut_stateful_observer_assert_count, 0, "{:?}", ts);
+    }
+
+    #[test]
+    fn mutated_argument_is_marked_via_param_mapping() {
+        let code = "def test():
+    process(input_fixture)
+    assert input_fixture.currency == \"USD\"\n";
+        let sut = "def process(items):
+    items.append(1)
+    return items
+";
+        let ts = taint_with("python", code, "process", sut, &[]);
+        assert!(ts.sut_stateful_observer_assert_count >= 1, "{:?}", ts);
+    }
+
+    #[test]
+    fn empty_resolved_sut_does_not_mark_mutated_args() {
+        let code = "def test():
+    process(input_fixture)
+    assert input_fixture.currency == \"USD\"\n";
+        let callees = vec![sut_entry("process", "def process(items):\n    items.append(1)\n")];
+        let ss = StaticSignals {
+            assertions: 1,
+            mock_setups: 0,
+            mock_verifies: 0,
+            cannot_fail: false,
+            rules: vec![],
+        };
+        let ts = compute_taint_signals("python", code, &[], &[], &callees, None, &ss);
+        assert_eq!(ts.sut_stateful_observer_assert_count, 0, "{:?}", ts);
+    }
+
+    #[test]
+    fn if_condition_taint_propagates_to_literal_flag() {
+        let py = "def test():
+    if sut():
+        ok = True
+    assert ok == True
+";
+        let ts = taint_with("python", py, "sut", "def sut():\n    return 1\n", &[]);
+        assert!(ts.sut_ret_value_assert_count >= 1, "{:?}", ts);
+        assert_eq!(ts.untouched_literal_assert_count, 0, "{:?}", ts);
+
+        let ts_code = "it('x', () => {
+  if (sut()) { ok = true; }
+  expect(ok).toBe(true);
+});
+";
+        let tsr = taint_with("typescript", ts_code, "sut", "export function sut() { return 1; }", &[]);
+        assert!(tsr.sut_ret_value_assert_count >= 1, "{:?}", tsr);
+
+        let rs = "fn t() {\n    if sut() { ok = true; }\n    assert!(ok);\n}\n";
+        let rsr = taint_with("rust", rs, "sut", "pub fn sut() -> bool { true }", &[]);
+        assert!(rsr.sut_ret_value_assert_count >= 1, "{:?}", rsr);
+    }
+
+    #[test]
+    fn assertion_specificity_tiers_keep_exact_zero_null_false_empty() {
+        let code = "def test():
+    assert x == 0
+    assert x == None
+    assert y == False
+    assert s == \"\"
+    assert x > 0
+    assert x is not None
+    assert len(x) > 0
+";
+        let ts = taint_with("python", code, "sut", "", &[]);
+        assert_eq!(ts.exact_value_assert_count, 4, "{:?}", ts);
+        assert_eq!(ts.relational_assert_count, 1, "{:?}", ts);
+        assert_eq!(ts.presence_only_assert_count, 2, "{:?}", ts);
+    }
+
+    #[test]
+    fn broad_exception_assertions_are_counted_per_language() {
+        let py = "def test_a():
+    with pytest.raises(Exception):
+        sut()
+    with pytest.raises(ValueError):
+        sut()
+    with pytest.raises(Exception, match='x'):
+        sut()
+";
+        let py_sig = taint_with("python", py, "sut", "", &[]);
+        assert_eq!(py_sig.broad_exception_assert_count, 1, "{:?}", py_sig);
+
+        let ts = "it('a', () => { expect(() => sut()).toThrow(); expect(() => sut()).toThrow(Error); expect(() => sut()).toThrow('msg'); expect(() => sut()).not.toThrow(); });";
+        let ts_sig = taint_with("typescript", ts, "sut", "", &[]);
+        assert_eq!(ts_sig.broad_exception_assert_count, 2, "{:?}", ts_sig);
+
+        let cs = "public void T() { Assert.Throws<Exception>(() => Sut()); Assert.Throws<ValueError>(() => Sut()); }";
+        let cs_sig = taint_with("csharp", cs, "Sut", "", &[]);
+        assert_eq!(cs_sig.broad_exception_assert_count, 1, "{:?}", cs_sig);
+
+        let rs = "#[test]\n#[should_panic]\nfn a() { sut(); }\n#[test]\n#[should_panic(expected = \"bad\")]\nfn b() { sut(); }\n";
+        let rs_sig = taint_with("rust", rs, "sut", "", &[]);
+        assert_eq!(rs_sig.broad_exception_assert_count, 1, "{:?}", rs_sig);
+    }
+
+    #[test]
+    fn mock_scope_classifies_external_infra_and_logic() {
+        let code = "def test():
+    patch(\"requests.get\")\n    patch(\"myproj.config.settings\")\n    patch(\"myproj.calc.compute\")
+";
+        let sut = vec![sut_entry("Calc.compute", "def compute():\n    return 1\n")];
+        let ss = StaticSignals {
+            assertions: 1,
+            mock_setups: 3,
+            mock_verifies: 0,
+            cannot_fail: false,
+            rules: vec![],
+        };
+        let ts = compute_taint_signals("python", code, &[], &sut, &[], None, &ss);
+        assert_eq!(ts.mock_scope_external, 1, "{:?}", ts);
+        assert_eq!(ts.mock_scope_infra, 1, "{:?}", ts);
+        assert_eq!(ts.mock_scope_logic, 1, "{:?}", ts);
+    }
+
+    #[test]
+    fn pbt_empty_property_count_detects_smoke_properties() {
+        let ts = "it('empty', () => { fc.assert(fc.property(fc.integer(), (x) => { return x; })); }); it('ok', () => { fc.assert(fc.property(fc.integer(), (x) => { expect(x).toBe(x); })); });";
+        let ts_sig = taint_with("typescript", ts, "sut", "", &[]);
+        assert_eq!(ts_sig.pbt_empty_property_count, 1, "{:?}", ts_sig);
+
+        let py = "@given(st.integers())\ndef test_p(x):\n    pass\n\n@given(st.integers())\ndef test_q(x):\n    assert x == x\n";
+        let py_sig = taint_with("python", py, "sut", "", &[]);
+        assert_eq!(py_sig.pbt_empty_property_count, 1, "{:?}", py_sig);
+
+        let rs = "proptest! {\n    #[test]\n    fn empty(x in 0..10) { let _ = x; }\n    #[test]\n    fn ok(x in 0..10) { prop_assert!(x < 10); }\n}\n";
+        let rs_sig = taint_with("rust", rs, "sut", "", &[]);
+        assert_eq!(rs_sig.pbt_empty_property_count, 1, "{:?}", rs_sig);
+    }
+
+    #[test]
+    fn compute_emits_field_slices_and_passthrough_fields() {
+        let sut = "def make(total):\n    tax = total * 0.1\n    return {\"total\": total, \"tax\": tax}\n";
+        let ts = taint_with("python", "def test():\n    res = make(1)\n    assert res.total == 1\n", "make", sut, &[]);
+        assert_eq!(ts.passthrough_return_fields, vec!["total".to_string()], "{:?}", ts);
+        assert_eq!(ts.sut_field_slice_lines.get("total"), Some(&vec![2]), "{:?}", ts);
+        assert_eq!(ts.sut_field_slice_lines.get("tax"), Some(&vec![1, 2]), "{:?}", ts);
+    }
+
+    #[test]
+    fn legacy_json_deserializes_new_taint_fields_defaulted() {
+        let legacy = r#"{"mock_passthrough_assert_count":0,"mock_passthrough_ratio":0.0,"untouched_literal_assert_count":0,"sut_ret_value_assert_count":1,"sut_ret_smoke_assert_count":0,"mock_targets_resolved_sut":false,"mock_verify_only_oracle":false,"sut_return_arity_vs_asserted":0.0,"sut_branch_count":0,"test_distinct_sut_calls":1}"#;
+        let ts: TaintSignals = serde_json::from_str(legacy).expect("legacy json");
+        assert_eq!(ts.sut_ret_value_assert_count, 1);
+        assert!(ts.passthrough_return_fields.is_empty());
+        assert!(ts.sut_field_slice_lines.is_empty());
+        assert_eq!(ts.exact_value_assert_count, 0);
+        assert_eq!(ts.mock_scope_logic, 0);
+        assert_eq!(ts.pbt_empty_property_count, 0);
+    }
 }
