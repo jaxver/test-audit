@@ -505,6 +505,105 @@ def generate_cs_schemata(src: str, mutants: list[dict[str, Any]]) -> tuple[str, 
     return instrumented, entries
 
 
+_CS_STATIC_READONLY_RE = re.compile(
+    r"^(\s*(?:(?:public|private|protected|internal|static|readonly|volatile|new)\s+)+[\w<>\[\],\.\?]+\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.+?)(;\s*)$"
+)
+_CS_AUTO_PROP_RE = re.compile(
+    r"^(\s*(?:(?:public|private|protected|internal|static|virtual|override|sealed|new|required)\s+)*[\w<>\[\],\.\?]+\s+[A-Za-z_][A-Za-z0-9_]*\s*\{\s*get;\s*(?:(?:private|protected|internal)\s+)?(?:(?:set|init);\s*)?\}\s*=\s*)(.+?)(;\s*)$"
+)
+
+
+def _cs_initializer_mutation(expr: str) -> str | None:
+    stripped = expr.strip()
+    if stripped in ("true", "false"):
+        return "false" if stripped == "true" else "true"
+    m_num = re.fullmatch(r"-?\d+(?:\.\d+)?[fFdDmM]?", stripped)
+    if m_num:
+        body = re.sub(r"[fFdDmM]$", "", stripped)
+        try:
+            num = float(body) if "." in body else int(body)
+        except ValueError:
+            return None
+        return "0" if num != 0 else "1"
+    if re.fullmatch(r'"(?:[^"\\]|\\.)*"', stripped):
+        return '"__testaudit_mut__"'
+    if "true" in stripped:
+        rep = _replace_outside_strings(stripped, "true", "false", word_boundary=True)
+        if rep is not None and rep != stripped:
+            return rep
+    if "false" in stripped:
+        rep = _replace_outside_strings(stripped, "false", "true", word_boundary=True)
+        if rep is not None and rep != stripped:
+            return rep
+    return None
+
+
+def generate_cs_outside_method_schemata(
+    src: str,
+    sut_span: list[int] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Slot-gate mutations in static readonly fields and auto-property initializers."""
+    lines = src.splitlines(keepends=True)
+    lo = max(1, int(sut_span[0])) if sut_span and len(sut_span) == 2 and sut_span[0] > 0 else 1
+    hi = min(len(lines), int(sut_span[1])) if sut_span and len(sut_span) == 2 and sut_span[1] >= lo else len(lines)
+    out_lines = list(lines)
+    entries: list[dict[str, Any]] = []
+    next_slot = 1
+    pending_attr = False
+    for ln in range(lo, hi + 1):
+        orig = lines[ln - 1]
+        stripped = orig.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if stripped.startswith("["):
+            close = stripped.rfind("]")
+            if close >= 0 and stripped[close + 1 :].strip():
+                continue
+            pending_attr = True
+            continue
+        if pending_attr:
+            pending_attr = False
+            continue
+        if re.search(r"\bconst\b", stripped):
+            continue
+        prefix = mut_expr = suffix = op_name = None
+        m_field = _CS_STATIC_READONLY_RE.match(orig.rstrip("\r\n"))
+        if m_field and re.search(r"\bstatic\b", m_field.group(1)) and re.search(r"\breadonly\b", m_field.group(1)):
+            prefix, orig_expr, suffix = m_field.group(1), m_field.group(2), m_field.group(3)
+            op_name = "static-readonly-field"
+        else:
+            m_prop = _CS_AUTO_PROP_RE.match(orig.rstrip("\r\n"))
+            if m_prop:
+                prefix, orig_expr, suffix = m_prop.group(1), m_prop.group(2), m_prop.group(3)
+                op_name = "auto-property-initializer"
+        if prefix is None or orig_expr is None or op_name is None:
+            continue
+        mut_expr = _cs_initializer_mutation(orig_expr)
+        if mut_expr is None:
+            continue
+        slot = next_slot
+        next_slot += 1
+        nl = "\n" if orig.endswith("\n") else ""
+        new_line = f"{prefix}(__TestAuditCov.Slot == {slot} ? {mut_expr} : {orig_expr}){suffix}{nl}"
+        out_lines[ln - 1] = new_line
+        entries.append({
+            "line": ln,
+            "op": op_name,
+            "is_vb": True,
+            "is_ret": False,
+            "before": stripped[:160],
+            "after": f"{prefix}(__TestAuditCov.Slot == {slot} ? {mut_expr} : {orig_expr}){suffix}".strip()[:160],
+            "new_line": new_line,
+            "slot": slot,
+        })
+    if not entries:
+        return src, []
+    instrumented = "".join(out_lines)
+    if "class __TestAuditCov" not in instrumented:
+        instrumented = instrumented + COV_HELPER_CS
+    return instrumented, entries
+
+
 def _run_dotnet(
     cmd: list[str],
     cwd: Path,
