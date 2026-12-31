@@ -1,5 +1,5 @@
 use crate::dump::DumpRecord;
-use crate::model::ModelFinding;
+use crate::model::{ModelFinding, ReasonTag};
 use crate::rules::{is_blocking_rule, ToolError};
 use crate::verify::{VerifyItem, VerifyResponse, VerifySkipped};
 use serde::Serialize;
@@ -34,6 +34,7 @@ pub struct ShortlistEntry {
     pub tier: String,
     pub defect_probability: f64,
     pub category: String,
+    pub reasons: Vec<ReasonTag>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +86,7 @@ pub fn build_shortlist(records: &[DumpRecord], model_findings: &[ModelFinding], 
             tier: f.tier.clone(),
             defect_probability: f.defect_probability,
             category: f.category.clone(),
+            reasons: f.reasons.clone(),
         };
         if empty_sut(rec) {
             skipped.push(VerifySkipped {
@@ -113,6 +115,7 @@ pub fn build_shortlist(records: &[DumpRecord], model_findings: &[ModelFinding], 
             defect_probability: a.defect_probability,
             category: a.category.clone(),
             tier: "audit".into(),
+            reasons: a.reasons.clone(),
         })
         .collect();
     Shortlist { entries, pre_skipped: skipped, unshortlisted_audits: unshortlisted, excluded }
@@ -246,6 +249,7 @@ pub fn adjudicate(
                             defect_probability: entry.defect_probability,
                             category: entry.category.clone(),
                             tier: "audit".into(),
+                            reasons: entry.reasons.clone(),
                         });
                     }
                 }
@@ -294,6 +298,7 @@ pub fn adjudicate(
                         defect_probability: entry.defect_probability,
                         category: entry.category.clone(),
                         tier: "audit".into(),
+                        reasons: entry.reasons.clone(),
                     });
                 }
             }

@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use test_audit::discover::discover;
 use test_audit::dump;
-use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding};
+use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding, ReasonTag};
 use test_audit::rules::*;
 use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyItem, VerifyResponse};
 use rayon::prelude::*;
@@ -18,6 +18,7 @@ struct Args {
     baseline: String,
     check: bool,
     json: bool,
+    explain: bool,
     update_baseline: bool,
     allow_new: bool,
     dump_pairs: bool,
@@ -84,6 +85,8 @@ fn parse_args() -> Args {
             args.check = true;
         } else if a == "--json" {
             args.json = true;
+        } else if a == "--explain" {
+            args.explain = true;
         } else if a == "--update-baseline" {
             args.update_baseline = true;
         } else if a == "--allow-new" {
@@ -180,6 +183,16 @@ struct JsonFinding {
     surviving_diffs: Option<Vec<SurvivingDiff>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     elapsed_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasons: Option<Vec<ReasonTag>>,
+}
+
+fn reasons_suffix(reasons: &[ReasonTag]) -> String {
+    if reasons.is_empty() {
+        String::new()
+    } else {
+        format!(" | reasons: {}", test_audit::native_xgb::format_reason_tags(reasons))
+    }
 }
 
 fn normalize_lexical(p: &Path) -> PathBuf {
@@ -451,6 +464,7 @@ fn check_mode(
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
     cache_path: Option<&Path>,
     diff_state: Option<&DiffState>,
+    explain: bool,
 ) -> Result<i32, ToolError> {
     let scoped = paths.is_some() || diff_state.is_some();
     let candidates: Vec<String> = if let Some(ds) = diff_state {
@@ -522,7 +536,7 @@ fn check_mode(
     let mut model_results: Vec<ModelFinding> = Vec::new();
     let mut model_records: Vec<dump::DumpRecord> = Vec::new();
     if tier2_active {
-        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model, diff_eligible.as_deref())?;
+        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model, diff_eligible.as_deref(), explain)?;
         model_records = recs;
         model_results = mfs;
         if let Some(ds) = diff_state {
@@ -535,6 +549,7 @@ fn check_mode(
                             defect_probability: 1.0,
                             category: "sut-modified".into(),
                             tier: "block".into(),
+                            reasons: Vec::new(),
                         });
                     }
                 }
@@ -612,7 +627,13 @@ fn check_mode(
             match f.tier.as_str() {
                 "block" => failures.push(Failure {
                     path: f.file_path.clone(),
-                    message: format!("model tier block: {} (test {}, probability {:.3})", f.category, f.test_id, f.defect_probability),
+                    message: format!(
+                        "model tier block: {} (test {}, probability {:.3}){}",
+                        f.category,
+                        f.test_id,
+                        f.defect_probability,
+                        reasons_suffix(&f.reasons)
+                    ),
                     remedy: "inspect the named test".into(),
                     line: None,
                 }),
@@ -645,7 +666,7 @@ fn check_mode(
         println!("FAIL {} - {} {}\nRemedy: {}", CHECK, location, f.message, f.remedy);
     }
     for f in &audit {
-        println!("WARN {} {} [model-audit] probability {:.3} {}", f.file_path, f.test_id, f.defect_probability, f.category);
+        println!("WARN {} {} [model-audit] probability {:.3} {}{}", f.file_path, f.test_id, f.defect_probability, f.category, reasons_suffix(&f.reasons));
     }
     if let Some(ds) = diff_state {
         if !ds.strict_sut || !force_tier2 {
@@ -694,9 +715,18 @@ fn baseline_exempt_keys(
     out
 }
 
-fn json_findings(found: &[Finding], verify_by_key: &HashMap<(String, String), test_audit::verify::VerifyItem>) -> String {
+fn json_findings(
+    found: &[Finding],
+    verify_by_key: &HashMap<(String, String), test_audit::verify::VerifyItem>,
+    reasons_by_key: &HashMap<(String, String), Vec<ReasonTag>>,
+) -> String {
     let rows: Vec<JsonFinding> = found.iter().map(|f| {
         let v = if f.rule == "verified-defect" { verify_by_key.get(&(f.path.clone(), f.test.clone())) } else { None };
+        let reasons = if f.rule == "model-defect" {
+            reasons_by_key.get(&(f.path.clone(), f.test.clone())).filter(|r| !r.is_empty()).cloned()
+        } else {
+            None
+        };
         JsonFinding {
             path: f.path.clone(),
             test: f.test.clone(),
@@ -709,6 +739,7 @@ fn json_findings(found: &[Finding], verify_by_key: &HashMap<(String, String), te
             sac_counts: v.and_then(|x| x.sac_counts.clone()),
             surviving_diffs: v.map(|x| x.surviving_diffs.clone()),
             elapsed_s: v.map(|x| x.elapsed_s),
+            reasons,
         }
     }).collect();
     let mut out = Vec::new();
@@ -736,6 +767,7 @@ fn report_mode_with_findings(
     found: &[Finding],
     as_json: bool,
     verify_resp: Option<&VerifyResponse>,
+    reasons_by_key: &HashMap<(String, String), Vec<ReasonTag>>,
 ) -> i32 {
     let mut verify_by_key: HashMap<(String, String), test_audit::verify::VerifyItem> = HashMap::new();
     if let Some(resp) = verify_resp {
@@ -744,7 +776,7 @@ fn report_mode_with_findings(
         }
     }
     if as_json {
-        println!("{}", json_findings(found, &verify_by_key));
+        println!("{}", json_findings(found, &verify_by_key, reasons_by_key));
         return 0;
     }
     let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
@@ -758,7 +790,12 @@ fn report_mode_with_findings(
                 continue;
             }
         }
-        println!("{}:{} {} [{}] {}", f.path, f.line, f.test, f.rule, f.hint);
+        let reasons = if f.rule == "model-defect" {
+            reasons_suffix(reasons_by_key.get(&(f.path.clone(), f.test.clone())).map(|r| r.as_slice()).unwrap_or(&[]))
+        } else {
+            String::new()
+        };
+        println!("{}:{} {} [{}] {}{}", f.path, f.line, f.test, f.rule, f.hint, reasons);
         *by_rule.entry(f.rule.clone()).or_insert(0) += 1;
     }
     if let Some(resp) = verify_resp {
@@ -775,7 +812,7 @@ fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool) -> Result<i
         discover(root)?
     };
     let (found, tests) = scan_paths(root, &candidates)?;
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None))
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, &HashMap::new()))
 }
 
 fn run() -> i32 {
@@ -940,12 +977,13 @@ fn run() -> i32 {
                 native_model.as_ref(),
                 args.model_threshold,
                 verify_cfg.as_ref(),
+                args.explain,
             )
         } else {
             report_mode(&root, expanded.as_deref(), args.json)
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verify_cache.as_deref(), diff_state.as_ref())
+        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verify_cache.as_deref(), diff_state.as_ref(), args.explain)
     };
     match result {
         Ok(code) => code,
@@ -1023,13 +1061,14 @@ fn model_findings_for(
     url: Option<&str>,
     native: Option<&test_audit::native_xgb::NativeModel>,
     override_recs: Option<&[dump::DumpRecord]>,
+    explain: bool,
 ) -> Result<(Vec<dump::DumpRecord>, Vec<ModelFinding>), ToolError> {
     let eligible = match override_recs {
         Some(r) => r.to_vec(),
         None => eligible_records_for(root, candidates)?,
     };
     let findings = match native {
-        Some(model) => model.evaluate(&eligible),
+        Some(model) => model.evaluate_with_options(&eligible, explain, 2),
         None => match url {
             Some(u) => evaluate_model_endpoint(u, &eligible)?,
             None => Vec::new(),
@@ -1046,6 +1085,7 @@ fn run_report_with_model(
     native: Option<&test_audit::native_xgb::NativeModel>,
     threshold: f64,
     verify_cfg: Option<&VerifyConfig>,
+    explain: bool,
 ) -> Result<i32, ToolError> {
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p)).cloned().collect()
@@ -1054,16 +1094,22 @@ fn run_report_with_model(
     };
     let (mut found, tests) = scan_paths(root, &candidates)?;
     let (records, results) = if url.is_some() || native.is_some() {
-        model_findings_for(root, &candidates, url, native, None)?
+        model_findings_for(root, &candidates, url, native, None, explain)?
     } else {
         (eligible_records_for(root, &candidates)?, Vec::new())
     };
+    let mut reasons_by_key: HashMap<(String, String), Vec<ReasonTag>> = HashMap::new();
+    for r in &results {
+        if !r.reasons.is_empty() {
+            reasons_by_key.insert((r.file_path.clone(), r.test_id.clone()), r.reasons.clone());
+        }
+    }
     let mut span_by_test: HashMap<(String, String), usize> = HashMap::new();
     for r in &records {
         span_by_test.insert((r.file_path.clone(), r.test_id.clone()), r.span[0]);
     }
     for r in &results {
-        if r.tier != "ok" && r.defect_probability >= threshold {
+        if (r.tier != "ok" || explain) && r.defect_probability >= threshold {
             let line = *span_by_test.get(&(r.file_path.clone(), r.test_id.clone())).unwrap_or(&1);
             found.push(Finding {
                 path: r.file_path.clone(),
@@ -1103,7 +1149,7 @@ fn run_report_with_model(
         }
         None => None,
     };
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, verify_resp.as_ref()))
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, verify_resp.as_ref(), &reasons_by_key))
 }
 
 fn main() -> ExitCode {
