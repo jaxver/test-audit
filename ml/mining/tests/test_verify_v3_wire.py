@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -236,6 +237,33 @@ class EmittedJsonBackwardCompatTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         self.assertEqual(data["redundant_tests"], [])
+
+    def test_default_site_gbdt_bundle_loads_and_env_disables(self):
+        old = os.environ.pop("TEST_AUDIT_SITE_BUNDLE", None)
+        try:
+            default_path = vtk._default_site_bundle_path()
+            self.assertIsNotNone(default_path)
+            self.assertTrue(str(default_path).endswith("models/v3_site_ranker_bundle.json"))
+            scorer = vtk._load_site_scorer(default_path)
+            self.assertIsNotNone(scorer)
+            rec = {
+                "language": "python",
+                "resolved_sut": [{"code": "def f(x):\n    return x + 1\n"}],
+                "sut_line_span": [1, 2],
+                "test_code_normalized": "assert f(1) == 2",
+                "taint_signals": {},
+            }
+            cands = [(0, "return-constant", 2), (1, "boolean-flip", 2)]
+            ordered, source = vtk.order_mutants_with_site_model(cands, rec, site_scorer=scorer)
+            self.assertEqual(source, "site_gbdt_native")
+            self.assertEqual(len(ordered), 2)
+            os.environ["TEST_AUDIT_SITE_BUNDLE"] = "off"
+            self.assertIsNone(vtk._default_site_bundle_path())
+        finally:
+            if old is not None:
+                os.environ["TEST_AUDIT_SITE_BUNDLE"] = old
+            else:
+                os.environ.pop("TEST_AUDIT_SITE_BUNDLE", None)
 
 
 if __name__ == "__main__":

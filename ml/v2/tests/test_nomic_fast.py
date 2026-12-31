@@ -245,13 +245,20 @@ def parity_bf16(snap, pool, checkpoint=None):
     return {"min_cls_cosine": min_cos, "head_logit_max_abs_diff": max_logit, "lengths": lengths[:8]}
 
 
+@unittest.skipUnless(
+    Path(POOL_DEFAULT).exists(),
+    f"optional pool fixture missing: {POOL_DEFAULT}",
+)
 class TestNomicFastParity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.snap = snapshot()
+        try:
+            cls.snap = snapshot()
+        except Exception as exc:
+            raise unittest.SkipTest(f"offline HF snapshot unavailable: {exc}") from exc
         cls.pool = POOL_DEFAULT
         if not Path(cls.pool).exists():
-            raise FileNotFoundError(f"pool missing: {cls.pool}")
+            raise unittest.SkipTest(f"optional pool fixture missing: {cls.pool}")
 
     def test_no_einops_and_no_remote_code(self):
         script = (

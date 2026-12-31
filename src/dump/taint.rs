@@ -2,7 +2,7 @@
 
 use super::{fields, StaticSignals, SutEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub(super) const TAINT_MOCK_VAL: u8 = 1;
@@ -691,9 +691,9 @@ fn normalize_mock_val_token(raw: &str) -> Option<String> {
     Some(t.to_string())
 }
 
-fn sut_symbol_names(resolved_sut: &[SutEntry], callees: &[SutEntry]) -> (HashSet<String>, HashSet<String>) {
-    let mut call_names = HashSet::new();
-    let mut full_names = HashSet::new();
+fn sut_symbol_names(resolved_sut: &[SutEntry], callees: &[SutEntry]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut call_names = BTreeSet::new();
+    let mut full_names = BTreeSet::new();
     for entry in resolved_sut.iter().chain(callees.iter()) {
         full_names.insert(entry.symbol.clone());
         let short = entry
@@ -794,7 +794,9 @@ fn contains_member_access(stmt: &str, var: &str) -> bool {
     false
 }
 
-fn expr_calls_sut(expr: &str, sut_names: &HashSet<String>) -> Option<String> {
+fn expr_calls_sut(expr: &str, sut_names: &BTreeSet<String>) -> Option<String> {
+    let bytes = expr.as_bytes();
+    let mut best: Option<(usize, String)> = None;
     for name in sut_names {
         let short = name
             .rsplit('.')
@@ -806,22 +808,27 @@ fn expr_calls_sut(expr: &str, sut_names: &HashSet<String>) -> Option<String> {
         if short.is_empty() {
             continue;
         }
-        let call_pat = format!("{short}(");
-        let generic_pat = format!("{short}<");
-        if let Some(pos) = expr.find(&call_pat) {
-            let before_ok = pos == 0 || !is_ident_char(expr.as_bytes()[pos - 1]);
-            if before_ok {
-                return Some(short.to_string());
-            }
-        }
-        if let Some(pos) = expr.find(&generic_pat) {
-            let before_ok = pos == 0 || !is_ident_char(expr.as_bytes()[pos - 1]);
-            if before_ok {
-                return Some(short.to_string());
+        for suffix in ["(", "<"] {
+            let pat = format!("{short}{suffix}");
+            let mut offset = 0usize;
+            while let Some(rel) = expr[offset..].find(&pat) {
+                let pos = offset + rel;
+                let before_ok = pos == 0 || !is_ident_char(bytes[pos - 1]);
+                if before_ok {
+                    let replace = match &best {
+                        None => true,
+                        Some((bp, bs)) => pos < *bp || (pos == *bp && short < bs.as_str()),
+                    };
+                    if replace {
+                        best = Some((pos, short.to_string()));
+                    }
+                    break;
+                }
+                offset = pos + short.len();
             }
         }
     }
-    None
+    best.map(|(_, s)| s)
 }
 
 fn split_top_level_args(args: &str) -> Vec<String> {
@@ -962,7 +969,7 @@ fn count_sut_branches(resolved_sut: &[SutEntry]) -> usize {
 }
 
 fn count_sut_return_arity(resolved_sut: &[SutEntry]) -> usize {
-    let mut fields: HashSet<String> = HashSet::new();
+    let mut fields: BTreeSet<String> = BTreeSet::new();
     let mut saw_return = false;
     for entry in resolved_sut {
         for line in entry.code.lines() {
@@ -1006,7 +1013,7 @@ fn count_sut_return_arity(resolved_sut: &[SutEntry]) -> usize {
     }
 }
 
-fn collect_asserted_sut_fields(stmt: &str, sut_ret_vars: &HashSet<String>, out: &mut HashSet<String>) {
+fn collect_asserted_sut_fields(stmt: &str, sut_ret_vars: &BTreeSet<String>, out: &mut BTreeSet<String>) {
     for var in sut_ret_vars {
         // var.field
         let dot = format!("{var}.");
@@ -1640,7 +1647,7 @@ fn phantom_assertion_analysis(language: &str, test_code: &str) -> (usize, Vec<St
         || test_code.contains("throw new");
     let ts_count_guard =
         test_code.contains("expect.assertions(") || test_code.contains("expect.hasAssertions(");
-    let mut found: HashMap<(usize, usize), String> = HashMap::new();
+    let mut found: BTreeMap<(usize, usize), String> = BTreeMap::new();
     let mut stack = vec![tree.root_node()];
     while let Some(n) = stack.pop() {
         let range = (n.start_byte(), n.end_byte());
@@ -1792,8 +1799,8 @@ fn is_delegated_helper_name(name: &str) -> bool {
     false
 }
 
-fn delegated_helper_call_args(stmt: &str, sut_names: &HashSet<String>) -> Vec<String> {
-    let sut_short_names: HashSet<&str> = sut_names
+fn delegated_helper_call_args(stmt: &str, sut_names: &BTreeSet<String>) -> Vec<String> {
+    let sut_short_names: BTreeSet<&str> = sut_names
         .iter()
         .map(|n| n.rsplit('.').next().unwrap_or(n).rsplit("::").next().unwrap_or(n))
         .collect();
@@ -1896,7 +1903,7 @@ fn count_read_mock_verifies(language: &str, stmt: &str) -> usize {
     }
 }
 
-fn is_discarded_async_stmt(language: &str, stmt: &str, test_code: &str, sut_names: &HashSet<String>) -> bool {
+fn is_discarded_async_stmt(language: &str, stmt: &str, test_code: &str, sut_names: &BTreeSet<String>) -> bool {
     let c = compact_ws(stmt);
     match language {
         "csharp" => c.starts_with("_=") && (c.contains("Async(") || c.contains("Task.Run(")),
@@ -2248,7 +2255,7 @@ fn expand_control_statements(stmts: Vec<LogicalStmt>, language: &str) -> Vec<Log
     out
 }
 
-fn condition_sut_taint(cond: &str, env: &HashMap<String, u8>, sut_names: &HashSet<String>) -> u8 {
+fn condition_sut_taint(cond: &str, env: &BTreeMap<String, u8>, sut_names: &BTreeSet<String>) -> u8 {
     let mut taint = 0u8;
     if expr_calls_sut(cond, sut_names).is_some() {
         taint |= TAINT_SUT_RET;
@@ -2383,7 +2390,7 @@ fn expression_segment_before(s: &str, end: usize) -> &str {
     &s[start..end]
 }
 
-fn collect_mutable_ref_idents(language: &str, code: &str, out: &mut HashSet<String>) {
+fn collect_mutable_ref_idents(language: &str, code: &str, out: &mut BTreeSet<String>) {
     let bytes = code.as_bytes();
     if language == "rust" {
         let mut pos = 0usize;
@@ -2456,8 +2463,8 @@ fn collect_mutable_ref_idents(language: &str, code: &str, out: &mut HashSet<Stri
     }
 }
 
-fn collect_mutated_idents(language: &str, code: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+fn collect_mutated_idents(language: &str, code: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
     collect_mutable_ref_idents(language, code, &mut out);
     for line in code.lines() {
         let t = line.trim();
@@ -2664,7 +2671,7 @@ fn extract_signature_params(language: &str, code: &str, short: &str) -> Option<V
 #[derive(Default)]
 struct SutMutationInfo {
     functions: Vec<(String, Option<Vec<String>>)>,
-    mutated_idents: HashSet<String>,
+    mutated_idents: BTreeSet<String>,
 }
 
 impl SutMutationInfo {
@@ -2714,7 +2721,7 @@ fn build_sut_mutation_info(language: &str, resolved_sut: &[SutEntry]) -> SutMuta
 fn mark_sut_call_targets(
     expr: &str,
     sut_fn: &str,
-    env: &mut HashMap<String, u8>,
+    env: &mut BTreeMap<String, u8>,
     info: &SutMutationInfo,
     has_resolved_sut: bool,
 ) {
@@ -3442,19 +3449,19 @@ pub(super) fn compute_taint_signals(
     let has_resolved_sut = !resolved_sut.is_empty();
     let sut_mutation = build_sut_mutation_info(language, resolved_sut);
 
-    let mut env: HashMap<String, u8> = HashMap::new();
-    let mut mock_callables: HashSet<String> = HashSet::new();
-    let mut mock_configured_vals: HashSet<String> = HashSet::new();
-    let mut setenv_keys: HashSet<String> = HashSet::new();
+    let mut env: BTreeMap<String, u8> = BTreeMap::new();
+    let mut mock_callables: BTreeSet<String> = BTreeSet::new();
+    let mut mock_configured_vals: BTreeSet<String> = BTreeSet::new();
+    let mut setenv_keys: BTreeSet<String> = BTreeSet::new();
     let mut mock_targets_resolved_sut = false;
-    let mut distinct_sut_calls: HashSet<String> = HashSet::new();
+    let mut distinct_sut_calls: BTreeSet<String> = BTreeSet::new();
 
     let mut mock_passthrough_assert_count = 0usize;
     let mut untouched_literal_assert_count = 0usize;
     let mut sut_ret_value_assert_count = 0usize;
     let mut sut_ret_smoke_assert_count = 0usize;
     let mut total_asserts = 0usize;
-    let mut asserted_fields: HashSet<String> = HashSet::new();
+    let mut asserted_fields: BTreeSet<String> = BTreeSet::new();
     let mut wildcard_mock_verify_count = 0usize;
     let mut sut_stateful_observer_assert_count = 0usize;
     let mut delegated_helper_assert_count = 0usize;
@@ -3473,7 +3480,7 @@ pub(super) fn compute_taint_signals(
         language,
     );
     let mut active_controls: Vec<(usize, usize, u8)> = Vec::new();
-    let mut last_cond_taint: HashMap<(usize, usize), u8> = HashMap::new();
+    let mut last_cond_taint: BTreeMap<(usize, usize), u8> = BTreeMap::new();
 
     for st in &all_stmts {
         let stmt: &str = &st.text;
@@ -3743,7 +3750,7 @@ pub(super) fn compute_taint_signals(
         }
 
         if has_sut {
-            let sut_vars: HashSet<String> = env
+            let sut_vars: BTreeSet<String> = env
                 .iter()
                 .filter(|(_, &f)| (f & TAINT_SUT_RET) != 0)
                 .map(|(k, _)| k.clone())
@@ -3819,7 +3826,7 @@ pub(super) fn compute_taint_signals(
     }
 }
 
-fn expr_invokes_mock_callable(expr: &str, mock_callables: &HashSet<String>) -> bool {
+fn expr_invokes_mock_callable(expr: &str, mock_callables: &BTreeSet<String>) -> bool {
     if mock_callables.is_empty() {
         return false;
     }
@@ -3851,7 +3858,7 @@ fn expr_invokes_mock_callable(expr: &str, mock_callables: &HashSet<String>) -> b
     false
 }
 
-fn reads_setenv_key(expr: &str, setenv_keys: &HashSet<String>) -> bool {
+fn reads_setenv_key(expr: &str, setenv_keys: &BTreeSet<String>) -> bool {
     if setenv_keys.is_empty() {
         return false;
     }
@@ -4204,5 +4211,32 @@ mod tests {
         let hdr = parse_brace_control("} else if (x) {").expect("else-if header");
         assert!(matches!(hdr.kind, ControlKind::If));
         assert_eq!(hdr.cond, "x");
+    }
+
+    #[test]
+    fn expr_calls_sut_and_taint_are_deterministic_across_symbol_order() {
+        let test_code = "def test_multi():\n    runner = Runner(cfg).upgrade()\n    assert runner is not None\n    assert cfg.version == 2\n";
+        let s1 = sut_entry("Runner", "class Runner:\n    def __init__(self, c):\n        c.version = 2\n");
+        let s2 = sut_entry("upgrade", "def upgrade(self):\n    return self\n");
+        let ss = StaticSignals {
+            assertions: 2,
+            mock_setups: 0,
+            mock_verifies: 0,
+            cannot_fail: false,
+            rules: vec![],
+        };
+        let baseline = compute_taint_signals("python", test_code, &[], &[s1.clone(), s2.clone()], &[], None, &ss);
+        let reversed = compute_taint_signals("python", test_code, &[], &[s2, s1], &[], None, &ss);
+        for _ in 0..20 {
+            let cur = compute_taint_signals("python", test_code, &[], &[sut_entry("Runner", "class Runner:\n    def __init__(self, c):\n        c.version = 2\n"), sut_entry("upgrade", "def upgrade(self):\n    return self\n")], &[], None, &ss);
+            assert_eq!(cur.sut_ret_value_assert_count, baseline.sut_ret_value_assert_count);
+            assert_eq!(cur.sut_stateful_observer_assert_count, baseline.sut_stateful_observer_assert_count);
+            assert_eq!(cur.untouched_literal_assert_count, baseline.untouched_literal_assert_count);
+            assert_eq!(cur.test_distinct_sut_calls, baseline.test_distinct_sut_calls);
+        }
+        assert_eq!(reversed.sut_ret_value_assert_count, baseline.sut_ret_value_assert_count);
+        assert_eq!(reversed.sut_stateful_observer_assert_count, baseline.sut_stateful_observer_assert_count);
+        assert_eq!(reversed.untouched_literal_assert_count, baseline.untouched_literal_assert_count);
+        assert_eq!(reversed.test_distinct_sut_calls, baseline.test_distinct_sut_calls);
     }
 }
