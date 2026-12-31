@@ -1,7 +1,7 @@
 #![warn(clippy::all)]
 
 use super::{StaticSignals, SutEntry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -10,7 +10,7 @@ pub(super) const TAINT_LITERAL: u8 = 2;
 pub(super) const TAINT_SUT_RET: u8 = 4;
 pub(super) const TAINT_SUT_MUTATED_ARG: u8 = 8;
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TaintSignals {
     pub mock_passthrough_assert_count: usize,
     pub mock_passthrough_ratio: f64,

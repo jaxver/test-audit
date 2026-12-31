@@ -21,6 +21,7 @@ struct Args {
     update_baseline: bool,
     allow_new: bool,
     dump_pairs: bool,
+    reextract_records: bool,
     repo_id: Option<String>,
     model_endpoint: Option<String>,
     model_threshold: f64,
@@ -80,6 +81,8 @@ fn parse_args() -> Args {
             args.allow_new = true;
         } else if a == "--dump-pairs" {
             args.dump_pairs = true;
+        } else if a == "--reextract-records" {
+            args.reextract_records = true;
         } else if a == "--repo-id" {
             args.repo_id = Some(take_val("--repo-id"));
         } else if let Some(v) = a.strip_prefix("--repo-id=") {
@@ -510,6 +513,15 @@ fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool) -> Result<i
 
 fn run() -> i32 {
     let args = parse_args();
+    if args.reextract_records {
+        return match reextract_mode() {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("ERROR {}", e);
+                2
+            }
+        };
+    }
     if args.update_baseline && !args.files.is_empty() {
         usage_error("--update-baseline performs a full scan; do not pass file arguments");
     }
@@ -610,6 +622,40 @@ fn run() -> i32 {
 
 fn default_repo_id(root: &Path) -> String {
     root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn reextract_mode() -> Result<i32, ToolError> {
+    use std::io::{self, BufRead, Write};
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| ToolError(e.to_string()))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| ToolError(format!("invalid JSON line: {}", e)))?;
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(rec_val) = obj.remove("record") {
+                let mut rec: dump::DumpRecord = serde_json::from_value(rec_val)
+                    .map_err(|e| ToolError(format!("invalid nested record: {}", e)))?;
+                dump::reextract_record(&mut rec);
+                obj.insert("record".to_string(), serde_json::to_value(&rec).map_err(|e| ToolError(e.to_string()))?);
+                writeln!(out, "{}", serde_json::to_string(&val).map_err(|e| ToolError(e.to_string()))?)
+                    .map_err(|e| ToolError(e.to_string()))?;
+                continue;
+            }
+        }
+        let mut rec: dump::DumpRecord = serde_json::from_value(val)
+            .map_err(|e| ToolError(format!("invalid DumpRecord: {}", e)))?;
+        dump::reextract_record(&mut rec);
+        writeln!(out, "{}", serde_json::to_string(&rec).map_err(|e| ToolError(e.to_string()))?)
+            .map_err(|e| ToolError(e.to_string()))?;
+    }
+    out.flush().map_err(|e| ToolError(e.to_string()))?;
+    Ok(0)
 }
 
 fn dump_mode(root: &Path, repo_id: Option<&str>, files: Option<&[String]>) -> Result<i32, ToolError> {
