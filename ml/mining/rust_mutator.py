@@ -405,7 +405,7 @@ def parse_outcomes(
 ) -> tuple[str | None, str, dict[str, Any]]:
     """Classify cargo-mutants outcomes with mandatory covered-line filtering & (S, A, C) rubric."""
     if covered_lines is None:
-        return None, "llvm_cov_failed", {"valid": 0, "caught": 0, "missed": 0, "timeout": 0, "filtered_uncovered": 0, "S": 0, "A": 0, "C": 0}
+        return None, "llvm_cov_failed", {"valid": 0, "caught": 0, "missed": 0, "timeout": 0, "filtered_uncovered": 0, "S": 0, "A": 0, "C": 0, "all_mutant_outcomes": []}
 
     data = json.loads(outcomes_path.read_text(encoding="utf-8"))
     outcomes = data.get("outcomes") or []
@@ -413,6 +413,7 @@ def parse_outcomes(
     vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = del_assert_kills = 0
     s_cnt = a_cnt = c_cnt = 0
     surviving_diffs: list[dict[str, Any]] = []
+    all_outcomes: list[dict[str, Any]] = []
     outcomes_dir = outcomes_path.parent
     test_file = str((rec or {}).get("file_path") or "")
     test_span = (rec or {}).get("span")
@@ -459,11 +460,13 @@ def parse_outcomes(
         repl = str(m.get("replacement") or "").strip()
         is_del = genre == "FnValue" and repl == "()"
         is_ret = genre == "FnValue" and repl != "()"
+        kill_kind: str | None = None
         if is_del:
             del_valid += 1
             if killed:
                 del_kills += 1
-                if _classify_rust_kill(item, outcomes_dir, True, test_file=test_file, test_span=test_span) == "A":
+                kill_kind = _classify_rust_kill(item, outcomes_dir, True, test_file=test_file, test_span=test_span)
+                if kill_kind == "A":
                     del_assert_kills += 1
                 else:
                     c_cnt += 1
@@ -471,7 +474,8 @@ def parse_outcomes(
             vb_valid += 1
             if killed:
                 vb_kills += 1
-                if _classify_rust_kill(item, outcomes_dir, False, test_file=test_file, test_span=test_span) == "A":
+                kill_kind = _classify_rust_kill(item, outcomes_dir, False, test_file=test_file, test_span=test_span)
+                if kill_kind == "A":
                     a_cnt += 1
                 else:
                     c_cnt += 1
@@ -479,6 +483,14 @@ def parse_outcomes(
                 s_cnt += 1
                 if len(surviving_diffs) < 4:
                     surviving_diffs.append({"file": mfile, "line": line, "genre": genre, "replacement": repl[:120]})
+        all_outcomes.append({
+            "file": mfile,
+            "line": line,
+            "op": genre,
+            "before": "",
+            "after": repl[:500],
+            "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if kill_kind == "A" else "CRASH_KILL"),
+        })
         if is_ret:
             ret_valid += 1
             if not killed:
@@ -505,6 +517,7 @@ def parse_outcomes(
         "S": s_cnt,
         "A": a_cnt,
         "C": c_cnt,
+        "all_mutant_outcomes": all_outcomes,
     }
 
     if valid == 0 and filtered_out > 0:
@@ -539,6 +552,7 @@ def parse_schemata_outcomes(
     vb_valid = vb_kills = ret_valid = ret_survived = del_valid = del_kills = del_assert_kills = 0
     s_cnt = a_cnt = c_cnt = 0
     surviving_diffs: list[dict[str, Any]] = []
+    all_outcomes: list[dict[str, Any]] = []
     for item in schemata_outcomes:
         m = item.mutant
         mfile = str(m.get("file", "")).replace("\\", "/")
@@ -581,6 +595,14 @@ def parse_schemata_outcomes(
                 s_cnt += 1
                 if len(surviving_diffs) < 4:
                     surviving_diffs.append({"file": mfile, "line": line, "genre": genre, "replacement": repl[:120]})
+        all_outcomes.append({
+            "file": mfile,
+            "line": line,
+            "op": genre,
+            "before": "",
+            "after": repl[:500],
+            "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if item.kill_kind == "A" else "CRASH_KILL"),
+        })
         if is_ret:
             ret_valid += 1
             if not killed:
@@ -608,6 +630,7 @@ def parse_schemata_outcomes(
         "A": a_cnt,
         "C": c_cnt,
         "engine": "schemata",
+        "all_mutant_outcomes": all_outcomes,
     }
     if valid == 0 and filtered_out > 0:
         if has_rust_mocks(rec):

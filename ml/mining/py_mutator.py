@@ -576,6 +576,7 @@ def classify_case_verdict(
         "del_kills": 0,
         "kill_rate": None,
         "strict_ok": False,
+        "all_mutant_outcomes": [],
     }
     if not summary.get("runnable"):
         return None, "not_runnable", empty_stats
@@ -602,6 +603,19 @@ def classify_case_verdict(
         for m in vb
         if m["outcome"] == "survived"
     ][:4]
+    outcome_verdicts = {"survived": "SURVIVED", "caught-assert": "ASSERT_KILL", "caught-crash": "CRASH_KILL"}
+    all_mutant_outcomes = [
+        {
+            "file": str(m.get("file") or ""),
+            "line": m.get("line"),
+            "op": str(m.get("op") or ""),
+            "before": str(m.get("before") or "")[:500],
+            "after": str(m.get("after") or "")[:500],
+            "verdict": outcome_verdicts[m["outcome"]],
+        }
+        for m in valid
+        if m.get("outcome") in outcome_verdicts
+    ]
 
     stats: dict[str, Any] = {
         "valid": len(valid),
@@ -625,6 +639,7 @@ def classify_case_verdict(
         "A": vb_assert_kills,
         "C": caught_crash,
         "surviving_diffs": surviving_diffs,
+        "all_mutant_outcomes": all_mutant_outcomes,
     }
 
     if summary.get("unresolved_sut"):

@@ -356,6 +356,7 @@ def parse_stryker_report(
     test_id_to_meta: dict[str, tuple[str, str]] = {}
     stats_by_test: dict[str, dict[str, int]] = {}
     diffs_by_test: dict[str, list[dict[str, Any]]] = {}
+    outcomes_by_test: dict[str, list[dict[str, Any]]] = {}
 
     def _new_stats() -> dict[str, int]:
         return {
@@ -393,8 +394,11 @@ def parse_stryker_report(
                 continue
             is_vb = mutator_name not in DELETION_MUTATORS
             is_ret = mutator_name in RETURN_REPLACE_MUTATORS
+            mut_file = str(file_path).replace("\\", "/")
+            mut_repl = str(m.get("replacement") or "")[:500]
             kill_bucket = _classify_stryker_kill(status, status_reason, is_vb)
             del_kill_kind = _classify_stryker_kill(status, status_reason, True) if not is_vb else None
+            kill_verdict = "ASSERT_KILL" if (kill_bucket if is_vb else del_kill_kind) == "A" else "CRASH_KILL"
             line_no = ((m.get("location") or {}).get("start") or {}).get("line")
             covered_ids = list(dict.fromkeys(str(x) for x in (m.get("coveredBy") or [])))
             killed_ids = list(dict.fromkeys(str(x) for x in (m.get("killedBy") or [])))
@@ -411,6 +415,14 @@ def parse_stryker_report(
                     stats_by_test[key]["ret_covered"] += 1
                 if cid not in killed_ids:
                     stats_by_test[key]["survived"] += 1
+                    outcomes_by_test.setdefault(key, []).append({
+                        "file": mut_file,
+                        "line": line_no,
+                        "op": mutator_name,
+                        "before": "",
+                        "after": mut_repl,
+                        "verdict": "SURVIVED",
+                    })
                     if is_vb:
                         stats_by_test[key]["S"] += 1
                         dl = diffs_by_test.setdefault(key, [])
@@ -430,6 +442,14 @@ def parse_stryker_report(
                     continue
                 key = f"{meta[0]}::{meta[1]}"
                 stats_by_test[key]["killed"] += 1
+                outcomes_by_test.setdefault(key, []).append({
+                    "file": mut_file,
+                    "line": line_no,
+                    "op": mutator_name,
+                    "before": "",
+                    "after": mut_repl,
+                    "verdict": kill_verdict,
+                })
                 if is_vb:
                     stats_by_test[key]["vb_killed"] += 1
                     if kill_bucket == "A":
@@ -493,6 +513,8 @@ def parse_stryker_report(
                 "surviving_diffs": sac_stats["surviving_diffs"],
             }
             st = st_out
+
+        st["all_mutant_outcomes"] = outcomes_by_test.get(key, [])
 
         if label is not None:
             row: dict[str, Any] = {
