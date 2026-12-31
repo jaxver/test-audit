@@ -4,7 +4,7 @@ use super::{
     cap_callees, collect_node_ranges, extract_callee_tokens, is_skipped_build_dir, is_thin_wrapper,
     line_span, module_fields, named_noncomment, node_text, observer_queries, read_utf8_strip_bom,
     slice_without, sut_fields, taint::compute_taint_signals, take_resolved_observers, walk_tree_nodes,
-    DumpRecord, StaticSignals, SutEntry,
+    AssertionSite, DumpRecord, StaticSignals, SutEntry,
 };
 use crate::rules::ToolError;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -681,13 +681,10 @@ impl TsProdIndex {
                     if name_n.kind() != "identifier" {
                         continue;
                     }
-                    let Some(val) = decl.child_by_field_name("value") else {
-                        continue;
-                    };
-                    if !matches!(val.kind(), "arrow_function" | "function_expression" | "function") {
+                    let name = node_text(&name_n, src).trim().to_string();
+                    if name.is_empty() {
                         continue;
                     }
-                    let name = node_text(&name_n, src).trim().to_string();
                     let code = strip_ts_comments(src, node.start_byte(), node.end_byte(), comments);
                     let id = self.add_symbol(path, name.clone(), code, line_span(node));
                     self.file_top
@@ -698,6 +695,24 @@ impl TsProdIndex {
                     if is_default {
                         self.file_default.insert(path.to_string(), id);
                     }
+                }
+            }
+            "enum_declaration" => {
+                let Some(name) = node
+                    .child_by_field_name("name")
+                    .map(|n| node_text(&n, src).trim().to_string())
+                else {
+                    return;
+                };
+                let code = strip_ts_comments(src, node.start_byte(), node.end_byte(), comments);
+                let id = self.add_symbol(path, name.clone(), code, line_span(node));
+                self.file_top
+                    .entry(path.to_string())
+                    .or_default()
+                    .entry(name)
+                    .or_insert(id);
+                if is_default {
+                    self.file_default.insert(path.to_string(), id);
                 }
             }
             _ => {}
@@ -940,6 +955,7 @@ struct TsCallInfo {
     new_types: Vec<String>,
     jsx_components: Vec<String>,
     var_types: HashMap<String, String>,
+    ident_refs: Vec<String>,
 }
 
 fn extract_ts_call_info(node: Node, src: &str) -> TsCallInfo {
@@ -948,9 +964,16 @@ fn extract_ts_call_info(node: Node, src: &str) -> TsCallInfo {
     let mut new_types = Vec::new();
     let mut jsx_components = Vec::new();
     let mut var_types = HashMap::new();
+    let mut ident_refs = Vec::new();
 
     for n in walk_tree_nodes(node) {
         match n.kind() {
+            "identifier" => {
+                let txt = node_text(&n, src).trim().to_string();
+                if !txt.is_empty() && !ident_refs.contains(&txt) {
+                    ident_refs.push(txt);
+                }
+            }
             "variable_declarator" => {
                 let name = n
                     .child_by_field_name("name")
@@ -1021,6 +1044,7 @@ fn extract_ts_call_info(node: Node, src: &str) -> TsCallInfo {
         new_types,
         jsx_components,
         var_types,
+        ident_refs,
     }
 }
 
@@ -1052,6 +1076,11 @@ fn resolve_ts_test(
     };
 
     for name in info.free_calls.iter().chain(info.new_types.iter()).chain(info.jsx_components.iter()) {
+        if let Some(id) = resolve_ts_binding_symbol(name, bindings, idx) {
+            add(id);
+        }
+    }
+    for name in &info.ident_refs {
         if let Some(id) = resolve_ts_binding_symbol(name, bindings, idx) {
             add(id);
         }
@@ -1285,6 +1314,12 @@ fn walk_ts_tests(
                             sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
                         let mock_codes: Vec<String> = file_top_mocks.iter().map(|(s, _)| s.clone()).collect();
                         let static_signals = count_ts_signals(node, &mock_codes, &local_helper_codes, src);
+                        let assertion_sites: Vec<AssertionSite> = super::extract_assertion_sites(
+                            "typescript",
+                            path,
+                            src,
+                            [node.start_position().row + 1, node.end_position().row + 1],
+                        );
                         let taint_signals = compute_taint_signals(
                             "typescript",
                             &normalized,
@@ -1317,6 +1352,7 @@ fn walk_ts_tests(
                             sut_line_span,
                             static_signals,
                             taint_signals,
+                            assertion_sites,
                         });
                         return;
                     }
@@ -1383,4 +1419,39 @@ pub(super) fn collect_records(
         );
     }
     Ok(records)
+}
+
+pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str) -> Vec<DumpRecord> {
+    let Some(tree) = parse_ts_tree(src, file_path) else { return Vec::new(); };
+    let root_node = tree.root_node();
+    let comments = collect_node_ranges(root_node, "comment");
+    let file_top_mocks = collect_file_top_mocks(root_node, src, &comments);
+    let local_helpers = collect_local_ts_helpers(root_node, src);
+    let bindings: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let idx = TsProdIndex {
+        symbols: Vec::new(),
+        files: HashSet::new(),
+        file_top: HashMap::new(),
+        file_default: HashMap::new(),
+        file_methods: HashMap::new(),
+        file_reexports: HashMap::new(),
+        file_star_exports: HashMap::new(),
+        file_imports: HashMap::new(),
+        ts_paths: Vec::new(),
+    };
+    let mut records = Vec::new();
+    walk_ts_tests(
+        root_node,
+        src,
+        file_path,
+        repo_id,
+        &comments,
+        &[],
+        &file_top_mocks,
+        &local_helpers,
+        &bindings,
+        &idx,
+        &mut records,
+    );
+    records
 }

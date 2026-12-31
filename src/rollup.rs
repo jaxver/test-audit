@@ -187,6 +187,7 @@ mod tests {
                 observed_return_fields: obs_fields.iter().map(|s| s.to_string()).collect(),
                 ..TaintSignals::default()
             },
+            assertion_sites: Vec::new(),
         }
     }
 

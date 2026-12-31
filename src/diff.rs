@@ -1,4 +1,7 @@
+use crate::dump::DumpRecord;
 use crate::rules::ToolError;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
@@ -77,6 +80,25 @@ fn parse_unified(text: &str, prefix: &str, out: &mut BTreeMap<String, Vec<[u32; 
     }
 }
 
+pub fn diff_base(root: &Path, base: &str, staged: bool) -> Result<String, DiffError> {
+    if staged {
+        return Ok("HEAD".to_string());
+    }
+    let mb = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["merge-base", base, "HEAD"])
+        .output()
+        .map_err(|e| DiffError::Tool(ToolError(format!("failed to run git: {}", e))))?;
+    if !mb.status.success() {
+        return Err(DiffError::BadRef(format!(
+            "git merge-base failed for '{}' — in shallow CI clones, set fetch-depth: 0 or run 'git fetch origin main --deepen=100'",
+            base
+        )));
+    }
+    Ok(String::from_utf8_lossy(&mb.stdout).trim().to_string())
+}
+
 pub fn collect_changed(root: &Path, base: &str, staged: bool, committed_only: bool) -> Result<BTreeMap<String, Vec<[u32; 2]>>, DiffError> {
     let prefix = git(root, &["rev-parse", "--show-prefix"]).map_err(DiffError::Tool)?;
     let prefix = prefix.trim();
@@ -117,6 +139,394 @@ pub fn collect_changed(root: &Path, base: &str, staged: bool, committed_only: bo
         }
     }
     Ok(out)
+}
+
+
+pub fn git_show_file(root: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
+    let mut path = rel_path.to_string();
+    if let Ok(prefix_out) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+    {
+        if prefix_out.status.success() {
+            let prefix = String::from_utf8_lossy(&prefix_out.stdout).trim().to_string();
+            if !prefix.is_empty() && !path.starts_with(&prefix) {
+                path = format!("{}{}", prefix, path);
+            }
+        }
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("show")
+        .arg(format!("{}:{}", git_ref, path))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssertionDelta {
+    pub test_id: String,
+    pub file_path: String,
+    pub reasons: Vec<String>,
+    pub base_assertions: usize,
+    pub head_assertions: usize,
+    pub base_sut_ret_value: usize,
+    pub head_sut_ret_value: usize,
+    pub base_sut_ret_smoke: usize,
+    pub head_sut_ret_smoke: usize,
+    pub base_mock_verifies: usize,
+    pub head_mock_verifies: usize,
+    pub base_mock_passthrough_ratio: f64,
+    pub head_mock_passthrough_ratio: f64,
+    pub base_exc_specs: Vec<String>,
+    pub head_exc_specs: Vec<String>,
+}
+
+fn balanced_args(code: &str, open_paren: usize) -> Option<String> {
+    let bytes = code.as_bytes();
+    if bytes.get(open_paren).copied() != Some(b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut escape = false;
+    let mut i = open_paren;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' || b == b'\x60' {
+            in_str = Some(b);
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(code[open_paren + 1..i].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_args_top(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    let mut escape = false;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        if let Some(q) = in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '\x60' => in_str = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn ident_prefix(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let stripped = s
+        .strip_prefix("new ")
+        .or_else(|| s.strip_prefix("global::"))
+        .unwrap_or(s)
+        .trim();
+    let end = stripped
+        .char_indices()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == ':'))
+        .map(|(i, _)| i)
+        .unwrap_or(stripped.len());
+    let ident = &stripped[..end];
+    let ident = ident.trim_matches(':').trim();
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident.to_string())
+    }
+}
+
+fn py_exception_specs(code: &str) -> Vec<(Option<String>, bool)> {
+    let re = Regex::new(r"\b(?:pytest\.)?(?:raises|warns)\s*\(|\b(?:self\.)?assertRaises[A-Za-z0-9_]*\s*\(|\b(?:self\.)?assertWarns[A-Za-z0-9_]*\s*\(").unwrap();
+    let mut out = Vec::new();
+    for m in re.find_iter(code) {
+        let matched = m.as_str();
+        let open = m.start() + matched.rfind('(').unwrap_or(matched.len().saturating_sub(1));
+        let Some(args) = balanced_args(code, open) else { continue };
+        let name = matched.trim_end_matches('(').trim().to_string();
+        let last = name.rsplit('.').next().unwrap_or(&name);
+        let parts = split_args_top(&args);
+        let mut exc: Option<String> = None;
+        for (idx, part) in parts.iter().enumerate() {
+            let t = part.trim();
+            if idx == 0 && !t.contains('=') {
+                exc = ident_prefix(t);
+                break;
+            }
+        }
+        let specific = last.contains("Regex")
+            || parts.iter().any(|p| p.trim_start().starts_with("match=") || p.trim_start().starts_with("pattern="));
+        out.push((exc, specific));
+    }
+    out
+}
+
+fn cs_exception_specs(code: &str) -> Vec<(Option<String>, bool)> {
+    let re = Regex::new(r"\b(Throws[A-Za-z]*|ShouldThrow[A-Za-z]*)\b").unwrap();
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = re.find_at(code, search_from) {
+        let m_end = rel.end();
+        search_from = m_end;
+        let mut i = m_end;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        let mut exc: Option<String> = None;
+        if i < bytes.len() && bytes[i] == b'<' {
+            let mut depth = 0i32;
+            let start_t = i + 1;
+            let mut j = i;
+            while j < bytes.len() {
+                if bytes[j] == b'<' { depth += 1; }
+                else if bytes[j] == b'>' {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner = code[start_t..j].trim();
+                        exc = ident_prefix(inner);
+                        i = j + 1;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            if exc.is_some() || rel.as_str().starts_with("Throws") || rel.as_str().starts_with("ShouldThrow") {
+                out.push((exc, false));
+            }
+            continue;
+        }
+        let Some(args) = balanced_args(code, i) else { continue };
+        if exc.is_none() {
+            if let Some(pos) = args.find("typeof") {
+                let rest = &args[pos + "typeof".len()..];
+                let trimmed = rest.trim_start();
+                if let Some(r) = trimmed.strip_prefix('(') {
+                    if let Some(end) = r.find(')') {
+                        exc = ident_prefix(&r[..end]);
+                    }
+                }
+            }
+        }
+        let parts = split_args_top(&args);
+        let tail_after = &code[(i + args.len() + 2).min(code.len())..(i + args.len() + 90).min(code.len())];
+        let specific = tail_after.trim_start().starts_with(".WithMessage")
+            || tail_after.contains(".WithMessage(")
+            || parts.iter().skip(1).any(|p| p.trim().starts_with('"') || p.trim().starts_with('/'));
+        out.push((exc, specific));
+    }
+    out
+}
+
+fn ts_exception_specs(code: &str) -> Vec<(Option<String>, bool)> {
+    let re = Regex::new(r"\.to(?:Throw|ThrowError)\s*\(").unwrap();
+    let mut out = Vec::new();
+    for m in re.find_iter(code) {
+        let before = &code[..m.start()];
+        if before.trim_end().ends_with(".not") {
+            continue;
+        }
+        let open = m.start() + m.as_str().find('(').unwrap_or(0);
+        let Some(args) = balanced_args(code, open) else { continue };
+        let parts = split_args_top(&args);
+        if parts.is_empty() || args.trim().is_empty() {
+            out.push((None, false));
+            continue;
+        }
+        let first = parts[0].trim();
+        if first.starts_with('"') || first.starts_with('\'') || first.starts_with('\x60') || first.starts_with('/') {
+            let rest_specific = parts.iter().skip(1).any(|p| !p.trim().is_empty());
+            let _ = rest_specific;
+            out.push((None, true));
+        } else {
+            let exc = ident_prefix(first);
+            let specific = parts.iter().skip(1).any(|p| {
+                let t = p.trim();
+                !t.is_empty() && (t.starts_with('"') || t.starts_with('\'') || t.starts_with('/'))
+            });
+            out.push((exc, specific));
+        }
+    }
+    out
+}
+
+fn rust_exception_specs(code: &str) -> Vec<(Option<String>, bool)> {
+    let re = Regex::new(r"#\s*\[\s*should_panic\b([^\]]*)\]").unwrap();
+    let mut out = Vec::new();
+    for cap in re.captures_iter(code) {
+        let inner = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let specific = inner.contains("expected") && (inner.contains('"') || inner.contains('\''));
+        out.push((None, specific));
+    }
+    out
+}
+
+pub fn extract_exception_specs(language: &str, code: &str) -> Vec<(Option<String>, bool)> {
+    match language {
+        "python" | "py" => py_exception_specs(code),
+        "csharp" | "cs" => cs_exception_specs(code),
+        "typescript" | "ts" | "tsx" => ts_exception_specs(code),
+        "rust" | "rs" => rust_exception_specs(code),
+        _ => Vec::new(),
+    }
+}
+
+fn format_exc_spec(spec: &(Option<String>, bool)) -> String {
+    format!(
+        "{}:{}",
+        spec.0.as_deref().unwrap_or("*"),
+        if spec.1 { "match" } else { "bare" }
+    )
+}
+
+fn is_generic_exception(name: &Option<String>) -> bool {
+    let Some(n) = name.as_deref() else { return true; };
+    let last = n.rsplit('.').next().unwrap_or(n).rsplit("::").next().unwrap_or(n);
+    matches!(
+        last,
+        "Exception" | "BaseException" | "Error" | "Throwable" | "System.Exception" | "std::exception" | "Object" | "any"
+    )
+}
+
+pub fn detect_assertion_weakening(
+    base_records: &[DumpRecord],
+    head_records: &[DumpRecord],
+) -> Vec<AssertionDelta> {
+    let mut deltas = Vec::new();
+    for head in head_records {
+        let base = base_records
+            .iter()
+            .find(|b| b.test_id == head.test_id && b.file_path == head.file_path)
+            .or_else(|| base_records.iter().find(|b| b.test_id == head.test_id));
+        let Some(base) = base else { continue };
+        let base_a = base.static_signals.assertions;
+        let head_a = head.static_signals.assertions;
+        let base_val = base.taint_signals.sut_ret_value_assert_count;
+        let head_val = head.taint_signals.sut_ret_value_assert_count;
+        let base_smoke = base.taint_signals.sut_ret_smoke_assert_count;
+        let head_smoke = head.taint_signals.sut_ret_smoke_assert_count;
+        let base_mv = base.static_signals.mock_verifies;
+        let head_mv = head.static_signals.mock_verifies;
+        let base_mp = base.taint_signals.mock_passthrough_ratio;
+        let head_mp = head.taint_signals.mock_passthrough_ratio;
+        let base_specs = extract_exception_specs(&base.language, &base.test_code_normalized);
+        let head_specs = extract_exception_specs(&head.language, &head.test_code_normalized);
+
+        let mut reasons: Vec<String> = Vec::new();
+        if head_a < base_a {
+            reasons.push("assertions_deleted".to_string());
+        }
+        let newly_weak_only = head.static_signals.rules.iter().any(|r| r == "py-weak-only")
+            && !base.static_signals.rules.iter().any(|r| r == "py-weak-only");
+        if head_val < base_val && (head_smoke > base_smoke || newly_weak_only) {
+            reasons.push("exact_to_presence".to_string());
+        }
+        let mut exc_broadened = false;
+        for i in 0..base_specs.len().min(head_specs.len()) {
+            let (bt, bm) = &base_specs[i];
+            let (ht, hm) = &head_specs[i];
+            if bt.as_deref().is_some_and(|_| !is_generic_exception(bt)) && is_generic_exception(ht) {
+                exc_broadened = true;
+            }
+            if *bm && !*hm && base_specs.len() == head_specs.len() {
+                exc_broadened = true;
+            }
+        }
+        if base_specs.len() > head_specs.len()
+            && base_specs.iter().any(|(t, m)| *m || (t.is_some() && !is_generic_exception(t)))
+        {
+            exc_broadened = true;
+        }
+        if exc_broadened {
+            reasons.push("exception_broadened".to_string());
+        }
+        if head_val < base_val
+            && (head_mv > base_mv
+                || (head.taint_signals.mock_verify_only_oracle && !base.taint_signals.mock_verify_only_oracle))
+        {
+            reasons.push("value_to_mock_verify".to_string());
+        }
+        if (!base.taint_signals.mock_targets_resolved_sut && head.taint_signals.mock_targets_resolved_sut)
+            || (base.taint_signals.test_distinct_sut_calls > 0
+                && head.taint_signals.test_distinct_sut_calls == 0)
+            || (head_mp - base_mp >= 0.25)
+        {
+            reasons.push("prod_to_mock_bypass".to_string());
+        }
+        if head.taint_signals.guarded_or_unawaited_assert_count
+            > base.taint_signals.guarded_or_unawaited_assert_count
+        {
+            reasons.push("assertion_guarded_or_unawaited".to_string());
+        }
+        if reasons.is_empty() {
+            continue;
+        }
+        deltas.push(AssertionDelta {
+            test_id: head.test_id.clone(),
+            file_path: head.file_path.clone(),
+            reasons,
+            base_assertions: base_a,
+            head_assertions: head_a,
+            base_sut_ret_value: base_val,
+            head_sut_ret_value: head_val,
+            base_sut_ret_smoke: base_smoke,
+            head_sut_ret_smoke: head_smoke,
+            base_mock_verifies: base_mv,
+            head_mock_verifies: head_mv,
+            base_mock_passthrough_ratio: base_mp,
+            head_mock_passthrough_ratio: head_mp,
+            base_exc_specs: base_specs.iter().map(format_exc_spec).collect(),
+            head_exc_specs: head_specs.iter().map(format_exc_spec).collect(),
+        });
+    }
+    deltas
 }
 
 pub fn is_source_file(path: &str) -> bool {
@@ -185,4 +595,146 @@ pub fn changed_symbols(abs_path: &Path, ranges: &[[u32; 2]]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dump::{StaticSignals, TaintSignals};
+
+    fn rec(id: &str, assertions: usize, code: &str) -> DumpRecord {
+        DumpRecord {
+            schema_version: 2,
+            extractor_version: "2.2.1".into(),
+            repo_id: "r".into(),
+            test_id: id.into(),
+            test_selector: format!("tests/test_x.py::{id}"),
+            language: "python".into(),
+            file_path: "tests/test_x.py".into(),
+            span: [1, 4],
+            test_code_normalized: code.into(),
+            inlined_helpers: vec![],
+            helper_line_spans: vec![],
+            diff_reason: None,
+            resolved_sut: vec![],
+            resolved_sut_callees: vec![],
+            module_ids: vec![],
+            module_id: String::new(),
+            module_resolved: false,
+            sut_file_path: None,
+            sut_line_span: None,
+            static_signals: StaticSignals {
+                assertions,
+                mock_setups: 0,
+                mock_verifies: 0,
+                cannot_fail: false,
+                rules: vec![],
+            },
+            taint_signals: TaintSignals::default(),
+            assertion_sites: vec![],
+        }
+    }
+
+    #[test]
+    fn extract_exception_specs_covers_four_languages() {
+        let py = extract_exception_specs(
+            "python",
+            "with pytest.raises(ValueError, match='x'):\n    go()\nself.assertRaisesRegex(KeyError, 'k')",
+        );
+        assert_eq!(py, vec![(Some("ValueError".into()), true), (Some("KeyError".into()), true)]);
+        let py_bare = extract_exception_specs("python", "with pytest.raises(Exception):\n    go()");
+        assert_eq!(py_bare, vec![(Some("Exception".into()), false)]);
+        let cs = extract_exception_specs("csharp", "Assert.Throws<System.ArgumentException>(() => Go());");
+        assert_eq!(cs, vec![(Some("System.ArgumentException".into()), false)]);
+        let cs_msg = extract_exception_specs("csharp", "Assert.Throws<System.ArgumentException>(() => Go()).WithMessage(\"bad\");");
+        assert_eq!(cs_msg, vec![(Some("System.ArgumentException".into()), true)]);
+        let ts = extract_exception_specs("typescript", "expect(() => go()).toThrow();");
+        assert_eq!(ts, vec![(None, false)]);
+        let ts_msg = extract_exception_specs("typescript", "expect(() => go()).toThrow('boom');");
+        assert_eq!(ts_msg, vec![(None, true)]);
+        let ts_ty = extract_exception_specs("typescript", "expect(() => go()).toThrow(TypeError);");
+        assert_eq!(ts_ty, vec![(Some("TypeError".into()), false)]);
+        let rs = extract_exception_specs("rust", "#[should_panic(expected = \"boom\")]\nfn t() {}");
+        assert_eq!(rs, vec![(None, true)]);
+        let rs_bare = extract_exception_specs("rust", "#[should_panic]\nfn t() {}");
+        assert_eq!(rs_bare, vec![(None, false)]);
+    }
+
+    #[test]
+    fn detect_assertion_weakening_all_six_reasons() {
+        let base_code = "def test_fn():\n    assert go() == 1\n";
+        // 1 assertions_deleted
+        let mut b = rec("t1", 2, base_code);
+        let mut h = rec("t1", 1, base_code);
+        b.test_id = "t1".into(); h.test_id = "t1".into();
+        let d = detect_assertion_weakening(&[b.clone()], &[h.clone()]);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].reasons.contains(&"assertions_deleted".to_string()), "{:?}", d);
+
+        // 2 exact_to_presence
+        b = rec("t2", 1, base_code);
+        h = rec("t2", 1, base_code);
+        b.taint_signals.sut_ret_value_assert_count = 1;
+        h.taint_signals.sut_ret_value_assert_count = 0;
+        h.taint_signals.sut_ret_smoke_assert_count = 1;
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"exact_to_presence".to_string()), "{:?}", d);
+
+        // 3 exception_broadened type and match
+        b = rec("t3", 1, "with pytest.raises(ValueError, match='x'):\n    go()\n");
+        h = rec("t3", 1, "with pytest.raises(Exception):\n    go()\n");
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"exception_broadened".to_string()), "{:?}", d);
+        assert!(d[0].base_exc_specs.iter().any(|s| s.contains("ValueError")), "{:?}", d);
+        b = rec("t3b", 1, "with pytest.raises(ValueError, match='x'):\n    go()\n");
+        h = rec("t3b", 1, "with pytest.raises(ValueError):\n    go()\n");
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"exception_broadened".to_string()), "{:?}", d);
+
+        // 4 value_to_mock_verify
+        b = rec("t4", 1, base_code);
+        h = rec("t4", 1, base_code);
+        b.taint_signals.sut_ret_value_assert_count = 1;
+        h.taint_signals.sut_ret_value_assert_count = 0;
+        h.static_signals.mock_verifies = 1;
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"value_to_mock_verify".to_string()), "{:?}", d);
+
+        // 5 prod_to_mock_bypass
+        b = rec("t5", 1, base_code);
+        h = rec("t5", 1, base_code);
+        h.taint_signals.mock_targets_resolved_sut = true;
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"prod_to_mock_bypass".to_string()), "{:?}", d);
+        b = rec("t5b", 1, base_code);
+        h = rec("t5b", 1, base_code);
+        b.taint_signals.test_distinct_sut_calls = 2;
+        h.taint_signals.test_distinct_sut_calls = 0;
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"prod_to_mock_bypass".to_string()), "{:?}", d);
+        b = rec("t5c", 1, base_code);
+        h = rec("t5c", 1, base_code);
+        b.taint_signals.mock_passthrough_ratio = 0.1;
+        h.taint_signals.mock_passthrough_ratio = 0.5;
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"prod_to_mock_bypass".to_string()), "{:?}", d);
+
+        // 6 assertion_guarded_or_unawaited
+        b = rec("t6", 1, base_code);
+        h = rec("t6", 1, base_code);
+        h.taint_signals.guarded_or_unawaited_assert_count = 1;
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d[0].reasons.contains(&"assertion_guarded_or_unawaited".to_string()), "{:?}", d);
+    }
+
+    #[test]
+    fn detect_assertion_weakening_zero_false_positive_on_equal_or_strengthened() {
+        let base = rec("t", 1, "def test_fn():\n    val = go()\n    assert val == 42\n");
+        let head_same = rec("t", 1, "def test_fn():\n    result = go()\n    assert result == 42\n");
+        assert!(detect_assertion_weakening(&[base.clone()], &[head_same]).is_empty());
+        let head_strong = rec("t", 2, "def test_fn():\n    result = go()\n    assert result == 42\n    assert result > 0\n");
+        assert!(detect_assertion_weakening(&[base.clone()], &[head_strong]).is_empty());
+        let head_new = rec("new_test", 1, "def test_fn():\n    assert go() == 1\n");
+        assert!(detect_assertion_weakening(&[base], &[head_new]).is_empty());
+    }
 }

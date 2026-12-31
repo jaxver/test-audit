@@ -242,3 +242,64 @@ fn diff_bad_ref_exits_2_with_diagnostic() {
     assert!(stderr.contains("fetch-depth"), "stderr={stderr}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diff_assertion_weakening_detected_in_check_and_json() {
+    let dir = git_repo("weaken");
+    fs::write(dir.join("src/calc.py"), "def compute(x):\n    if x < 0:\n        raise ValueError('negative')\n    return 42\n").unwrap();
+    fs::write(
+        dir.join("tests/test_calc.py"),
+        "import pytest\nfrom calc import compute\n\ndef test_value():\n    res = compute(2)\n    assert res == 42\n\ndef test_raises():\n    with pytest.raises(ValueError, match='negative'):\n        compute(-1)\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("tests/test_calc.py"),
+        "import pytest\nfrom calc import compute\n\ndef test_value():\n    res = compute(2)\n    assert res is not None\n\ndef test_raises():\n    with pytest.raises(Exception):\n        compute(-1)\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("[diff-assertion-weakened]"), "stdout={stdout}");
+    assert!(stdout.contains("test_value"), "stdout={stdout}");
+    assert!(stdout.contains("test_raises"), "stdout={stdout}");
+
+    let json_out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "stderr={}", String::from_utf8_lossy(&json_out.stderr));
+    let val: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("json");
+    let aw = val.get("assertion_weakening").and_then(|v| v.as_array()).expect("assertion_weakening array");
+    assert_eq!(aw.len(), 2, "{:?}", val);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_assertion_legit_refactor_has_no_weakening_false_positive() {
+    let dir = git_repo("refactor");
+    fs::write(dir.join("src/calc.py"), "def compute(x):\n    return x + 40\n").unwrap();
+    fs::write(
+        dir.join("tests/test_calc.py"),
+        "from calc import compute\n\ndef test_calc():\n    result = compute(2)\n    assert result == 42\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("tests/test_calc.py"),
+        "from calc import compute\n\ndef test_calc():\n    value = compute(2)\n    assert value == 42\n    assert value > 0\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(!stdout.contains("[diff-assertion-weakened]"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
