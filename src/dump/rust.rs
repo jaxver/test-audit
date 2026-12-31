@@ -7,7 +7,7 @@ use super::{
     take_resolved_observers, walk_tree_nodes, AssertionSite, DumpRecord, StaticSignals, SutEntry,
 };
 use crate::rules::ToolError;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 
@@ -260,6 +260,10 @@ struct RustProdIndex {
     file_top: HashMap<String, HashMap<String, usize>>,
     /// (file_path, TypeName) -> method_name -> symbol id
     file_methods: HashMap<(String, String), HashMap<String, usize>>,
+    /// (TypeName, method_name) -> symbol ids (deterministic BTreeMap)
+    type_methods: BTreeMap<(String, String), Vec<usize>>,
+    /// (TraitName, method_name) -> symbol ids (deterministic BTreeMap)
+    trait_methods: BTreeMap<(String, String), Vec<usize>>,
     /// module path string (e.g. "foo::bar") -> file paths
     mod_to_files: HashMap<String, Vec<String>>,
     /// simple type name -> (file_path, TypeName, sym_id)
@@ -274,6 +278,8 @@ impl RustProdIndex {
             symbols: Vec::new(),
             file_top: HashMap::new(),
             file_methods: HashMap::new(),
+            type_methods: BTreeMap::new(),
+            trait_methods: BTreeMap::new(),
             mod_to_files: HashMap::new(),
             types_by_name: HashMap::new(),
             fns_by_name: HashMap::new(),
@@ -358,6 +364,10 @@ impl RustProdIndex {
                         .child_by_field_name("type")
                         .map(|t| rust_base_type_name(node_text(&t, src)))
                         .unwrap_or_default();
+                    let trait_name = child
+                        .child_by_field_name("trait")
+                        .map(|t| rust_base_type_name(node_text(&t, src)))
+                        .filter(|s| !s.is_empty());
                     if type_name.is_empty() {
                         continue;
                     }
@@ -370,13 +380,27 @@ impl RustProdIndex {
                                 continue;
                             };
                             let code = strip_rust_comments(src, item.start_byte(), item.end_byte(), comments);
-                            let sym = format!("{type_name}.{mname}");
+                            let sym = if let Some(ref tr) = trait_name {
+                                format!("{type_name}.{tr}.{mname}")
+                            } else {
+                                format!("{type_name}.{mname}")
+                            };
                             let id = self.add_symbol(path, sym, code, line_span(item));
                             self.file_methods
                                 .entry((path.to_string(), type_name.clone()))
                                 .or_default()
-                                .entry(mname)
+                                .entry(mname.clone())
                                 .or_insert(id);
+                            self.type_methods
+                                .entry((type_name.clone(), mname.clone()))
+                                .or_default()
+                                .push(id);
+                            if let Some(ref tr) = trait_name {
+                                self.trait_methods
+                                    .entry((tr.clone(), mname))
+                                    .or_default()
+                                    .push(id);
+                            }
                         }
                     }
                 }
@@ -479,10 +503,13 @@ struct RustTestRaw {
     body_node_calls: Vec<String>,
     scoped_calls: Vec<String>,
     method_calls: Vec<(String, String)>,
+    ufcs_calls: Vec<(String, String, String)>,
+    turbofish_calls: Vec<(String, String, String)>,
     struct_lits: Vec<String>,
     var_types: HashMap<String, String>,
     bindings: HashMap<String, String>,
     wildcards: Vec<String>,
+    test_has_boundary_inputs: bool,
     signals: StaticSignals,
     assertion_sites: Vec<AssertionSite>,
 }
@@ -549,6 +576,13 @@ fn collect_rust_signals(fn_node: Node, helpers_text: &[String], attrs: &[Node], 
                         | "prop_assert"
                         | "prop_assert_eq"
                         | "prop_assert_ne"
+                        | "assert_snapshot"
+                        | "assert_debug_snapshot"
+                        | "assert_json_snapshot"
+                        | "assert_yaml_snapshot"
+                        | "assert_ron_snapshot"
+                        | "assert_toml_snapshot"
+                        | "assert_display_snapshot"
                 ) {
                     assertions += 1;
                     if let Some(tt) = named_noncomment(n).into_iter().find(|c| c.kind() == "token_tree") {
@@ -667,14 +701,97 @@ struct RustCallInfo {
     free_calls: Vec<String>,
     scoped_calls: Vec<String>,
     method_calls: Vec<(String, String)>,
+    ufcs_calls: Vec<(String, String, String)>,
+    turbofish_calls: Vec<(String, String, String)>,
     struct_lits: Vec<String>,
     var_types: HashMap<String, String>,
+}
+
+fn parse_ufcs_call(node: Node, src: &str) -> Option<(String, String, String)> {
+    // `<Concrete as Trait>::method(...)`
+    let path = node.child_by_field_name("path")?;
+    let method = node.child_by_field_name("name").map(|n| node_text(&n, src).trim().to_string())?;
+    if path.kind() != "bracketed_type" {
+        return None;
+    }
+    let raw = node_text(&path, src).trim();
+    let inner = raw.strip_prefix('<')?.strip_suffix('>')?.trim();
+    let (concrete_raw, trait_raw) = inner.split_once(" as ")?;
+    let concrete = rust_base_type_name(concrete_raw);
+    let tr = rust_base_type_name(trait_raw);
+    if !concrete.is_empty() && !tr.is_empty() && !method.is_empty() {
+        Some((concrete, tr, method))
+    } else {
+        None
+    }
+}
+
+fn rust_node_has_boundary_literal(fn_node: Node, src: &str) -> bool {
+    for n in walk_tree_nodes(fn_node) {
+        match n.kind() {
+            "integer_literal" => {
+                let raw = node_text(&n, src).trim().replace('_', "");
+                let stripped = raw.trim_end_matches(|c: char| matches!(c, 'u' | 'i' | 'f' | '0'..='9' | 's' | 'z' | 'e'));
+                let _ = stripped;
+                if matches!(
+                    raw.as_str(),
+                    "0" | "0u8" | "0u16" | "0u32" | "0u64" | "0usize" | "0i8" | "0i16" | "0i32" | "0i64" | "0isize"
+                ) {
+                    return true;
+                }
+            }
+            "unary_expression" => {
+                let raw = node_text(&n, src).trim().replace(' ', "");
+                if matches!(raw.as_str(), "-1" | "-1i32" | "-1i64" | "-1isize") {
+                    return true;
+                }
+            }
+            "string_literal" | "raw_string_literal" => {
+                let raw = node_text(&n, src).trim();
+                if matches!(raw, "\"\"" | "r\"\"" | "r#\"\"#") {
+                    return true;
+                }
+            }
+            "identifier" => {
+                if node_text(&n, src).trim() == "None" {
+                    return true;
+                }
+            }
+            "scoped_identifier" => {
+                let raw = node_text(&n, src).trim();
+                if matches!(
+                    raw,
+                    "usize::MAX"
+                        | "usize::MIN"
+                        | "i32::MIN"
+                        | "i32::MAX"
+                        | "i64::MIN"
+                        | "i64::MAX"
+                        | "u32::MAX"
+                        | "u64::MAX"
+                        | "f64::NAN"
+                ) {
+                    return true;
+                }
+            }
+            "reference_expression" => {
+                let raw = node_text(&n, src).trim().replace(' ', "");
+                if raw == "&[]" {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn extract_calls_and_types(fn_node: Node, src: &str) -> RustCallInfo {
     let mut free_calls = Vec::new();
     let mut scoped_calls = Vec::new();
     let mut method_calls = Vec::new();
+    let mut ufcs_calls = Vec::new();
+    let mut turbofish_calls = Vec::new();
     let mut struct_lits = Vec::new();
     let mut var_types: HashMap<String, String> = HashMap::new();
 
@@ -698,7 +815,38 @@ fn extract_calls_and_types(fn_node: Node, src: &str) -> RustCallInfo {
                 if let Some(func) = n.child_by_field_name("function") {
                     match func.kind() {
                         "identifier" => free_calls.push(node_text(&func, src).trim().to_string()),
-                        "scoped_identifier" => scoped_calls.push(node_text(&func, src).trim().to_string()),
+                        "scoped_identifier" => {
+                            if let Some(ufcs) = parse_ufcs_call(func, src) {
+                                ufcs_calls.push(ufcs);
+                            } else {
+                                scoped_calls.push(node_text(&func, src).trim().to_string());
+                            }
+                        }
+                        "generic_function" => {
+                            let target = func
+                                .child_by_field_name("type_arguments")
+                                .and_then(|ta| named_noncomment(ta).into_iter().next())
+                                .map(|t| rust_base_type_name(node_text(&t, src)))
+                                .unwrap_or_default();
+                            if let Some(inner_fn) = func.child_by_field_name("function") {
+                                if inner_fn.kind() == "field_expression" {
+                                    let recv = inner_fn
+                                        .child_by_field_name("value")
+                                        .map(|v| node_text(&v, src).trim().to_string())
+                                        .unwrap_or_default();
+                                    let field = inner_fn
+                                        .child_by_field_name("field")
+                                        .map(|f| node_text(&f, src).trim().to_string())
+                                        .unwrap_or_default();
+                                    if !field.is_empty() && !target.is_empty() {
+                                        turbofish_calls.push((recv.clone(), field.clone(), target));
+                                    }
+                                    if !recv.is_empty() && !field.is_empty() {
+                                        method_calls.push((recv, field));
+                                    }
+                                }
+                            }
+                        }
                         "field_expression" => {
                             let recv = func
                                 .child_by_field_name("value")
@@ -731,6 +879,7 @@ fn extract_calls_and_types(fn_node: Node, src: &str) -> RustCallInfo {
                         &mut free_calls,
                         &mut scoped_calls,
                         &mut method_calls,
+                        &mut ufcs_calls,
                     );
                 }
             }
@@ -741,6 +890,8 @@ fn extract_calls_and_types(fn_node: Node, src: &str) -> RustCallInfo {
         free_calls,
         scoped_calls,
         method_calls,
+        ufcs_calls,
+        turbofish_calls,
         struct_lits,
         var_types,
     }
@@ -753,7 +904,36 @@ fn extract_calls_from_token_tree(
     free_calls: &mut Vec<String>,
     scoped_calls: &mut Vec<String>,
     method_calls: &mut Vec<(String, String)>,
+    ufcs_calls: &mut Vec<(String, String, String)>,
 ) {
+    // Also detect UFCS `<Concrete as Trait>::method(` inside macro token trees
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find('<') {
+        let open = search + rel;
+        if let Some(gt_rel) = text[open + 1..].find('>') {
+            let gt = open + 1 + gt_rel;
+            let inner = &text[open + 1..gt];
+            if let Some((concrete_raw, trait_raw)) = inner.split_once(" as ") {
+                let after = text[gt + 1..].trim_start();
+                if let Some(method_rest) = after.strip_prefix("::") {
+                    let mend = method_rest
+                        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .unwrap_or(method_rest.len());
+                    let method = &method_rest[..mend];
+                    if !method.is_empty() && method_rest[mend..].trim_start().starts_with('(') {
+                        let concrete = rust_base_type_name(concrete_raw);
+                        let tr = rust_base_type_name(trait_raw);
+                        if !concrete.is_empty() && !tr.is_empty() {
+                            ufcs_calls.push((concrete, tr, method.to_string()));
+                        }
+                    }
+                }
+            }
+            search = gt + 1;
+        } else {
+            break;
+        }
+    }
     #[derive(Clone, Debug)]
     enum Tok {
         Ident(String),
@@ -972,9 +1152,12 @@ fn collect_rust_tests_in_container(
                     free_calls,
                     scoped_calls,
                     method_calls,
+                    ufcs_calls,
+                    turbofish_calls,
                     struct_lits,
                     var_types,
                 } = extract_calls_and_types(child, src);
+                let test_has_boundary_inputs = rust_node_has_boundary_literal(child, src);
 
                 // Collect transitive helper functions in same module/file
                 let mut inlined_helpers = Vec::new();
@@ -1010,10 +1193,13 @@ fn collect_rust_tests_in_container(
                     body_node_calls: free_calls,
                     scoped_calls,
                     method_calls,
+                    ufcs_calls,
+                    turbofish_calls,
                     struct_lits,
                     var_types,
                     bindings: bindings.clone(),
                     wildcards: wildcards.clone(),
+                    test_has_boundary_inputs,
                     signals,
                     assertion_sites: Vec::new(),
                 });
@@ -1097,8 +1283,59 @@ fn resolve_rust_test(raw: &RustTestRaw, idx: &RustProdIndex) -> (Vec<SutEntry>, 
         }
     }
 
-    // 3. Method calls on typed locals
+    // 2b. UFCS calls: `<Concrete as Trait>::method(...)`
+    for (concrete, tr, method) in &raw.ufcs_calls {
+        if let Some(ids) = idx.type_methods.get(&(concrete.clone(), method.clone())) {
+            for &id in ids {
+                add(id);
+            }
+        } else if let Some(ids) = idx.trait_methods.get(&(tr.clone(), method.clone())) {
+            for &id in ids {
+                add(id);
+            }
+        }
+    }
+
+    // 2c. Turbofish calls: `s.parse::<Target>()`
+    for (_recv, method, target) in &raw.turbofish_calls {
+        if method == "parse" {
+            if let Some(ids) = idx.type_methods.get(&(target.clone(), "from_str".to_string())) {
+                for &id in ids {
+                    add(id);
+                }
+            } else if let Some(ids) = idx.trait_methods.get(&("FromStr".to_string(), "from_str".to_string())) {
+                for &id in ids {
+                    add(id);
+                }
+            }
+        }
+    }
+
+    // 3. Method calls on typed locals (plus trait conversion methods: into, try_into, parse)
     for (recv, method) in &raw.method_calls {
+        if method == "into" {
+            for key in [
+                ("From".to_string(), "from".to_string()),
+                ("Into".to_string(), "into".to_string()),
+            ] {
+                if let Some(ids) = idx.trait_methods.get(&key) {
+                    if ids.len() == 1 {
+                        add(ids[0]);
+                    }
+                }
+            }
+        } else if method == "try_into" {
+            for key in [
+                ("TryFrom".to_string(), "try_from".to_string()),
+                ("TryInto".to_string(), "try_into".to_string()),
+            ] {
+                if let Some(ids) = idx.trait_methods.get(&key) {
+                    if ids.len() == 1 {
+                        add(ids[0]);
+                    }
+                }
+            }
+        }
         let clean_recv = recv.trim_start_matches('&').trim_start_matches("mut ").trim();
         let Some(ty) = raw.var_types.get(clean_recv) else {
             continue;
@@ -1123,7 +1360,19 @@ fn resolve_rust_test(raw: &RustTestRaw, idx: &RustProdIndex) -> (Vec<SutEntry>, 
                 let (ref tfile, ref tname, _) = entries[0];
                 if let Some(mid) = idx.resolve_method_in_file(tfile, tname, method) {
                     add(mid);
+                    continue;
                 }
+            }
+        }
+        if let Some(ids) = idx.type_methods.get(&(ty.clone(), method.clone())) {
+            if ids.len() == 1 {
+                add(ids[0]);
+                continue;
+            }
+        }
+        if let Some(ids) = idx.trait_methods.get(&(ty.clone(), method.clone())) {
+            for &id in ids {
+                add(id);
             }
         }
     }
@@ -1315,7 +1564,7 @@ pub(super) fn collect_records_filtered(
         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, &raw.file_path);
         let (sut_file_path, sut_line_span) =
             sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
-        let taint_signals = compute_taint_signals(
+        let mut taint_signals = compute_taint_signals(
             "rust",
             &raw.normalized,
             &raw.inlined_helpers,
@@ -1324,6 +1573,7 @@ pub(super) fn collect_records_filtered(
             sut_file_path.as_deref(),
             &raw.signals,
         );
+        taint_signals.test_has_boundary_inputs |= raw.test_has_boundary_inputs;
         records.push(DumpRecord {
             schema_version: 2,
             extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
@@ -1386,7 +1636,7 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         let resolved_sut_callees: Vec<SutEntry> = Vec::new();
         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, &raw.file_path);
         let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &HashMap::new(), &module_id, module_resolved);
-        let taint_signals = compute_taint_signals(
+        let mut taint_signals = compute_taint_signals(
             "rust",
             &raw.normalized,
             &raw.inlined_helpers,
@@ -1395,6 +1645,7 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
             sut_file_path.as_deref(),
             &raw.signals,
         );
+        taint_signals.test_has_boundary_inputs |= raw.test_has_boundary_inputs;
         records.push(DumpRecord {
             schema_version: 2,
             extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
@@ -1421,4 +1672,200 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         });
     }
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    struct TestTempDir(std::path::PathBuf);
+    impl TestTempDir {
+        fn new() -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "ta_rs_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn trait_impl_indexing_and_ufcs_resolution() {
+        let dir = TestTempDir::new();
+        let lib = dir.path().join("src/lib.rs");
+        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        fs::write(
+            &lib,
+            r#"
+pub trait Runner { fn execute(&self) -> i32; }
+pub struct RealRunner;
+impl Runner for RealRunner {
+    fn execute(&self) -> i32 { 7 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runs_ufcs() {
+        assert_eq!(<RealRunner as Runner>::execute(&RealRunner), 7);
+    }
+}
+"#,
+        )
+        .unwrap();
+        let files = vec!["src/lib.rs".to_string()];
+        let recs = collect_records(dir.path(), "r", &files).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            recs[0].resolved_sut.iter().any(|s| s.symbol == "RealRunner.Runner.execute"),
+            "resolved_sut={:?}",
+            recs[0].resolved_sut
+        );
+    }
+
+    #[test]
+    fn trait_impl_from_str_parse_turbofish_resolution() {
+        let dir = TestTempDir::new();
+        let lib = dir.path().join("src/lib.rs");
+        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        fs::write(
+            &lib,
+            r#"
+use std::str::FromStr;
+pub struct Port(u16);
+impl FromStr for Port {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> { Ok(Port(80)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_port() {
+        let p = "80".parse::<Port>().unwrap();
+        assert_eq!(p.0, 80);
+    }
+}
+"#,
+        )
+        .unwrap();
+        let files = vec!["src/lib.rs".to_string()];
+        let recs = collect_records(dir.path(), "r", &files).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            recs[0].resolved_sut.iter().any(|s| s.symbol == "Port.FromStr.from_str"),
+            "resolved_sut={:?}",
+            recs[0].resolved_sut
+        );
+    }
+
+    #[test]
+    fn trait_impl_from_into_and_try_from_resolution() {
+        let dir = TestTempDir::new();
+        let lib = dir.path().join("src/lib.rs");
+        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        fs::write(
+            &lib,
+            r#"
+pub struct Wrapper(i32);
+impl From<i32> for Wrapper {
+    fn from(v: i32) -> Self { Wrapper(v) }
+}
+impl TryFrom<String> for Wrapper {
+    type Error = ();
+    fn try_from(s: String) -> Result<Self, ()> { Ok(Wrapper(1)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn converts() {
+        let w: Wrapper = 42.into();
+        let w2: Result<Wrapper, ()> = String::from("1").try_into();
+        assert!(w2.is_ok());
+        assert_eq!(w.0, 42);
+    }
+}
+"#,
+        )
+        .unwrap();
+        let files = vec!["src/lib.rs".to_string()];
+        let recs = collect_records(dir.path(), "r", &files).unwrap();
+        assert_eq!(recs.len(), 1);
+        let syms: Vec<&str> = recs[0].resolved_sut.iter().map(|s| s.symbol.as_str()).collect();
+        assert!(syms.contains(&"Wrapper.From.from"), "syms={syms:?}");
+        assert!(syms.contains(&"Wrapper.TryFrom.try_from"), "syms={syms:?}");
+    }
+
+    #[test]
+    fn insta_snapshot_macros_count_as_assertions() {
+        let src = r#"
+#[test]
+fn test_all_snaps() {
+    insta::assert_snapshot!(a);
+    assert_debug_snapshot!(b);
+    assert_json_snapshot!(c);
+    assert_yaml_snapshot!(d);
+    assert_ron_snapshot!(e);
+    assert_toml_snapshot!(f);
+    assert_display_snapshot!(g);
+}
+"#;
+        let recs = extract_records_from_str("src/lib.rs", src, "r");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].static_signals.assertions, 7);
+    }
+
+    #[test]
+    fn rust_proptest_macros_count_as_assertions() {
+        let src = r#"
+#[test]
+fn test_prop_macros() {
+    prop_assert_eq!(1 + 1, 2);
+    prop_assert_ne!(1 + 1, 3);
+}
+"#;
+        let recs = extract_records_from_str("src/lib.rs", src, "r");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].static_signals.assertions, 2);
+    }
+
+    #[test]
+    fn rust_boundary_literals_detected_and_non_boundary_clean() {
+        let b1 = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { f(0); }", "r");
+        assert!(b1[0].taint_signals.test_has_boundary_inputs);
+        let b2 = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { f(-1); }", "r");
+        assert!(b2[0].taint_signals.test_has_boundary_inputs);
+        let b3 = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { f(\"\"); }", "r");
+        assert!(b3[0].taint_signals.test_has_boundary_inputs);
+        let b4 = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { f(None); }", "r");
+        assert!(b4[0].taint_signals.test_has_boundary_inputs);
+        let b5 = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { f(usize::MAX); }", "r");
+        assert!(b5[0].taint_signals.test_has_boundary_inputs);
+        let b6 = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { f(i32::MIN); }", "r");
+        assert!(b6[0].taint_signals.test_has_boundary_inputs);
+        let b7 = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { f(&[]); }", "r");
+        assert!(b7[0].taint_signals.test_has_boundary_inputs);
+
+        let clean = extract_records_from_str("src/lib.rs", "#[test]\nfn t() { assert_eq!(f(42), 84); }", "r");
+        assert!(!clean[0].taint_signals.test_has_boundary_inputs);
+    }
 }

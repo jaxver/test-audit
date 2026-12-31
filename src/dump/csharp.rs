@@ -8,7 +8,7 @@ use super::{
 };
 use super::python::is_non_production_cs;
 use crate::rules::ToolError;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use tree_sitter::Node;
@@ -305,7 +305,7 @@ fn cs_test_signal_counts(method: Node, src: &str) -> (usize, usize, usize, bool)
                     if matches!(member.as_str(), "Setup" | "SetupSequence" | "SetupGet" | "SetupSet") {
                         setups += 1;
                     }
-                    if matches!(member.as_str(), "Verify" | "VerifyAll" | "VerifyNoOtherCalls" | "VerifySet" | "VerifyGet") {
+                    if matches!(member.as_str(), "Verify" | "VerifyAll" | "VerifyNoOtherCalls" | "VerifySet" | "VerifyGet" | "Received") {
                         verifies += 1;
                     }
                     if recv == "Mock" && member == "Of" { setups += 1; }
@@ -450,14 +450,39 @@ fn extract_cs_member_reads(method: Node, src: &str) -> Vec<CsCall> {
     out
 }
 
-fn cs_initializer_new_type(init: Option<Node>, src: &str) -> Option<String> {
+fn cs_initializer_new_type(init: Option<Node>, src: &str, declared: Option<&str>) -> Option<String> {
     let n = init?;
     match n.kind() {
         "object_creation_expression" => n.child_by_field_name("type").map(|t| cs_base_type_name(node_text(&t, src))),
+        "implicit_object_creation_expression" => declared
+            .filter(|d| !d.is_empty() && *d != "var")
+            .map(str::to_string),
         "arrow_expression_clause" => {
             for c in named_noncomment(n) {
                 if c.kind() == "object_creation_expression" {
                     return c.child_by_field_name("type").map(|t| cs_base_type_name(node_text(&t, src)));
+                }
+                if c.kind() == "implicit_object_creation_expression" {
+                    return declared
+                        .filter(|d| !d.is_empty() && *d != "var")
+                        .map(str::to_string);
+                }
+            }
+            None
+        }
+        "block" => {
+            for d in walk_tree_nodes(n) {
+                if d.kind() == "return_statement" {
+                    for rc in named_noncomment(d) {
+                        if rc.kind() == "object_creation_expression" {
+                            return rc.child_by_field_name("type").map(|t| cs_base_type_name(node_text(&t, src)));
+                        }
+                        if rc.kind() == "implicit_object_creation_expression" {
+                            return declared
+                                .filter(|x| !x.is_empty() && *x != "var")
+                                .map(str::to_string);
+                        }
+                    }
                 }
             }
             None
@@ -466,6 +491,11 @@ fn cs_initializer_new_type(init: Option<Node>, src: &str) -> Option<String> {
             for c in named_noncomment(n) {
                 if c.kind() == "object_creation_expression" {
                     return c.child_by_field_name("type").map(|t| cs_base_type_name(node_text(&t, src)));
+                }
+                if c.kind() == "implicit_object_creation_expression" {
+                    return declared
+                        .filter(|d| !d.is_empty() && *d != "var")
+                        .map(str::to_string);
                 }
             }
             None
@@ -485,16 +515,26 @@ fn cs_lvalue_name(left: Node, src: &str) -> Option<String> {
     }
 }
 
-fn cs_scan_assignments(node: Node, src: &str, env: &mut HashMap<String, CsTypeHint>) {
+fn cs_scan_assignments(
+    node: Node,
+    src: &str,
+    env: &mut BTreeMap<String, CsTypeHint>,
+    factory_returns: &BTreeMap<String, String>,
+) {
     for n in walk_tree_nodes(node) {
         if n.kind() == "assignment_expression" {
             let left = n.child_by_field_name("left");
             let right = n.child_by_field_name("right");
             if let (Some(l), Some(r)) = (left, right) {
                 if let Some(name) = cs_lvalue_name(l, src) {
+                    let declared = env.get(&name).and_then(|h| h.declared.clone());
                     let new_ty = match r.kind() {
                         "object_creation_expression" => r.child_by_field_name("type").map(|t| cs_base_type_name(node_text(&t, src))),
-                        "implicit_object_creation_expression" => None,
+                        "implicit_object_creation_expression" => declared.filter(|d| !d.is_empty() && d != "var"),
+                        "invocation_expression" => r.child_by_field_name("function").and_then(|fn_n| {
+                            let (_, fm) = cs_call_member(&fn_n, src);
+                            factory_returns.get(&fm).cloned()
+                        }),
                         _ => None,
                     };
                     if let Some(ty) = new_ty {
@@ -507,13 +547,188 @@ fn cs_scan_assignments(node: Node, src: &str, env: &mut HashMap<String, CsTypeHi
     }
 }
 
+fn cs_count_data_rows(node: Node, src: &str) -> usize {
+    let mut rows = 0usize;
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "yield_statement" => {
+                rows += 1;
+                continue;
+            }
+            "array_creation_expression" | "implicit_array_creation_expression" => {
+                let txt = node_text(&n, src);
+                let is_nested = n.parent().is_some_and(|p| p.kind() == "initializer_expression");
+                if is_nested || txt.contains("new object[]") || txt.contains("new[]") {
+                    rows += 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        let mut cur = n.walk();
+        for c in n.children(&mut cur) {
+            stack.push(c);
+        }
+    }
+    rows
+}
+
+fn cs_index_data_sources(root: Node, src: &str) -> BTreeMap<String, usize> {
+    let mut map: BTreeMap<String, usize> = BTreeMap::new();
+    for n in walk_tree_nodes(root) {
+        match n.kind() {
+            "property_declaration" | "method_declaration" | "field_declaration" => {
+                let name = if n.kind() == "field_declaration" {
+                    walk_tree_nodes(n)
+                        .into_iter()
+                        .find(|c| c.kind() == "variable_declarator")
+                        .and_then(|d| d.child_by_field_name("name"))
+                        .map(|id| node_text(&id, src).to_string())
+                } else {
+                    n.child_by_field_name("name").map(|id| node_text(&id, src).to_string())
+                };
+                if let Some(nm) = name {
+                    let count = cs_count_data_rows(n, src);
+                    if count > 0 {
+                        map.entry(nm).and_modify(|v| *v = (*v).max(count)).or_insert(count);
+                    }
+                }
+            }
+            "class_declaration" => {
+                if let Some(name) = n.child_by_field_name("name").map(|id| node_text(&id, src).to_string()) {
+                    let txt = node_text(&n, src);
+                    if txt.contains("IEnumerable") || txt.contains("TheoryData") {
+                        let count = cs_count_data_rows(n, src);
+                        if count > 0 {
+                            map.entry(name).and_modify(|v| *v = (*v).max(count)).or_insert(count);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn cs_extract_attr_data_name(attr_txt: &str) -> Option<String> {
+    // Handle `nameof(Prop)` or `"Prop"` or `typeof(Cls)`
+    if let Some(pos) = attr_txt.find("nameof(") {
+        let rest = &attr_txt[pos + "nameof(".len()..];
+        let end = rest.find(')')?;
+        let name = rest[..end].trim().rsplit('.').next()?.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    if let Some(pos) = attr_txt.find("typeof(") {
+        let rest = &attr_txt[pos + "typeof(".len()..];
+        let end = rest.find(')')?;
+        let name = rest[..end].trim().rsplit('.').next()?.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    if let Some(q1) = attr_txt.find('"') {
+        let rest = &attr_txt[q1 + 1..];
+        let q2 = rest.find('"')?;
+        let name = rest[..q2].trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn cs_count_param_cases(method: Node, src: &str, data_sources: &BTreeMap<String, usize>) -> usize {
+    let mut total = 0usize;
+    let mut cur = method.walk();
+    for child in method.children(&mut cur) {
+        if child.kind() != "attribute_list" {
+            continue;
+        }
+        let mut acur = child.walk();
+        for attr in child.named_children(&mut acur) {
+            if attr.kind() != "attribute" {
+                continue;
+            }
+            let full_txt = node_text(&attr, src);
+            let name = attr
+                .child_by_field_name("name")
+                .map(|n| node_text(&n, src).trim().rsplit('.').next().unwrap_or("").trim())
+                .unwrap_or("");
+            let base = name.strip_suffix("Attribute").unwrap_or(name);
+            match base {
+                "InlineData" | "TestCase" => total += 1,
+                "MemberData" | "ClassData" => {
+                    if let Some(target) = cs_extract_attr_data_name(full_txt) {
+                        total += data_sources.get(&target).copied().unwrap_or(1);
+                    } else {
+                        total += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+fn cs_node_has_boundary_literal(method: Node, src: &str) -> bool {
+    for n in walk_tree_nodes(method) {
+        match n.kind() {
+            "integer_literal" => {
+                let raw = node_text(&n, src).trim().replace('_', "");
+                let stripped = raw.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'm' | 'M'));
+                if matches!(stripped, "0" | "1") {
+                    return true;
+                }
+            }
+            "prefix_unary_expression" | "unary_expression" => {
+                let raw = node_text(&n, src).trim().replace(' ', "");
+                if matches!(raw.as_str(), "-1" | "-1L" | "-1m" | "-1.0" | "-1f" | "-1d") {
+                    return true;
+                }
+            }
+            "string_literal" | "verbatim_string_literal" => {
+                let raw = node_text(&n, src).trim();
+                if matches!(raw, "\"\"" | "@\"\"") {
+                    return true;
+                }
+            }
+            "null_literal" => return true,
+            "member_access_expression" => {
+                let raw = node_text(&n, src).trim();
+                if matches!(
+                    raw,
+                    "string.Empty"
+                        | "String.Empty"
+                        | "int.MaxValue"
+                        | "int.MinValue"
+                        | "Int32.MaxValue"
+                        | "Int32.MinValue"
+                        | "double.NaN"
+                        | "Double.NaN"
+                        | "decimal.Zero"
+                        | "Decimal.Zero"
+                ) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 struct CsHelperInfo {
     code: String,
     calls: Vec<String>,
     candidate: bool,
     call_sites: Vec<CsCall>,
     member_reads: Vec<CsCall>,
-    local_env: HashMap<String, CsTypeHint>,
+    local_env: BTreeMap<String, CsTypeHint>,
     assertions: usize,
     mock_setups: usize,
     mock_verifies: usize,
@@ -530,13 +745,15 @@ struct CsTestRaw {
     normalized: String,
     inlined_helpers: Vec<String>,
     helper_line_spans: Vec<[usize; 2]>,
-    local_env: HashMap<String, CsTypeHint>,
+    local_env: BTreeMap<String, CsTypeHint>,
     calls: Vec<CsCall>,
     member_reads: Vec<CsCall>,
     assertions: usize,
     mock_setups: usize,
     mock_verifies: usize,
     cannot_fail: bool,
+    param_case_count: usize,
+    test_has_boundary_inputs: bool,
     assertion_sites: Vec<AssertionSite>,
 }
 
@@ -701,19 +918,16 @@ fn finish_cs_type_body<'a, 't>(
     assert_root: Node<'t>,
     assert_helpers: &HashMap<String, Node<'t>>,
 ) {
-    let mut class_env: HashMap<String, CsTypeHint> = HashMap::new();
+    let mut class_env: BTreeMap<String, CsTypeHint> = BTreeMap::new();
     let mut methods: Vec<Node> = Vec::new();
+    let mut ctors: Vec<Node> = Vec::new();
     for child in named_noncomment(body) {
         match child.kind() {
             "method_declaration" => {
                 methods.push(child);
-                let attrs = cs_attr_names(child, src);
-                if attrs.iter().any(|a| a == "SetUp" || a == "OneTimeSetUp" || a == "TestInitialize") {
-                    cs_scan_assignments(child, src, &mut class_env);
-                }
             }
             "constructor_declaration" => {
-                cs_scan_assignments(child, src, &mut class_env);
+                ctors.push(child);
             }
             "field_declaration" => {
                 let mods: HashSet<&str> = named_noncomment(child)
@@ -732,7 +946,7 @@ fn finish_cs_type_body<'a, 't>(
                                     let mut init_node = None;
                                     let nc = named_noncomment(d);
                                     if nc.len() >= 2 { init_node = Some(nc[nc.len() - 1]); }
-                                    let inferred = cs_initializer_new_type(init_node, src);
+                                    let inferred = cs_initializer_new_type(init_node, src, declared.as_deref());
                                     let e = class_env.entry(nm.clone()).or_default();
                                     if let Some(dec) = declared.clone() { if !dec.is_empty() && dec != "var" { e.declared = Some(dec); } }
                                     if let Some(inf) = inferred { e.inferred = Some(inf); }
@@ -760,7 +974,7 @@ fn finish_cs_type_body<'a, 't>(
                     let pid = index.add_symbol(path, format!("{}.{}", display, pn.clone()), pcode, cs_line_span(child));
                     index.decls[decl_id].property_ids.entry(pn.clone()).or_insert(pid);
                     let value = child.child_by_field_name("value");
-                    let inferred = cs_initializer_new_type(value, src);
+                    let inferred = cs_initializer_new_type(value, src, declared.as_deref());
                     let e = class_env.entry(pn).or_default();
                     if let Some(dec) = declared { if !dec.is_empty() && dec != "var" { e.declared = Some(dec); } }
                     if let Some(inf) = inferred { e.inferred = Some(inf); }
@@ -772,14 +986,53 @@ fn finish_cs_type_body<'a, 't>(
             _ => {}
         }
     }
+    let data_sources = cs_index_data_sources(assert_root, src);
     // helper methods map
-    let mut helpers: HashMap<String, CsHelperInfo> = HashMap::new();
+    let mut helpers: BTreeMap<String, CsHelperInfo> = BTreeMap::new();
     let method_infos: Vec<(Node, String, Vec<String>, bool)> = methods.iter().map(|m| {
         let mname = m.child_by_field_name("name").map(|n| node_text(&n, src).to_string()).unwrap_or_default();
         let attrs = cs_attr_names(*m, src);
         let is_test = is_test_attr(&attrs);
         (m.clone(), mname, attrs, is_test)
     }).collect();
+
+    // Infer return types of test-class factory helpers (Create*/Build* and any helper returning `new Concrete(...)`)
+    // BEFORE scanning constructors / [SetUp] / InitializeAsync so `_sut = CreateSut()` resolves to Concrete.
+    let mut factory_returns: BTreeMap<String, String> = BTreeMap::new();
+    for (m, mname, _attrs, is_test) in &method_infos {
+        if *is_test || mname.is_empty() {
+            continue;
+        }
+        let declared_ret = m
+            .child_by_field_name("type")
+            .or_else(|| m.child_by_field_name("returns"))
+            .map(|rt| cs_base_type_name(node_text(&rt, src)))
+            .filter(|rty| {
+                !rty.is_empty()
+                    && !matches!(rty.as_str(), "void" | "Task" | "ValueTask" | "string" | "int" | "bool" | "var")
+            });
+        // Prefer concrete `new ConcreteType(...)` inside the body over an interface return type
+        if let Some(inf) = cs_initializer_new_type(m.child_by_field_name("body"), src, declared_ret.as_deref()) {
+            factory_returns.insert(mname.clone(), inf);
+        } else if let Some(rty) = declared_ret {
+            factory_returns.insert(mname.clone(), rty);
+        }
+    }
+
+    // Scan constructors, [SetUp]/[OneTimeSetUp]/[TestInitialize], and InitializeAsync for concrete field bindings
+    for c in ctors {
+        cs_scan_assignments(c, src, &mut class_env, &factory_returns);
+    }
+    for (m, mname, attrs, is_test) in &method_infos {
+        if *is_test {
+            continue;
+        }
+        if mname == "InitializeAsync"
+            || attrs.iter().any(|a| a == "SetUp" || a == "OneTimeSetUp" || a == "TestInitialize")
+        {
+            cs_scan_assignments(*m, src, &mut class_env, &factory_returns);
+        }
+    }
     for (m, mname, attrs, is_test) in &method_infos {
         if *is_test || mname.is_empty() { continue; }
         if attrs.iter().any(|a| a == "SetUp" || a == "OneTimeSetUp" || a == "TestInitialize") { continue; }
@@ -826,8 +1079,8 @@ fn finish_cs_type_body<'a, 't>(
             || has_assert_call;
         let call_sites = extract_cs_calls(*m, src);
         let member_reads = extract_cs_member_reads(*m, src);
-        let mut h_env: HashMap<String, CsTypeHint> = HashMap::new();
-        cs_scan_assignments(*m, src, &mut h_env);
+        let mut h_env: BTreeMap<String, CsTypeHint> = BTreeMap::new();
+        cs_scan_assignments(*m, src, &mut h_env, &factory_returns);
         let hspan = [m.start_position().row + 1, m.end_position().row + 1];
         helpers.insert(
             mname.clone(),
@@ -868,25 +1121,6 @@ fn finish_cs_type_body<'a, 't>(
         }
     }
 
-    // Infer return types of test-class factory helpers like `private FooService CreateSut() => new FooService(...)`
-    let mut factory_returns: HashMap<String, String> = HashMap::new();
-    for (m, mname, _attrs, is_test) in &method_infos {
-        if *is_test || mname.is_empty() {
-            continue;
-        }
-        if let Some(rt) = m.child_by_field_name("type").or_else(|| m.child_by_field_name("returns")) {
-            let rty = cs_base_type_name(node_text(&rt, src));
-            if !rty.is_empty() && !matches!(rty.as_str(), "void" | "Task" | "ValueTask" | "string" | "int" | "bool" | "var") {
-                factory_returns.insert(mname.clone(), rty);
-            }
-        }
-        if !factory_returns.contains_key(mname) {
-            if let Some(inf) = cs_initializer_new_type(m.child_by_field_name("body"), src) {
-                factory_returns.insert(mname.clone(), inf);
-            }
-        }
-    }
-
     for (m, mname, _attrs, is_test) in method_infos {
         if mname.is_empty() { continue; }
         let code = strip_cs_comments(src, m.start_byte(), m.end_byte(), comment_ranges);
@@ -906,7 +1140,7 @@ fn finish_cs_type_body<'a, 't>(
                                 if let Some(nm) = d.child_by_field_name("name").map(|x| node_text(&x, src).to_string()) {
                                     let nc = named_noncomment(d);
                                     let init = if nc.len() >= 2 { Some(nc[nc.len() - 1]) } else { None };
-                                    let mut inferred = cs_initializer_new_type(init, src);
+                                    let mut inferred = cs_initializer_new_type(init, src, declared.as_deref());
                                     if inferred.is_none() {
                                         if let Some(init_n) = init {
                                             if init_n.kind() == "invocation_expression" {
@@ -927,7 +1161,9 @@ fn finish_cs_type_body<'a, 't>(
                 }
             }
         }
-        cs_scan_assignments(m, src, &mut local_env);
+        cs_scan_assignments(m, src, &mut local_env, &factory_returns);
+        let param_case_count = cs_count_param_cases(m, src, &data_sources);
+        let test_has_boundary_inputs = cs_node_has_boundary_literal(m, src);
         let calls = extract_cs_calls(m, src);
         let member_reads = extract_cs_member_reads(m, src);
         // helpers transitive
@@ -992,6 +1228,8 @@ fn finish_cs_type_body<'a, 't>(
             mock_setups: setups,
             mock_verifies: verifies,
             cannot_fail,
+            param_case_count,
+            test_has_boundary_inputs,
             assertion_sites: super::extract_assertion_sites_in_tree(
                 "csharp",
                 path,
@@ -1038,22 +1276,50 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
                         if name == "__simple__" { continue; }
                         let mut resolved = false;
                         if let Some(h) = env.get(name) {
-                            for ty in [h.declared.clone(), h.inferred.clone()].into_iter().flatten() {
+                            // Prefer concrete inferred type over interface declared type
+                            let ordered_types: Vec<String> = [h.inferred.clone(), h.declared.clone()]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                            for ty in ordered_types {
                                 let syms = index.methods_for_type(&ty, &raw.namespace, &raw.usings, member);
                                 if !syms.is_empty() {
                                     add_ids(syms, &mut member_ids);
                                     resolved = true;
+                                    break;
                                 }
                             }
                         }
                         if !resolved {
-                            // maybe property chain: var.prop.method
+                            // maybe property chain: var.prop.method (including ICommand Execute/ExecuteAsync slicing)
                             if let Some((base, prop)) = name.split_once('.') {
                                 if let Some(h) = env.get(base) {
-                                    for ty in [h.declared.clone(), h.inferred.clone()].into_iter().flatten() {
-                                        if let Some(pt) = index.property_type(&ty, &raw.namespace, &raw.usings, prop) {
-                                            let syms = index.methods_for_type(&pt, &raw.namespace, &raw.usings, member);
-                                            if !syms.is_empty() { add_ids(syms, &mut member_ids); resolved = true; }
+                                    let ordered_types: Vec<String> = [h.inferred.clone(), h.declared.clone()]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect();
+                                    for ty in ordered_types {
+                                        if matches!(member.as_str(), "Execute" | "ExecuteAsync") {
+                                            if let Some(stem) = prop.strip_suffix("Command") {
+                                                for handler in [
+                                                    stem.to_string(),
+                                                    format!("{stem}Async"),
+                                                    format!("On{stem}"),
+                                                    format!("On{stem}Async"),
+                                                ] {
+                                                    let syms = index.methods_for_type(&ty, &raw.namespace, &raw.usings, &handler);
+                                                    if !syms.is_empty() {
+                                                        add_ids(syms, &mut member_ids);
+                                                        resolved = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !resolved {
+                                            if let Some(pt) = index.property_type(&ty, &raw.namespace, &raw.usings, prop) {
+                                                let syms = index.methods_for_type(&pt, &raw.namespace, &raw.usings, member);
+                                                if !syms.is_empty() { add_ids(syms, &mut member_ids); resolved = true; }
+                                            }
                                         }
                                     }
                                 }
@@ -1069,9 +1335,46 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
                         let simple = txt.strip_prefix("this.").unwrap_or(txt);
                         if !simple.contains('.') {
                             if let Some(h) = env.get(simple) {
-                                for ty in [h.declared.clone(), h.inferred.clone()].into_iter().flatten() {
+                                let ordered_types: Vec<String> = [h.inferred.clone(), h.declared.clone()]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                                for ty in ordered_types {
                                     let syms = index.methods_for_type(&ty, &raw.namespace, &raw.usings, member);
-                                    add_ids(syms, &mut member_ids);
+                                    if !syms.is_empty() {
+                                        add_ids(syms, &mut member_ids);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if let Some((base, prop)) = simple.split_once('.') {
+                            if let Some(h) = env.get(base) {
+                                let ordered_types: Vec<String> = [h.inferred.clone(), h.declared.clone()]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                                for ty in ordered_types {
+                                    if matches!(member.as_str(), "Execute" | "ExecuteAsync") {
+                                        if let Some(stem) = prop.strip_suffix("Command") {
+                                            for handler in [
+                                                stem.to_string(),
+                                                format!("{stem}Async"),
+                                                format!("On{stem}"),
+                                                format!("On{stem}Async"),
+                                            ] {
+                                                let syms = index.methods_for_type(&ty, &raw.namespace, &raw.usings, &handler);
+                                                if !syms.is_empty() {
+                                                    add_ids(syms, &mut member_ids);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(pt) = index.property_type(&ty, &raw.namespace, &raw.usings, prop) {
+                                        let syms = index.methods_for_type(&pt, &raw.namespace, &raw.usings, member);
+                                        if !syms.is_empty() {
+                                            add_ids(syms, &mut member_ids);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1322,7 +1625,7 @@ pub(super) fn collect_records_filtered(
             cannot_fail: raw.cannot_fail,
             rules: Vec::new(),
         };
-        let taint_signals = compute_taint_signals(
+        let mut taint_signals = compute_taint_signals(
             "csharp",
             &raw.normalized,
             &raw.inlined_helpers,
@@ -1331,6 +1634,8 @@ pub(super) fn collect_records_filtered(
             sut_file_path.as_deref(),
             &static_signals,
         );
+        taint_signals.param_case_count = raw.param_case_count;
+        taint_signals.test_has_boundary_inputs |= raw.test_has_boundary_inputs;
         records.push(DumpRecord {
             schema_version: 2,
             extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
@@ -1394,7 +1699,7 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
             cannot_fail: raw.cannot_fail,
             rules: Vec::new(),
         };
-        let taint_signals = compute_taint_signals(
+        let mut taint_signals = compute_taint_signals(
             "csharp",
             &raw.normalized,
             &raw.inlined_helpers,
@@ -1403,6 +1708,8 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
             sut_file_path.as_deref(),
             &static_signals,
         );
+        taint_signals.param_case_count = raw.param_case_count;
+        taint_signals.test_has_boundary_inputs |= raw.test_has_boundary_inputs;
         records.push(DumpRecord {
             schema_version: 2,
             extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
@@ -1429,4 +1736,215 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         });
     }
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    struct TestTempDir(std::path::PathBuf);
+    impl TestTempDir {
+        fn new() -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "ta_cs_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn param_case_count_inline_data_and_boundary_inputs() {
+        let src = r#"
+public class MathTests {
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(42)]
+    public void Computes(int x) {
+        Assert.Equal(x, x);
+    }
+}
+"#;
+        let recs = extract_records_from_str("Tests/MathTests.cs", src, "r");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].taint_signals.param_case_count, 3);
+        assert!(recs[0].taint_signals.test_has_boundary_inputs);
+    }
+
+    #[test]
+    fn param_case_count_member_data_yield_rows() {
+        let src = r#"
+public class MemberDataTests {
+    public static IEnumerable<object[]> Cases() {
+        yield return new object[] { 10, 20 };
+        yield return new object[] { 30, 40 };
+        yield return new object[] { 50, 60 };
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void HandlesCases(int a, int b) {
+        Assert.Equal(a + b, b + a);
+    }
+}
+"#;
+        let recs = extract_records_from_str("Tests/MemberDataTests.cs", src, "r");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].taint_signals.param_case_count, 3);
+    }
+
+    #[test]
+    fn param_case_count_class_data_and_boundary_constants() {
+        let src = r#"
+public class BadInputs : IEnumerable<object[]> {
+    public IEnumerator<object[]> GetEnumerator() {
+        yield return new object[] { string.Empty };
+        yield return new object[] { int.MaxValue };
+    }
+}
+public class ClassDataTests {
+    [Theory]
+    [ClassData(typeof(BadInputs))]
+    public void Rejects(object v) {
+        Assert.NotNull(v);
+    }
+}
+"#;
+        let recs = extract_records_from_str("Tests/ClassDataTests.cs", src, "r");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].taint_signals.param_case_count, 2);
+    }
+
+    #[test]
+    fn di_field_binding_target_typed_new_and_factory_helper() {
+        let dir = TestTempDir::new();
+        let prod = dir.path().join("src/OrderService.cs");
+        let test = dir.path().join("tests/OrderServiceTests.cs");
+        fs::create_dir_all(prod.parent().unwrap()).unwrap();
+        fs::create_dir_all(test.parent().unwrap()).unwrap();
+        fs::write(
+            &prod,
+            r#"
+namespace App {
+    public interface IOrderService { int Total(); }
+    public class OrderService : IOrderService {
+        public int Total() => 42;
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &test,
+            r#"
+using App;
+namespace App.Tests {
+    public class OrderServiceTests {
+        private readonly IOrderService _sut;
+        private readonly OrderService _direct = new();
+        public OrderServiceTests() {
+            _sut = CreateSut();
+        }
+        private IOrderService CreateSut() => new OrderService();
+
+        [Fact]
+        public void Totals() {
+            _sut.Total().Should().Be(42);
+            _direct.Total().Should().Be(42);
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let files = vec!["src/OrderService.cs".to_string(), "tests/OrderServiceTests.cs".to_string()];
+        let recs = collect_records(dir.path(), "r", &files).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            recs[0].resolved_sut.iter().any(|s| s.symbol == "OrderService.Total"),
+            "resolved_sut={:?}",
+            recs[0].resolved_sut
+        );
+    }
+
+    #[test]
+    fn icommand_execute_slices_to_backing_handler_on_viewmodel() {
+        let dir = TestTempDir::new();
+        let prod = dir.path().join("src/SetupViewModel.cs");
+        let test = dir.path().join("tests/SetupViewModelTests.cs");
+        fs::create_dir_all(prod.parent().unwrap()).unwrap();
+        fs::create_dir_all(test.parent().unwrap()).unwrap();
+        fs::write(
+            &prod,
+            r#"
+namespace App {
+    public class SetupViewModel {
+        public ICommand AddSetupVersionCommand { get; }
+        public void AddSetupVersion() { }
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &test,
+            r#"
+using App;
+namespace App.Tests {
+    public class SetupViewModelTests {
+        private SetupViewModel _vm;
+        public async Task InitializeAsync() {
+            _vm = new SetupViewModel();
+        }
+        [Fact]
+        public void AddsVersion() {
+            _vm.AddSetupVersionCommand.Execute(null);
+            Assert.True(true);
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let files = vec!["src/SetupViewModel.cs".to_string(), "tests/SetupViewModelTests.cs".to_string()];
+        let recs = collect_records(dir.path(), "r", &files).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            recs[0].resolved_sut.iter().any(|s| s.symbol == "SetupViewModel.AddSetupVersion"),
+            "resolved_sut={:?}",
+            recs[0].resolved_sut
+        );
+        assert!(recs[0].taint_signals.test_has_boundary_inputs);
+    }
+
+    #[test]
+    fn nsubstitute_received_counts_as_mock_verify() {
+        let src = r#"
+public class SubTests {
+    [Fact]
+    public void Saves() {
+        _repo.Received(1).Save(Arg.Is<Order>(o => o.Total == 42));
+    }
+}
+"#;
+        let recs = extract_records_from_str("Tests/SubTests.cs", src, "r");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].static_signals.mock_verifies, 1);
+        assert_eq!(recs[0].taint_signals.mock_verify_predicate_count, 1);
+    }
 }

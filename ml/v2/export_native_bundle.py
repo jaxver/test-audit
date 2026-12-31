@@ -57,8 +57,8 @@ def main():
     meta = json.loads((bdir / "meta.json").read_text())
     cal = json.loads((bdir / "calibration.json").read_text())
     feature_names = list(meta.get("feature_names") or [])
-    if len(feature_names) not in (36, 43):
-        raise SystemExit(f"expected 36 or 43 feature_names, got {len(feature_names)}")
+    if len(feature_names) not in (36, 43, 51):
+        raise SystemExit(f"expected 36, 43, or 51 feature_names, got {len(feature_names)}")
     mdir = bdir / meta.get("models_dir", "models")
     glob_pat = meta.get("model_glob", "model*.ubj")
     paths = sorted(mdir.glob(glob_pat), key=lambda p: int(re.search(r"(\d+)", p.stem).group(1)) if re.search(r"(\d+)", p.stem) else 0)
@@ -100,8 +100,9 @@ def main():
         offsets = per_language_offsets(json.loads(Path(args.per_lang_offsets).read_text()))
     elif cal.get("per_language_offsets"):
         offsets = per_language_offsets(cal.get("per_language_offsets"))
+    schema_version = "v3.2" if len(feature_names) == 51 else 2
     out = {
-        "schema_version": 2,
+        "schema_version": schema_version,
         "feature_names": feature_names,
         "calibrators": cals_out,
         "tau_block": tau_block,

@@ -60,6 +60,16 @@ pub struct TaintSignals {
     pub mock_scope_logic: usize,
     #[serde(default)]
     pub pbt_empty_property_count: usize,
+    #[serde(default)]
+    pub mock_verify_predicate_count: usize,
+    #[serde(default)]
+    pub param_case_count: usize,
+    #[serde(default)]
+    pub test_has_boundary_inputs: bool,
+    #[serde(default)]
+    pub weak_variant_only_asserts: usize,
+    #[serde(default)]
+    pub expected_error_assert_count: usize,
 }
 
 const IGNORED_IDENTIFIERS: &[&str] = &[
@@ -553,6 +563,7 @@ fn is_mock_verify_stmt(s: &str) -> bool {
         ".Verify(",
         ".VerifyAll(",
         ".VerifyNoOtherCalls(",
+        ".Received(",
         ".call_count",
         ".called",
         ".await_count",
@@ -565,7 +576,7 @@ fn is_mock_verify_stmt(s: &str) -> bool {
 
 fn is_smoke_assertion(s: &str) -> bool {
     let matches_wildcard = s.contains("matches!(")
-        && (s.contains("Ok(_)") || s.contains("Err(_)") || s.contains("Some(_)") || s.contains("{ .. }"));
+        && extract_matches_pattern(s).is_some_and(rust_matches_is_wildcard_only);
     [
         "is not None",
         "is None",
@@ -573,6 +584,7 @@ fn is_smoke_assertion(s: &str) -> bool {
         ".is_ok()",
         ".is_some()",
         ".is_none()",
+        ".is_err()",
         ".len() > 0",
         "!is_empty()",
         "!.is_empty()",
@@ -591,7 +603,11 @@ fn is_smoke_assertion(s: &str) -> bool {
         "Assert.IsNotNull(",
         "Is.Null",
         ".NotBeNull(",
+        ".BeNull(",
         ".BeOfType<",
+        ".BeAssignableTo<",
+        ".ShouldNotBeNull(",
+        ".ShouldBeNull(",
         ".NotThrow(",
         ".NotThrowAsync(",
         ".HaveCountGreaterThan(0)",
@@ -607,6 +623,22 @@ fn is_smoke_assertion(s: &str) -> bool {
     .any(|m| s.contains(m))
         || matches_wildcard
         || (s.contains("len(") && s.contains(">= 0"))
+}
+
+fn is_rust_snapshot_or_prop_exact(s: &str) -> bool {
+    [
+        "assert_snapshot!(",
+        "assert_debug_snapshot!(",
+        "assert_json_snapshot!(",
+        "assert_yaml_snapshot!(",
+        "assert_ron_snapshot!(",
+        "assert_toml_snapshot!(",
+        "assert_display_snapshot!(",
+        "prop_assert_eq!(",
+        "prop_assert_ne!(",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
 }
 
 fn is_assertion_stmt(language: &str, s: &str) -> bool {
@@ -635,6 +667,8 @@ fn is_assertion_stmt(language: &str, s: &str) -> bool {
                 || s.contains("assert_ne!(")
                 || s.contains("assert_matches!(")
                 || s.contains("debug_assert")
+                || s.contains("prop_assert")
+                || is_rust_snapshot_or_prop_exact(s)
                 || s.contains(".assert_hits(")
         }
         "csharp" => {
@@ -647,7 +681,12 @@ fn is_assertion_stmt(language: &str, s: &str) -> bool {
                 || s.contains(".ShouldThrow")
                 || s.contains(".ShouldNotThrow")
                 || s.contains(".ShouldContain")
+                || s.contains(".ShouldStartWith")
+                || s.contains(".ShouldEndWith")
+                || s.contains(".ShouldMatch")
+                || s.contains(".ShouldNotBeNull")
                 || s.contains(".Verify(")
+                || s.contains(".Received(")
         }
         _ => s.starts_with("assert ") || s.contains("expect(") || s.contains("Assert."),
     }
@@ -737,7 +776,6 @@ fn wildcard_verify_hits(language: &str, stmt: &str) -> usize {
                 arg.contains("It.IsAny<")
                     || arg.contains("It.IsAnyType")
                     || arg.contains("Arg.Any<")
-                    || arg.contains("Arg.Is<")
             }
             "typescript" => arg.contains("expect.anything(") || arg.contains("expect.any("),
             "python" => {
@@ -752,6 +790,629 @@ fn wildcard_verify_hits(language: &str, stmt: &str) -> usize {
         }
     }
     count
+}
+
+// ---------------------------------------------------------------------------
+// v3.2 C# FluentAssertions / Shouldly / Moq / NSubstitute helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct CsMockVerifyInfo {
+    predicate_count: usize,
+    pure_wildcard_count: usize,
+    accessed_properties: BTreeSet<String>,
+}
+
+fn extract_lambda_param_props(lambda: &str, out: &mut BTreeSet<String>) {
+    let Some(arrow) = lambda.find("=>") else { return };
+    let param_raw = lambda[..arrow].trim();
+    let param = param_raw
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim();
+    if param.is_empty() || !param.bytes().all(is_ident_char) {
+        return;
+    }
+    let body = &lambda[arrow + 2..];
+    let dot = format!("{param}.");
+    let mut pos = 0usize;
+    while let Some(rel) = body[pos..].find(&dot) {
+        let s = pos + rel + dot.len();
+        let rest = &body[s..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let prop = &rest[..end];
+        if !prop.is_empty() && prop.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+            out.insert(prop.to_string());
+        }
+        pos = s;
+    }
+}
+
+fn lambda_compares_values(lambda: &str) -> bool {
+    let Some(arrow) = lambda.find("=>") else { return false };
+    let body = &lambda[arrow + 2..];
+    has_equality_operator(body)
+        || has_bang_equals(body)
+        || has_relational_operator(body)
+        || [
+            ".Equals(",
+            ".Contains(",
+            ".StartsWith(",
+            ".EndsWith(",
+            ".SequenceEqual(",
+            ".Any(",
+            ".All(",
+            ".Count",
+        ]
+        .iter()
+        .any(|m| body.contains(m))
+}
+
+fn analyze_cs_mock_verify(stmt: &str) -> CsMockVerifyInfo {
+    let mut info = CsMockVerifyInfo::default();
+    let mut scope_parts: Vec<String> = Vec::new();
+    for marker in ["Verify(", "VerifySet(", "VerifyGet("] {
+        for idx in find_marker_positions(stmt, marker) {
+            if let Some(arg) = call_args_at(stmt, idx, marker) {
+                scope_parts.push(arg);
+            }
+        }
+    }
+    if let Some(rpos) = stmt.find(".Received(") {
+        // NSubstitute chains `.Received([n]).Method(Arg.Is<...>(...))`
+        scope_parts.push(stmt[rpos..].to_string());
+    }
+    if scope_parts.is_empty() {
+        return info;
+    }
+    for scope in &scope_parts {
+        for marker in ["It.Is<", "Arg.Is<"] {
+            let mut pos = 0usize;
+            while let Some(rel) = scope[pos..].find(marker) {
+                let start = pos + rel;
+                let after = &scope[start + marker.len()..];
+                if let Some(gt_rel) = after.find('>') {
+                    let tail = after[gt_rel + 1..].trim_start();
+                    if tail.starts_with('(') {
+                        let open_abs = start + marker.len() + gt_rel + 1
+                            + (after[gt_rel + 1..].len() - tail.len());
+                        if let Some(close) = matching_close(scope, open_abs, b'(', b')') {
+                            let arg = scope[open_abs + 1..close].trim();
+                            if arg.contains("=>") && lambda_compares_values(arg) {
+                                info.predicate_count += 1;
+                                extract_lambda_param_props(arg, &mut info.accessed_properties);
+                            } else if !arg.contains("=>") && !arg.is_empty() {
+                                // NSubstitute `Arg.Is<T>(exactVal)`
+                                info.predicate_count += 1;
+                            }
+                            pos = close + 1;
+                            continue;
+                        }
+                    }
+                }
+                pos = start + marker.len();
+            }
+        }
+        // Also handle non-generic `Arg.Is(x => x.Total == 42)`
+        for marker in ["Arg.Is(", "It.Is("] {
+            for idx in find_marker_positions(scope, marker) {
+                if let Some(arg) = call_args_at(scope, idx, marker) {
+                    if arg.contains("=>") && lambda_compares_values(&arg) {
+                        info.predicate_count += 1;
+                        extract_lambda_param_props(&arg, &mut info.accessed_properties);
+                    }
+                }
+            }
+        }
+        let has_wildcard = scope.contains("It.IsAny<")
+            || scope.contains("It.IsAnyType")
+            || scope.contains("Arg.Any<");
+        if has_wildcard && info.predicate_count == 0 {
+            info.pure_wildcard_count += 1;
+        }
+    }
+    info
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CsFluentKind {
+    Value,
+    ThrowWithDetail,
+    Existence,
+    BoolFlag,
+    None,
+}
+
+fn classify_cs_fluent_stmt(stmt: &str) -> (CsFluentKind, BTreeSet<String>) {
+    let mut props = BTreeSet::new();
+    // Extract receiver expression before `.Should()` or `.Should*(`
+    let extract_recv_props = |recv: &str, out: &mut BTreeSet<String>| {
+        let cleaned = recv.trim().trim_start_matches("await ").trim_start_matches('(').trim();
+        let bytes = cleaned.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = cleaned[pos..].find('.') {
+            let s = pos + rel + 1;
+            let rest = &cleaned[s..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if !name.is_empty()
+                && !matches!(name, "Should" | "Result" | "Value" | "Object" | "ToString")
+                && !rest[end..].trim_start().starts_with('(')
+                && bytes.get(s).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                out.insert(name.to_string());
+            }
+            pos = s;
+        }
+    };
+
+    if let Some(spos) = stmt.find(".Should()") {
+        extract_recv_props(&stmt[..spos], &mut props);
+        let after = stmt[spos + ".Should().".len().min(stmt.len() - spos)..].trim_start();
+        let verb_end = after
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(after.len());
+        let verb = &after[..verb_end];
+        let kind = if matches!(verb, "Throw" | "ThrowAsync" | "ThrowExactly" | "ThrowExactlyAsync") {
+            if after.contains(".WithMessage(")
+                || after.contains(".WithParameterName(")
+                || after.contains(".Where(")
+            {
+                CsFluentKind::ThrowWithDetail
+            } else {
+                CsFluentKind::Existence
+            }
+        } else if matches!(
+            verb,
+            "Be" | "BeEquivalentTo"
+                | "Equal"
+                | "ContainSingle"
+                | "Contain"
+                | "HaveCount"
+                | "BeGreaterThan"
+                | "BeGreaterThanOrEqualTo"
+                | "BeLessThan"
+                | "BeLessThanOrEqualTo"
+                | "BeInRange"
+                | "BeApproximately"
+                | "Match"
+                | "StartWith"
+                | "EndWith"
+        ) {
+            CsFluentKind::Value
+        } else if matches!(verb, "BeTrue" | "BeFalse") {
+            CsFluentKind::BoolFlag
+        } else if matches!(verb, "NotBeNull" | "BeNull" | "BeOfType" | "BeAssignableTo") {
+            CsFluentKind::Existence
+        } else if verb == "RaisePropertyChangeFor" {
+            CsFluentKind::Value
+        } else {
+            CsFluentKind::None
+        };
+        return (kind, props);
+    }
+
+    // Shouldly verbs: `actual.ShouldBe(expected)`
+    for (verb, kind) in [
+        (".ShouldBeEquivalentTo(", CsFluentKind::Value),
+        (".ShouldContain(", CsFluentKind::Value),
+        (".ShouldStartWith(", CsFluentKind::Value),
+        (".ShouldEndWith(", CsFluentKind::Value),
+        (".ShouldMatch(", CsFluentKind::Value),
+        (".ShouldBeGreaterThan(", CsFluentKind::Value),
+        (".ShouldBeLessThan(", CsFluentKind::Value),
+        (".ShouldBeInRange(", CsFluentKind::Value),
+        (".ShouldNotBeNull(", CsFluentKind::Existence),
+        (".ShouldBeNull(", CsFluentKind::Existence),
+        (".ShouldBeOfType(", CsFluentKind::Existence),
+        (".ShouldBeOfType<", CsFluentKind::Existence),
+        (".ShouldBeAssignableTo(", CsFluentKind::Existence),
+        (".ShouldBeAssignableTo<", CsFluentKind::Existence),
+        (".ShouldBeTrue(", CsFluentKind::BoolFlag),
+        (".ShouldBeFalse(", CsFluentKind::BoolFlag),
+        (".ShouldBe(", CsFluentKind::Value),
+    ] {
+        if let Some(pos) = stmt.find(verb) {
+            extract_recv_props(&stmt[..pos], &mut props);
+            return (kind, props);
+        }
+    }
+
+    if let Some(pos) = stmt.find(".ShouldThrow") {
+        extract_recv_props(&stmt[..pos], &mut props);
+        if stmt.contains(".Message") || stmt.contains(".ParamName") {
+            return (CsFluentKind::ThrowWithDetail, props);
+        }
+        return (CsFluentKind::Existence, props);
+    }
+
+    (CsFluentKind::None, props)
+}
+
+// ---------------------------------------------------------------------------
+// v3.2 Rust macro token-tree walking helpers
+// ---------------------------------------------------------------------------
+
+fn extract_macro_inner(stmt: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}!");
+    let mut pos = 0usize;
+    let bytes = stmt.as_bytes();
+    while let Some(rel) = stmt[pos..].find(&needle) {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        if before_ok {
+            let mut j = idx + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some(&open_ch) = bytes.get(j) {
+                let close_ch = match open_ch {
+                    b'(' => b')',
+                    b'[' => b']',
+                    b'{' => b'}',
+                    _ => {
+                        pos = idx + needle.len();
+                        continue;
+                    }
+                };
+                if let Some(close) = matching_close(stmt, j, open_ch, close_ch) {
+                    return Some(stmt[j + 1..close].trim().to_string());
+                }
+            }
+        }
+        pos = idx + needle.len();
+    }
+    None
+}
+
+fn extract_matches_pattern(stmt: &str) -> Option<&str> {
+    let needle = "matches!(";
+    let idx = stmt.find(needle)?;
+    let open = idx + needle.len() - 1;
+    let close = matching_close(stmt, open, b'(', b')')?;
+    let inner = &stmt[open + 1..close];
+    let comma = find_top_level_comma_pos(inner)?;
+    Some(inner[comma + 1..].trim())
+}
+
+fn find_top_level_comma_pos(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth -= 1;
+        } else if b == b',' && depth == 0 {
+            return Some(i);
+        }
+        prev = b;
+    }
+    None
+}
+
+fn has_top_level_if_guard(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth -= 1;
+        } else if depth == 0 && b == b'i' && bytes.get(i + 1) == Some(&b'f') {
+            let before_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+            let after_ok = bytes
+                .get(i + 2)
+                .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        prev = b;
+    }
+    false
+}
+
+fn split_top_level_pipes(pat: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = pat.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_str = b;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth -= 1;
+        } else if b == b'|' && depth == 0 {
+            out.push(pat[start..i].trim());
+            start = i + 1;
+        }
+        prev = b;
+    }
+    out.push(pat[start..].trim());
+    out
+}
+
+fn rust_single_pattern_is_wildcard(alt: &str) -> bool {
+    let p = alt.trim();
+    if p.is_empty() || p == "_" || p == ".." {
+        return true;
+    }
+    // Check `Variant(..)` / `Variant(_)` / `Ok(_, _)` / `Err(_)`
+    if let Some(open) = p.find('(') {
+        if let Some(close) = matching_close(p, open, b'(', b')') {
+            if close + 1 == p.len() {
+                let inner = p[open + 1..close].trim();
+                let items = split_top_level_args(inner);
+                return items
+                    .iter()
+                    .all(|it| matches!(it.trim(), "_" | ".." | "") || rust_single_pattern_is_wildcard(it));
+            }
+        }
+    }
+    // Check `Struct { .. }` / `Struct { field: _, .. }`
+    if let Some(open) = p.find('{') {
+        if let Some(close) = matching_close(p, open, b'{', b'}') {
+            if close + 1 == p.len() {
+                let inner = p[open + 1..close].trim();
+                let items = split_top_level_args(inner);
+                return items.iter().all(|it| {
+                    let t = it.trim();
+                    if t.is_empty() || t == ".." || t == "_" {
+                        return true;
+                    }
+                    if let Some((_, rhs)) = t.split_once(':') {
+                        return rust_single_pattern_is_wildcard(rhs);
+                    }
+                    false
+                });
+            }
+        }
+    }
+    // Bare identifier variant (e.g. `None`, `MyEnum::Foo`) — treat as variant-only if no payload
+    if p == "None" || (p.contains("::") && !p.contains('(') && !p.contains('{')) {
+        return true;
+    }
+    false
+}
+
+fn rust_matches_is_wildcard_only(pat: &str) -> bool {
+    let p = pat.trim();
+    if has_top_level_if_guard(p) {
+        return false;
+    }
+    split_top_level_pipes(p)
+        .into_iter()
+        .all(rust_single_pattern_is_wildcard)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustAssertMacroKind {
+    WeakVariantOnly,
+    StrongValue,
+    None,
+}
+
+fn classify_rust_assert_macro(stmt: &str) -> RustAssertMacroKind {
+    if is_rust_snapshot_or_prop_exact(stmt)
+        || stmt.contains("assert_eq!(")
+        || stmt.contains("assert_ne!(")
+        || stmt.contains("debug_assert_eq!(")
+        || stmt.contains("debug_assert_ne!(")
+    {
+        return RustAssertMacroKind::StrongValue;
+    }
+    if let Some(inner) = extract_macro_inner(stmt, "assert_matches") {
+        if let Some(comma) = find_top_level_comma_pos(&inner) {
+            let pat = inner[comma + 1..].trim();
+            return if rust_matches_is_wildcard_only(pat) {
+                RustAssertMacroKind::WeakVariantOnly
+            } else {
+                RustAssertMacroKind::StrongValue
+            };
+        }
+    }
+    for macro_name in ["assert", "debug_assert"] {
+        if let Some(inner) = extract_macro_inner(stmt, macro_name) {
+            let expr = if let Some(comma) = find_top_level_comma_pos(&inner) {
+                inner[..comma].trim()
+            } else {
+                inner.as_str()
+            };
+            if let Some(pat) = extract_matches_pattern(expr) {
+                return if rust_matches_is_wildcard_only(pat) {
+                    RustAssertMacroKind::WeakVariantOnly
+                } else {
+                    RustAssertMacroKind::StrongValue
+                };
+            }
+            let compact = compact_ws(expr);
+            if [".is_ok()", ".is_some()", ".is_err()", ".is_none()"]
+                .iter()
+                .any(|m| compact.ends_with(m))
+            {
+                return RustAssertMacroKind::WeakVariantOnly;
+            }
+            if has_equality_operator(expr) || has_bang_equals(expr) {
+                return RustAssertMacroKind::StrongValue;
+            }
+        }
+    }
+    RustAssertMacroKind::None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShouldPanicKind {
+    None,
+    Bare,
+    Expected,
+}
+
+fn classify_should_panic_attr(attr: &str) -> ShouldPanicKind {
+    if !attr.contains("should_panic") {
+        return ShouldPanicKind::None;
+    }
+    let has_nonempty_expected = attr.find("expected").is_some_and(|ep| {
+        let after = attr[ep + "expected".len()..].trim_start();
+        let Some(after_eq) = after.strip_prefix('=') else { return false };
+        let after_eq = after_eq.trim_start();
+        if let Some(rest) = after_eq.strip_prefix('"') {
+            rest.find('"').is_some_and(|q| q > 0)
+        } else {
+            false
+        }
+    });
+    if has_nonempty_expected {
+        ShouldPanicKind::Expected
+    } else {
+        ShouldPanicKind::Bare
+    }
+}
+
+fn scan_should_panic_attrs(code: &str) -> (usize, usize) {
+    let mut bare = 0usize;
+    let mut expected = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = code[pos..].find("#[should_panic") {
+        let idx = pos + rel;
+        let end = code[idx..].find(']').map(|e| idx + e + 1).unwrap_or(code.len());
+        match classify_should_panic_attr(&code[idx..end]) {
+            ShouldPanicKind::Expected => expected += 1,
+            ShouldPanicKind::Bare => bare += 1,
+            ShouldPanicKind::None => {}
+        }
+        pos = end;
+    }
+    (bare, expected)
+}
+
+fn has_boundary_literal_text(language: &str, code: &str) -> bool {
+    let tokens: &[&str] = match language {
+        "csharp" => &[
+            "\"\"",
+            "string.Empty",
+            "int.MaxValue",
+            "int.MinValue",
+            "double.NaN",
+            "decimal.Zero",
+            "null",
+        ],
+        "rust" => &[
+            "\"\"",
+            "None",
+            "usize::MAX",
+            "usize::MIN",
+            "i32::MIN",
+            "i32::MAX",
+            "i64::MIN",
+            "i64::MAX",
+            "&[]",
+        ],
+        _ => &["\"\"", "null", "None"],
+    };
+    if tokens.iter().any(|t| {
+        if t.bytes().all(is_ident_char) {
+            contains_ident(code, t)
+        } else {
+            code.contains(t)
+        }
+    }) {
+        return true;
+    }
+    // Check standalone numeric boundary literals 0, -1, 1 (outside identifiers)
+    let bytes = code.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'0' || b == b'1' {
+            let before_ok = i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.');
+            let after_ok = i + 1 >= bytes.len()
+                || (!is_ident_char(bytes[i + 1]) && bytes[i + 1] != b'.');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_mutated_member_fields(stmt: &str, var: &str, out: &mut BTreeSet<String>) {
+    let dot = format!("{var}.");
+    let mut pos = 0usize;
+    while let Some(rel) = stmt[pos..].find(&dot) {
+        let s = pos + rel + dot.len();
+        let rest = &stmt[s..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let field = &rest[..end];
+        if !field.is_empty()
+            && !matches!(
+                field,
+                "is_ok" | "is_some" | "is_none" | "is_err" | "unwrap" | "expect" | "Should" | "ToString"
+            )
+        {
+            out.insert(field.to_string());
+        }
+        pos = s;
+    }
+}
+
+fn split_rust_let_destructure(stmt: &str) -> Option<(Vec<String>, String)> {
+    let trimmed = stmt.trim();
+    let rest = trimmed
+        .strip_prefix("if let ")
+        .or_else(|| trimmed.strip_prefix("let "))?;
+    let eq = top_level_equals(rest)?;
+    let lhs = rest[..eq].trim();
+    let rhs = rest[eq + 1..].trim();
+    let (wrapper, inner) = if let Some(s) = lhs.strip_prefix("Ok(") {
+        ("Ok", s.strip_suffix(')')?)
+    } else if let Some(s) = lhs.strip_prefix("Some(") {
+        ("Some", s.strip_suffix(')')?)
+    } else {
+        let s = lhs.strip_prefix("Err(")?;
+        ("Err", s.strip_suffix(')')?)
+    };
+    let _ = wrapper;
+    let var = inner.trim().trim_start_matches("mut ").trim();
+    if !var.is_empty() && var.bytes().all(is_ident_char) && var != "_" {
+        Some((vec![var.to_string()], rhs.to_string()))
+    } else {
+        None
+    }
 }
 
 fn receiver_before_call(expr: &str, fn_short: &str) -> Option<String> {
@@ -2899,6 +3560,7 @@ fn build_sut_mutation_info(language: &str, resolved_sut: &[SutEntry]) -> SutMuta
 }
 
 fn mark_sut_call_targets(
+    language: &str,
     expr: &str,
     sut_fn: &str,
     env: &mut BTreeMap<String, u8>,
@@ -2910,6 +3572,20 @@ fn mark_sut_call_targets(
     }
     if let Some(recv) = receiver_before_call(expr, sut_fn) {
         *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+    }
+    let marker = format!("{sut_fn}(");
+    if language == "rust" {
+        if let Some(arg_str) = extract_call_arg(expr, &marker) {
+            for arg in split_top_level_args(&arg_str) {
+                let t = arg.trim();
+                if let Some(rest) = t.strip_prefix("&mut ") {
+                    let id = arg_base_ident(rest);
+                    if !id.is_empty() {
+                        *env.entry(id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+                    }
+                }
+            }
+        }
     }
     for (idx, arg_id) in extract_call_arg_base_idents(expr, sut_fn)
         .into_iter()
@@ -3650,6 +4326,11 @@ pub(super) fn compute_taint_signals(
     let mut exact_value_assert_count = 0usize;
     let mut relational_assert_count = 0usize;
     let mut presence_only_assert_count = 0usize;
+    let mut mock_verify_predicate_count = 0usize;
+    let mut weak_variant_only_asserts = 0usize;
+    let mut expected_error_assert_count = 0usize;
+    let mut reactive_event_buffers: BTreeSet<String> = BTreeSet::new();
+    let mut extra_observed_fields: BTreeSet<String> = BTreeSet::new();
 
     let asserting_helpers = extract_asserting_helper_names(language, inlined_helpers);
     let all_stmts: Vec<LogicalStmt> = expand_control_statements(
@@ -3785,7 +4466,39 @@ pub(super) fn compute_taint_signals(
 
         // 4. Assignments & def-use taint propagation
         if !is_assertion_stmt(language, stmt) {
-            if let Some((vars, rhs)) = split_assignment(stmt) {
+            // C# reactive event wiring: `_vm.PropertyChanged += (_, e) => events.Add(e.PropertyName)`
+            if language == "csharp" {
+                if stmt.contains("PropertyChanged") && stmt.contains("+=") {
+                    if let Some(arrow) = stmt.find("=>") {
+                        let body = &stmt[arrow + 2..];
+                        if let Some(add_pos) = body.find(".Add(") {
+                            if let Some(buf) = last_ident_token(&body[..add_pos]) {
+                                reactive_event_buffers.insert(buf.clone());
+                                *env.entry(buf).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+                            }
+                        }
+                    }
+                }
+                if stmt.contains(".Monitor(") || stmt.contains(".MonitorEvents(") {
+                    if let Some((vars, rhs)) = split_assignment(stmt) {
+                        if let Some(mrecv) = receiver_before_call(&rhs, "Monitor")
+                            .or_else(|| receiver_before_call(&rhs, "MonitorEvents"))
+                        {
+                            for v in vars {
+                                reactive_event_buffers.insert(v.clone());
+                                *env.entry(v).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+                            }
+                            *env.entry(mrecv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+                        }
+                    }
+                }
+            }
+            let rust_destr = if language == "rust" {
+                split_rust_let_destructure(stmt)
+            } else {
+                None
+            };
+            if let Some((vars, rhs)) = rust_destr.or_else(|| split_assignment(stmt)) {
                 // e.g. `mock_fn.return_value = 42`
                 if vars.iter().any(|v| v.contains("return_value")) {
                     if let Some(tok) = normalize_mock_val_token(&rhs) {
@@ -3798,6 +4511,7 @@ pub(super) fn compute_taint_signals(
                     taint |= TAINT_SUT_RET;
                     distinct_sut_calls.insert(format!("{sut_fn}:{}", rhs.len()));
                     mark_sut_call_targets(
+                        language,
                         &rhs,
                         &sut_fn,
                         &mut env,
@@ -3839,6 +4553,7 @@ pub(super) fn compute_taint_signals(
                 // Bare call statement to SUT
                 distinct_sut_calls.insert(format!("{sut_fn}:{}", stmt.len()));
                 mark_sut_call_targets(
+                    language,
                     stmt,
                     &sut_fn,
                     &mut env,
@@ -3851,7 +4566,6 @@ pub(super) fn compute_taint_signals(
 
         // 5. Assertion classification
         total_asserts += 1;
-        wildcard_mock_verify_count += wildcard_verify_hits(language, stmt);
         let compact_stmt = compact_ws(stmt);
         let mut phantom_this_stmt = false;
         for (i, p) in phantom_texts.iter().enumerate() {
@@ -3865,11 +4579,37 @@ pub(super) fn compute_taint_signals(
         if phantom_this_stmt {
             continue;
         }
-        if env.iter().any(|(v, &f)| (f & TAINT_SUT_MUTATED_ARG) != 0 && contains_member_access(stmt, v))
-            && !is_smoke_assertion(stmt)
-            && !is_mock_verify_stmt(stmt)
-        {
+
+        // C# Moq / NSubstitute `.Verify(...)` / `.Received(...)` predicate vs wildcard analysis
+        if language == "csharp" && is_mock_verify_stmt(stmt) {
+            let vinfo = analyze_cs_mock_verify(stmt);
+            if vinfo.predicate_count > 0 {
+                mock_verify_predicate_count += vinfo.predicate_count;
+                exact_value_assert_count += vinfo.predicate_count;
+                sut_ret_value_assert_count += vinfo.predicate_count;
+                extra_observed_fields.extend(vinfo.accessed_properties);
+                continue;
+            }
+            if vinfo.pure_wildcard_count > 0 {
+                wildcard_mock_verify_count += vinfo.pure_wildcard_count;
+                presence_only_assert_count += vinfo.pure_wildcard_count;
+                continue;
+            }
+        } else {
+            wildcard_mock_verify_count += wildcard_verify_hits(language, stmt);
+        }
+
+        let mutated_observer_hit = env.iter().any(|(v, &f)| {
+            (f & TAINT_SUT_MUTATED_ARG) != 0
+                && (contains_member_access(stmt, v) || reactive_event_buffers.contains(v))
+        });
+        if mutated_observer_hit && !is_smoke_assertion(stmt) && !is_mock_verify_stmt(stmt) {
             sut_stateful_observer_assert_count += 1;
+            for (v, &f) in &env {
+                if (f & TAINT_SUT_MUTATED_ARG) != 0 && contains_member_access(stmt, v) {
+                    extract_mutated_member_fields(stmt, v, &mut extra_observed_fields);
+                }
+            }
         }
         let mut taint = 0u8;
         let mut inline_sut_call = false;
@@ -3878,6 +4618,7 @@ pub(super) fn compute_taint_signals(
             inline_sut_call = true;
             distinct_sut_calls.insert(format!("{sut_fn}:{}", stmt.len()));
             mark_sut_call_targets(
+                language,
                 stmt,
                 &sut_fn,
                 &mut env,
@@ -3912,6 +4653,111 @@ pub(super) fn compute_taint_signals(
             // Pure mock call verification (tracked by mock_verify_only_oracle)
             continue;
         }
+
+        // Rust macro token-tree specificity classification
+        if language == "rust" {
+            match classify_rust_assert_macro(stmt) {
+                RustAssertMacroKind::WeakVariantOnly => {
+                    weak_variant_only_asserts += 1;
+                    presence_only_assert_count += 1;
+                    if has_sut {
+                        sut_ret_smoke_assert_count += 1;
+                    }
+                    continue;
+                }
+                RustAssertMacroKind::StrongValue => {
+                    exact_value_assert_count += 1;
+                    if (has_mock && (taint & TAINT_SUT_RET) == 0 && !is_env_roundtrip)
+                        || (has_sut && echoes_configured_mock)
+                    {
+                        mock_passthrough_assert_count += 1;
+                    } else if !has_sut || is_env_roundtrip {
+                        if is_env_roundtrip
+                            || (taint & TAINT_LITERAL) != 0
+                            || has_quoted_or_numeric_literal(stmt)
+                        {
+                            untouched_literal_assert_count += 1;
+                        }
+                    } else {
+                        sut_ret_value_assert_count += 1;
+                    }
+                    if has_sut {
+                        let sut_vars: BTreeSet<String> = env
+                            .iter()
+                            .filter(|(_, &f)| (f & TAINT_SUT_RET) != 0)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        collect_asserted_sut_fields(stmt, &sut_vars, &mut asserted_fields);
+                        extra_observed_fields.extend(asserted_fields.iter().cloned());
+                    }
+                    continue;
+                }
+                RustAssertMacroKind::None => {}
+            }
+        }
+
+        // C# FluentAssertions / Shouldly verb specificity classification
+        if language == "csharp" {
+            let (fkind, fprops) = classify_cs_fluent_stmt(stmt);
+            match fkind {
+                CsFluentKind::ThrowWithDetail => {
+                    expected_error_assert_count += 1;
+                    exact_value_assert_count += 1;
+                    if has_sut {
+                        sut_ret_value_assert_count += 1;
+                    }
+                    extra_observed_fields.extend(fprops);
+                    continue;
+                }
+                CsFluentKind::Value => {
+                    exact_value_assert_count += 1;
+                    extra_observed_fields.extend(fprops);
+                    if (has_mock && (taint & TAINT_SUT_RET) == 0 && !is_env_roundtrip)
+                        || (has_sut && echoes_configured_mock)
+                    {
+                        mock_passthrough_assert_count += 1;
+                    } else if !has_sut || is_env_roundtrip {
+                        if is_env_roundtrip
+                            || (taint & TAINT_LITERAL) != 0
+                            || has_quoted_or_numeric_literal(stmt)
+                        {
+                            untouched_literal_assert_count += 1;
+                        }
+                    } else {
+                        sut_ret_value_assert_count += 1;
+                    }
+                    if has_sut {
+                        let sut_vars: BTreeSet<String> = env
+                            .iter()
+                            .filter(|(_, &f)| (f & TAINT_SUT_RET) != 0)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        collect_asserted_sut_fields(stmt, &sut_vars, &mut asserted_fields);
+                        extra_observed_fields.extend(asserted_fields.iter().cloned());
+                    }
+                    continue;
+                }
+                CsFluentKind::Existence => {
+                    presence_only_assert_count += 1;
+                    if has_sut {
+                        sut_ret_smoke_assert_count += 1;
+                    }
+                    continue;
+                }
+                CsFluentKind::BoolFlag => {
+                    if has_sut {
+                        exact_value_assert_count += 1;
+                        sut_ret_value_assert_count += 1;
+                        extra_observed_fields.extend(fprops);
+                    } else {
+                        presence_only_assert_count += 1;
+                    }
+                    continue;
+                }
+                CsFluentKind::None => {}
+            }
+        }
+
         match classify_assertion_tier(stmt) {
             AssertionTier::Exact => exact_value_assert_count += 1,
             AssertionTier::Relational => relational_assert_count += 1,
@@ -3943,6 +4789,19 @@ pub(super) fn compute_taint_signals(
         }
     }
 
+    // Rust `#[should_panic]` attribute classification
+    if language == "rust" {
+        let (bare_panics, expected_panics) = scan_should_panic_attrs(test_code);
+        expected_error_assert_count += expected_panics;
+        exact_value_assert_count += expected_panics;
+        if bare_panics > 0 {
+            presence_only_assert_count += bare_panics;
+            if has_resolved_sut || !distinct_sut_calls.is_empty() {
+                sut_ret_smoke_assert_count += bare_panics;
+            }
+        }
+    }
+
     let sut_branch_count = count_sut_branches(resolved_sut);
     let ret_arity = count_sut_return_arity(resolved_sut);
     let sut_return_arity_vs_asserted = if ret_arity == 0 {
@@ -3960,10 +4819,11 @@ pub(super) fn compute_taint_signals(
         .into_iter()
         .collect();
     let observed_vars = fields::identify_sut_ret_vars(language, test_code, &fields::sut_short_symbols(resolved_sut));
-    let observed_return_fields =
-        fields::extract_observed_ret_fields(language, test_code, inlined_helpers, &observed_vars)
-            .into_iter()
-            .collect();
+    let mut observed_set =
+        fields::extract_observed_ret_fields(language, test_code, inlined_helpers, &observed_vars);
+    observed_set.extend(extra_observed_fields);
+    let observed_return_fields: Vec<String> = observed_set.into_iter().collect();
+    let test_has_boundary_inputs = has_boundary_literal_text(language, test_code);
     let (passthrough_set, sut_field_slice_lines) =
         fields::extract_sut_field_slices(language, &sut_code);
     let passthrough_return_fields: Vec<String> = passthrough_set.into_iter().collect();
@@ -4007,6 +4867,11 @@ pub(super) fn compute_taint_signals(
         mock_scope_infra,
         mock_scope_logic,
         pbt_empty_property_count,
+        mock_verify_predicate_count,
+        param_case_count: 0,
+        test_has_boundary_inputs,
+        weak_variant_only_asserts,
+        expected_error_assert_count,
     }
 }
 
@@ -4422,5 +5287,288 @@ mod tests {
         assert_eq!(reversed.sut_stateful_observer_assert_count, baseline.sut_stateful_observer_assert_count);
         assert_eq!(reversed.untouched_literal_assert_count, baseline.untouched_literal_assert_count);
         assert_eq!(reversed.test_distinct_sut_calls, baseline.test_distinct_sut_calls);
+    }
+
+    #[test]
+    fn v32_legacy_json_defaults_new_fields() {
+        let legacy = r#"{"mock_passthrough_assert_count":0,"mock_passthrough_ratio":0.0,"untouched_literal_assert_count":0,"sut_ret_value_assert_count":1,"sut_ret_smoke_assert_count":0,"mock_targets_resolved_sut":false,"mock_verify_only_oracle":false,"sut_return_arity_vs_asserted":0.0,"sut_branch_count":0,"test_distinct_sut_calls":1}"#;
+        let ts: TaintSignals = serde_json::from_str(legacy).expect("legacy json");
+        assert_eq!(ts.mock_verify_predicate_count, 0);
+        assert_eq!(ts.param_case_count, 0);
+        assert!(!ts.test_has_boundary_inputs);
+        assert_eq!(ts.weak_variant_only_asserts, 0);
+        assert_eq!(ts.expected_error_assert_count, 0);
+    }
+
+    #[test]
+    fn cs_fluent_value_verbs_credit_exact_and_observed_fields() {
+        let code = r#"
+public void Test() {
+    var order = sut.Build(5);
+    order.Total.Should().Be(42);
+    order.Items.Should().HaveCount(3);
+    order.Name.Should().StartWith("Ord");
+    order.Tag.Should().EndWith("ok");
+    order.Score.Should().BeGreaterThan(10);
+    order.Ratio.Should().BeApproximately(0.5, 0.01);
+    order.Should().BeEquivalentTo(expected);
+}
+"#;
+        let ts = taint_with("csharp", code, "Build", "public Order Build(int n) { return new Order(); }", &[]);
+        assert_eq!(ts.exact_value_assert_count, 7, "{:?}", ts);
+        assert_eq!(ts.sut_ret_value_assert_count, 7, "{:?}", ts);
+        assert_eq!(ts.sut_ret_smoke_assert_count, 0, "{:?}", ts);
+        assert!(ts.observed_return_fields.contains(&"Total".to_string()), "{:?}", ts.observed_return_fields);
+        assert!(ts.observed_return_fields.contains(&"Items".to_string()), "{:?}", ts.observed_return_fields);
+    }
+
+    #[test]
+    fn cs_shouldly_verbs_distinguish_value_from_existence() {
+        let code = r#"
+public void Test() {
+    var res = sut.Compute(2);
+    res.ShouldBe(10);
+    res.Items.ShouldContain("a");
+    res.ShouldNotBeNull();
+}
+"#;
+        let ts = taint_with("csharp", code, "Compute", "public Res Compute(int x) { return new Res(); }", &[]);
+        assert_eq!(ts.exact_value_assert_count, 2, "{:?}", ts);
+        assert_eq!(ts.presence_only_assert_count, 1, "{:?}", ts);
+        assert_eq!(ts.sut_ret_value_assert_count, 2, "{:?}", ts);
+        assert_eq!(ts.sut_ret_smoke_assert_count, 1, "{:?}", ts);
+    }
+
+    #[test]
+    fn cs_fluent_existence_and_untainted_bool_flags_are_presence_only() {
+        let code = r#"
+public void Test() {
+    var res = sut.Compute(2);
+    res.Should().NotBeNull();
+    res.Should().BeNull();
+    res.Should().BeOfType<Order>();
+    res.Should().BeAssignableTo<IOrder>();
+    localFlag.Should().BeTrue();
+    otherFlag.Should().BeFalse();
+}
+"#;
+        let ts = taint_with("csharp", code, "Compute", "public object Compute(int x) { return null; }", &[]);
+        assert_eq!(ts.exact_value_assert_count, 0, "{:?}", ts);
+        assert_eq!(ts.presence_only_assert_count, 6, "{:?}", ts);
+        assert_eq!(ts.sut_ret_smoke_assert_count, 4, "{:?}", ts);
+        assert_eq!(ts.sut_ret_value_assert_count, 0, "{:?}", ts);
+
+        // Tainted bool flag is credited as exact value assertion
+        let code2 = "public void Test() {\n    var ok = sut.IsValid();\n    ok.Should().BeTrue();\n}";
+        let ts2 = taint_with("csharp", code2, "IsValid", "public bool IsValid() { return true; }", &[]);
+        assert_eq!(ts2.exact_value_assert_count, 1, "{:?}", ts2);
+        assert_eq!(ts2.sut_ret_value_assert_count, 1, "{:?}", ts2);
+    }
+
+    #[test]
+    fn cs_fluent_throw_with_detail_vs_bare_throw() {
+        let code = r#"
+public void Test() {
+    Action act = () => sut.Parse("bad");
+    act.Should().Throw<FormatException>().WithMessage("*invalid*");
+    act.Should().ThrowAsync<ArgumentException>().WithParameterName("raw");
+    act.Should().Throw<InvalidOperationException>();
+}
+"#;
+        let ts = taint_with("csharp", code, "Parse", "public void Parse(string s) {}", &[]);
+        assert_eq!(ts.expected_error_assert_count, 2, "{:?}", ts);
+        assert_eq!(ts.exact_value_assert_count, 2, "{:?}", ts);
+        assert_eq!(ts.presence_only_assert_count, 1, "{:?}", ts);
+    }
+
+    #[test]
+    fn cs_moq_predicate_vs_wildcard_verify() {
+        let pred_code = r#"
+public void Test() {
+    sut.Submit(order);
+    _repo.Verify(r => r.Save(It.Is<Order>(o => o.Total == 42 && o.Currency == "USD")), Times.Once);
+}
+"#;
+        let ts_pred = taint_with("csharp", pred_code, "Submit", "public void Submit(Order o) {}", &[]);
+        assert_eq!(ts_pred.mock_verify_predicate_count, 1, "{:?}", ts_pred);
+        assert_eq!(ts_pred.exact_value_assert_count, 1, "{:?}", ts_pred);
+        assert_eq!(ts_pred.sut_ret_value_assert_count, 1, "{:?}", ts_pred);
+        assert_eq!(ts_pred.wildcard_mock_verify_count, 0, "{:?}", ts_pred);
+        assert!(ts_pred.observed_return_fields.contains(&"Total".to_string()), "{:?}", ts_pred.observed_return_fields);
+        assert!(ts_pred.observed_return_fields.contains(&"Currency".to_string()), "{:?}", ts_pred.observed_return_fields);
+
+        let wild_code = r#"
+public void Test() {
+    sut.Submit(order);
+    _repo.Verify(r => r.Save(It.IsAny<Order>()), Times.Once);
+}
+"#;
+        let ts_wild = taint_with("csharp", wild_code, "Submit", "public void Submit(Order o) {}", &[]);
+        assert_eq!(ts_wild.mock_verify_predicate_count, 0, "{:?}", ts_wild);
+        assert_eq!(ts_wild.wildcard_mock_verify_count, 1, "{:?}", ts_wild);
+        assert_eq!(ts_wild.presence_only_assert_count, 1, "{:?}", ts_wild);
+        assert_eq!(ts_wild.exact_value_assert_count, 0, "{:?}", ts_wild);
+    }
+
+    #[test]
+    fn cs_nsubstitute_predicate_vs_wildcard_received() {
+        let pred_code = r#"
+public void Test() {
+    sut.Place(order);
+    _repo.Received(1).Save(Arg.Is<Order>(o => o.Status == "Paid"));
+}
+"#;
+        let ts_pred = taint_with("csharp", pred_code, "Place", "public void Place(Order o) {}", &[]);
+        assert_eq!(ts_pred.mock_verify_predicate_count, 1, "{:?}", ts_pred);
+        assert_eq!(ts_pred.exact_value_assert_count, 1, "{:?}", ts_pred);
+        assert_eq!(ts_pred.wildcard_mock_verify_count, 0, "{:?}", ts_pred);
+        assert!(ts_pred.observed_return_fields.contains(&"Status".to_string()), "{:?}", ts_pred.observed_return_fields);
+
+        let wild_code = r#"
+public void Test() {
+    sut.Place(order);
+    _repo.Received(1).Save(Arg.Any<Order>());
+}
+"#;
+        let ts_wild = taint_with("csharp", wild_code, "Place", "public void Place(Order o) {}", &[]);
+        assert_eq!(ts_wild.mock_verify_predicate_count, 0, "{:?}", ts_wild);
+        assert_eq!(ts_wild.wildcard_mock_verify_count, 1, "{:?}", ts_wild);
+        assert_eq!(ts_wild.presence_only_assert_count, 1, "{:?}", ts_wild);
+        assert_eq!(ts_wild.exact_value_assert_count, 0, "{:?}", ts_wild);
+    }
+
+    #[test]
+    fn cs_reactive_property_changed_and_monitor_events_propagate_state_taint() {
+        let code = r#"
+public void Test() {
+    var events = new List<string>();
+    _vm.PropertyChanged += (_, e) => events.Add(e.PropertyName);
+    _vm.SelectTab(2);
+    events.Should().Contain("ActiveTab");
+    _vm.ActiveTab.Should().Be(2);
+}
+"#;
+        let ts = taint_with("csharp", code, "SelectTab", "public void SelectTab(int idx) { ActiveTab = idx; }", &[]);
+        assert!(ts.sut_stateful_observer_assert_count >= 2, "{:?}", ts);
+
+        let code2 = r#"
+public void Test() {
+    using var monitored = _vm.Monitor();
+    _vm.SelectTab(2);
+    monitored.Should().RaisePropertyChangeFor(x => x.ActiveTab);
+}
+"#;
+        let ts2 = taint_with("csharp", code2, "SelectTab", "public void SelectTab(int idx) { ActiveTab = idx; }", &[]);
+        assert!(ts2.sut_stateful_observer_assert_count >= 1, "{:?}", ts2);
+    }
+
+    #[test]
+    fn rust_weak_variant_only_asserts_are_not_exact() {
+        let code = r#"
+fn test_weak() {
+    let res = parse(input);
+    assert!(res.is_ok());
+    assert!(res.is_some());
+    assert!(res.is_err());
+    assert!(res.is_none());
+    assert!(matches!(res, Ok(_)));
+    assert!(matches!(res, Some(_) | Err(_)));
+    assert!(matches!(res, Ok(..)));
+    assert!(matches!(res, MyStruct { .. }));
+}
+"#;
+        let ts = taint_with("rust", code, "parse", "pub fn parse(s: &str) -> Result<i32, E> { Ok(1) }", &[]);
+        assert_eq!(ts.weak_variant_only_asserts, 8, "{:?}", ts);
+        assert_eq!(ts.presence_only_assert_count, 8, "{:?}", ts);
+        assert_eq!(ts.exact_value_assert_count, 0, "{:?}", ts);
+        assert_eq!(ts.sut_ret_smoke_assert_count, 8, "{:?}", ts);
+        assert_eq!(ts.sut_ret_value_assert_count, 0, "{:?}", ts);
+    }
+
+    #[test]
+    fn rust_matches_with_value_or_guard_is_exact() {
+        let code = r#"
+fn test_strong() {
+    let res = parse(input);
+    assert!(matches!(res, Ok(42)));
+    assert!(matches!(res, Ok(v) if v.total == 42));
+    assert_eq!(res.unwrap(), 42);
+    assert_ne!(res.unwrap(), 0);
+}
+"#;
+        let ts = taint_with("rust", code, "parse", "pub fn parse(s: &str) -> Result<Order, E> { Ok(o) }", &[]);
+        assert_eq!(ts.weak_variant_only_asserts, 0, "{:?}", ts);
+        assert_eq!(ts.exact_value_assert_count, 4, "{:?}", ts);
+        assert_eq!(ts.sut_ret_value_assert_count, 4, "{:?}", ts);
+    }
+
+    #[test]
+    fn rust_let_ok_destructure_propagates_sut_taint() {
+        let code = r#"
+fn test_let_ok() {
+    let res = parse(input);
+    let Ok(val) = res;
+    assert_eq!(val.total, 42);
+}
+"#;
+        let ts = taint_with("rust", code, "parse", "pub fn parse(s: &str) -> Result<Order, E> { Ok(o) }", &[]);
+        assert_eq!(ts.exact_value_assert_count, 1, "{:?}", ts);
+        assert_eq!(ts.sut_ret_value_assert_count, 1, "{:?}", ts);
+        assert!(ts.observed_return_fields.contains(&"total".to_string()), "{:?}", ts.observed_return_fields);
+    }
+
+    #[test]
+    fn rust_mut_arg_and_mut_self_propagate_state_taint() {
+        let code = r#"
+fn test_mut() {
+    let mut buf = Vec::new();
+    fill(&mut buf);
+    assert_eq!(buf.len(), 3);
+    sut.apply(1);
+    assert_eq!(sut.state(), Ready);
+}
+"#;
+        let ts = taint_with("rust", code, "fill", "pub fn fill(b: &mut Vec<i32>) { b.push(1); }", &[]);
+        assert!(ts.sut_stateful_observer_assert_count >= 1, "{:?}", ts);
+        assert!(ts.observed_return_fields.contains(&"len".to_string()), "{:?}", ts.observed_return_fields);
+
+        let code_self = r#"
+fn test_self() {
+    sut.advance(2);
+    assert_eq!(sut.state(), 2);
+}
+"#;
+        let ts_self = taint_with("rust", code_self, "advance", "pub fn advance(&mut self, n: i32) {}", &[]);
+        assert_eq!(ts_self.sut_stateful_observer_assert_count, 1, "{:?}", ts_self);
+        assert!(ts_self.observed_return_fields.contains(&"state".to_string()), "{:?}", ts_self.observed_return_fields);
+    }
+
+    #[test]
+    fn rust_snapshots_proptest_and_should_panic_distinction() {
+        let snap = r#"
+fn test_snaps() {
+    let out = render(item);
+    insta::assert_snapshot!(out);
+    assert_json_snapshot!(out);
+    prop_assert_eq!(out, expected);
+}
+"#;
+        let ts = taint_with("rust", snap, "render", "pub fn render(i: Item) -> String { String::new() }", &[]);
+        assert_eq!(ts.exact_value_assert_count, 3, "{:?}", ts);
+        assert_eq!(ts.sut_ret_value_assert_count, 3, "{:?}", ts);
+
+        let sp_exp = "#[test]\n#[should_panic(expected = \"overflow\")]\nfn t() { calc(999); }";
+        let ts_exp = taint_with("rust", sp_exp, "calc", "pub fn calc(x: i32) { panic!(\"overflow\"); }", &[]);
+        assert_eq!(ts_exp.expected_error_assert_count, 1, "{:?}", ts_exp);
+        assert_eq!(ts_exp.exact_value_assert_count, 1, "{:?}", ts_exp);
+        assert_eq!(ts_exp.broad_exception_assert_count, 0, "{:?}", ts_exp);
+        assert_eq!(ts_exp.sut_ret_smoke_assert_count, 0, "{:?}", ts_exp);
+
+        let sp_bare = "#[test]\n#[should_panic]\nfn t() { calc(999); }";
+        let ts_bare = taint_with("rust", sp_bare, "calc", "pub fn calc(x: i32) { panic!(\"overflow\"); }", &[]);
+        assert_eq!(ts_bare.expected_error_assert_count, 0, "{:?}", ts_bare);
+        assert_eq!(ts_bare.broad_exception_assert_count, 1, "{:?}", ts_bare);
+        assert_eq!(ts_bare.presence_only_assert_count, 1, "{:?}", ts_bare);
+        assert_eq!(ts_bare.sut_ret_smoke_assert_count, 1, "{:?}", ts_bare);
     }
 }

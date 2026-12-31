@@ -140,7 +140,44 @@ def v22_clean_vector(rec, names=None):
     return np.array([float(d[n]) for n in names], dtype=np.float32)
 
 
+V32_EXTRA = [
+    "lang_python",
+    "lang_csharp",
+    "lang_typescript",
+    "lang_rust",
+    "v32_mock_verify_predicate",
+    "v32_param_case_count",
+    "v32_test_has_boundary_inputs",
+    "v32_weak_variant_only_asserts",
+]
+V32_CLEAN_FEATURE_NAMES = list(V22_CLEAN_FEATURE_NAMES) + V32_EXTRA
+
+
+def v32_clean_feature_dict(rec):
+    out = v22_clean_feature_dict(rec)
+    lang = str(rec.get("language") or "").lower()
+    out["lang_python"] = 1.0 if lang in ("python", "py") else 0.0
+    out["lang_csharp"] = 1.0 if lang in ("csharp", "cs") else 0.0
+    out["lang_typescript"] = 1.0 if lang in ("typescript", "ts", "tsx") else 0.0
+    out["lang_rust"] = 1.0 if lang in ("rust", "rs") else 0.0
+    taint = rec.get("taint_signals") or {}
+    num = lambda k: float(taint.get(k, 0) or 0)
+    out["v32_mock_verify_predicate"] = math.log1p(num("mock_verify_predicate_count"))
+    out["v32_param_case_count"] = math.log1p(num("param_case_count"))
+    out["v32_test_has_boundary_inputs"] = float(bool(taint.get("test_has_boundary_inputs")))
+    out["v32_weak_variant_only_asserts"] = math.log1p(num("weak_variant_only_asserts"))
+    return out
+
+
+def v32_clean_vector(rec, names=None):
+    names = list(names or V32_CLEAN_FEATURE_NAMES)
+    d = v32_clean_feature_dict(rec)
+    return np.array([float(d[n]) for n in names], dtype=np.float32)
+
+
 def feature_names_for(feature_set):
+    if feature_set == "v32_clean":
+        return list(V32_CLEAN_FEATURE_NAMES)
     if feature_set == "v22_clean":
         return list(V22_CLEAN_FEATURE_NAMES)
     if feature_set == "v21_clean":
@@ -149,6 +186,8 @@ def feature_names_for(feature_set):
 
 
 def vector_for(rec, feature_set):
+    if feature_set == "v32_clean":
+        return v32_clean_vector(rec)
     if feature_set == "v22_clean":
         return v22_clean_vector(rec)
     if feature_set == "v21_clean":
