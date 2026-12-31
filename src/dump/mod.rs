@@ -21,7 +21,7 @@ fn default_extractor_version() -> String {
     "2.1".to_string()
 }
 
-pub const CURRENT_EXTRACTOR_VERSION: &str = "2.2";
+pub const CURRENT_EXTRACTOR_VERSION: &str = "2.2.1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DumpRecord {
@@ -1414,7 +1414,7 @@ def test_company_not_wildcard(mock_client):
         assert_eq!(rec.taint_signals.guarded_or_unawaited_assert_count, 0);
         reextract_record(&mut rec);
         assert_eq!(rec.schema_version, 2);
-        assert_eq!(rec.extractor_version, "2.2");
+        assert_eq!(rec.extractor_version, "2.2.1");
     }
 
     #[test]
@@ -1467,5 +1467,193 @@ def test_company_not_wildcard(mock_client):
             "sut",
         );
         assert!(dto.constructor_getter_tautology, "{:?}", dto);
+    }
+
+    #[test]
+    fn v221_rust_match_and_if_let_exhaustive_guards() {
+        for fail_arm in [
+            "panic!(\"unexpected\")",
+            "unreachable!()",
+            "todo!()",
+            "unimplemented!()",
+            "assert!(false, \"unexpected\")",
+        ] {
+            let match_ok = taint_for(
+                "rust",
+                &format!("match sut() {{ Ok(v) => assert_eq!(v, 1), Err(_) => {fail_arm}, }}"),
+                "sut",
+            );
+            assert_eq!(match_ok.guarded_or_unawaited_assert_count, 0, "{fail_arm}: {match_ok:?}");
+            assert!(match_ok.sut_ret_value_assert_count >= 1, "{fail_arm}: {match_ok:?}");
+
+            let if_let_ok = taint_for(
+                "rust",
+                &format!("if let Some(v) = sut() {{ assert_eq!(v, 1); }} else {{ {fail_arm}; }}"),
+                "sut",
+            );
+            assert_eq!(if_let_ok.guarded_or_unawaited_assert_count, 0, "{fail_arm}: {if_let_ok:?}");
+            assert!(if_let_ok.sut_ret_value_assert_count >= 1, "{fail_arm}: {if_let_ok:?}");
+        }
+
+        let silent_match = taint_for(
+            "rust",
+            "match sut() { Ok(v) => assert_eq!(v, 1), _ => {} }",
+            "sut",
+        );
+        assert!(silent_match.guarded_or_unawaited_assert_count >= 1, "{silent_match:?}");
+        assert_eq!(silent_match.sut_ret_value_assert_count, 0, "{silent_match:?}");
+
+        let silent_match_with_other_panic = taint_for(
+            "rust",
+            "fn t() { let _ = panic!(\"elsewhere\"); match sut() { Ok(v) => assert_eq!(v, 1), _ => {} } }",
+            "sut",
+        );
+        assert!(silent_match_with_other_panic.guarded_or_unawaited_assert_count >= 1, "{silent_match_with_other_panic:?}");
+
+        let unguarded_if_let = taint_for(
+            "rust",
+            "if let Some(v) = sut() { assert_eq!(v, 1); }",
+            "sut",
+        );
+        assert!(unguarded_if_let.guarded_or_unawaited_assert_count >= 1, "{unguarded_if_let:?}");
+
+        let unguarded_if_let_with_unrelated_panic = taint_for(
+            "rust",
+            "if let Some(v) = sut() { assert_eq!(v, 1); }\nlet _ = || panic!(\"other\");",
+            "sut",
+        );
+        assert!(unguarded_if_let_with_unrelated_panic.guarded_or_unawaited_assert_count >= 1, "{unguarded_if_let_with_unrelated_panic:?}");
+    }
+
+    #[test]
+    fn v221_nonempty_literal_for_loops_exempt() {
+        let rs_arr = taint_for(
+            "rust",
+            "for x in [\"a\", \"b\"] { assert_eq!(sut(x), 1); }",
+            "sut",
+        );
+        assert_eq!(rs_arr.guarded_or_unawaited_assert_count, 0, "{rs_arr:?}");
+        assert!(rs_arr.sut_ret_value_assert_count >= 1, "{rs_arr:?}");
+
+        let rs_range = taint_for(
+            "rust",
+            "for i in 0..3 { assert_eq!(sut(i), i); }",
+            "sut",
+        );
+        assert_eq!(rs_range.guarded_or_unawaited_assert_count, 0, "{rs_range:?}");
+        assert!(rs_range.sut_ret_value_assert_count >= 1, "{rs_range:?}");
+
+        let py_lit = taint_for(
+            "python",
+            "def test_lit(sut):\n    for x in [1, 2]:\n        assert sut(x) == x",
+            "sut",
+        );
+        assert_eq!(py_lit.guarded_or_unawaited_assert_count, 0, "{py_lit:?}");
+        assert!(py_lit.sut_ret_value_assert_count >= 1, "{py_lit:?}");
+
+        let ts_lit = taint_for(
+            "typescript",
+            "for (const x of [1, 2]) { expect(sut(x)).toBe(x); }",
+            "sut",
+        );
+        assert_eq!(ts_lit.guarded_or_unawaited_assert_count, 0, "{ts_lit:?}");
+        assert!(ts_lit.sut_ret_value_assert_count >= 1, "{ts_lit:?}");
+
+        let dyn_rs = taint_for(
+            "rust",
+            "for item in sut() { assert_eq!(item.price, 42); }",
+            "sut",
+        );
+        assert!(dyn_rs.guarded_or_unawaited_assert_count >= 1, "{dyn_rs:?}");
+        assert_eq!(dyn_rs.sut_ret_value_assert_count, 0, "{dyn_rs:?}");
+    }
+
+    #[test]
+    fn v221_rust_closure_vs_logical_or() {
+        let closure_t = taint_for(
+            "rust",
+            "assert!(std::panic::catch_unwind(|| sut()).is_err());",
+            "sut",
+        );
+        assert_eq!(closure_t.guarded_or_unawaited_assert_count, 0, "{closure_t:?}");
+
+        let move_closure_t = taint_for(
+            "rust",
+            "assert!(std::panic::catch_unwind(move || sut()).is_err());",
+            "sut",
+        );
+        assert_eq!(move_closure_t.guarded_or_unawaited_assert_count, 0, "{move_closure_t:?}");
+
+        let logical_or_t = taint_for(
+            "rust",
+            "assert!(!ok || sut() == 1);",
+            "sut",
+        );
+        assert!(logical_or_t.guarded_or_unawaited_assert_count >= 1, "{logical_or_t:?}");
+    }
+
+    #[test]
+    fn v221_ts_camelcase_delegated_helpers_and_sut_exclusion() {
+        let solver = taint_for(
+            "typescript",
+            "const problem = sut();\nverifySolverCompletes(problem);",
+            "sut",
+        );
+        assert!(solver.delegated_helper_assert_count >= 1, "{solver:?}");
+        assert!(solver.sut_ret_value_assert_count >= 1, "{solver:?}");
+
+        let resp = taint_for(
+            "typescript",
+            "const res = await sut();\nawait assertResponseValid(res, 200);",
+            "sut",
+        );
+        assert!(resp.delegated_helper_assert_count >= 1, "{resp:?}");
+        assert!(resp.sut_ret_value_assert_count >= 1, "{resp:?}");
+
+        let html = taint_for(
+            "typescript",
+            "const out = sut();\nexpectRenderedHtml(out, \"<p>\");",
+            "sut",
+        );
+        assert!(html.delegated_helper_assert_count >= 1, "{html:?}");
+        assert!(html.sut_ret_value_assert_count >= 1, "{html:?}");
+
+        let builtin = taint_for(
+            "typescript",
+            "const out = sut();\nexpect(out).toBe(1);",
+            "sut",
+        );
+        assert_eq!(builtin.delegated_helper_assert_count, 0, "{builtin:?}");
+        assert!(builtin.sut_ret_value_assert_count >= 1, "{builtin:?}");
+
+        let type_only = taint_for(
+            "typescript",
+            "expectTypeOf(sut()).toBeString();\nassertType<string>(sut());",
+            "sut",
+        );
+        assert_eq!(type_only.delegated_helper_assert_count, 0, "{type_only:?}");
+
+        let sut_self = taint_for(
+            "typescript",
+            "expect(verifyTime(a, b)).toBe(true);",
+            "verifyTime",
+        );
+        assert_eq!(sut_self.delegated_helper_assert_count, 0, "{sut_self:?}");
+        assert!(sut_self.sut_ret_value_assert_count >= 1, "{sut_self:?}");
+
+        let sut_method = taint_for(
+            "typescript",
+            "const ok = monitor.checkSufficient(100);\nexpect(ok).toBe(true);",
+            "checkSufficient",
+        );
+        assert_eq!(sut_method.delegated_helper_assert_count, 0, "{sut_method:?}");
+        assert!(sut_method.sut_ret_value_assert_count >= 1, "{sut_method:?}");
+
+        let to_throw = taint_for(
+            "typescript",
+            "expect(() => assertDefined(x)).toThrow();",
+            "assertDefined",
+        );
+        assert_eq!(to_throw.delegated_helper_assert_count, 0, "{to_throw:?}");
     }
 }
