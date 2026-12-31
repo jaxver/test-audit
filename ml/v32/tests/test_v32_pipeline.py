@@ -187,6 +187,29 @@ class TestTrainStudentV32(unittest.TestCase):
         self.assertEqual(len(m.head_a_state_dict()), len(ess.expected_tensor_keys(2)))
         self.assertEqual(len(ess.expected_tensor_keys(12)), 114)
 
+    def test_fusion_bundle_smoothing_max_bin_and_deterministic_jitter(self) -> None:
+        rows = []
+        for i in range(16):
+            lang = ["python", "typescript", "rust", "csharp"][i % 4]
+            y = i % 2
+            rec = _dummy_rec(f"org/r{i}", lang, f"t{i}", f"assert_eq!(f({i}), {i});", "fn f(x: i32) -> i32 { x }", "src/lib.rs")
+            rows.append({"id": f"id_{i}", "language": lang, "y": y, "slice": "random_control", "record": rec})
+        z = np.linspace(-2.0, 2.0, len(rows), dtype=np.float32)
+        w = np.ones(len(rows), dtype=np.float64)
+
+        b1, xgb1, _X1, diff1 = ts._fit_fusion_bundle(rows, z, w, smoke=True, max_bin=64, z_jitter_sigma=0.003, jitter_seed=7)
+        b2, _xgb2, _X2, diff2 = ts._fit_fusion_bundle(rows, z, w, smoke=True, max_bin=64, z_jitter_sigma=0.003, jitter_seed=7)
+        b_unjit, _xgb3, _X3, diff3 = ts._fit_fusion_bundle(rows, z, w, smoke=True, max_bin=64, z_jitter_sigma=0.0, jitter_seed=7)
+
+        self.assertEqual(xgb1.get_params()["max_bin"], 64)
+        self.assertEqual(b1["fusion_max_bin"], 64)
+        self.assertAlmostEqual(b1["fusion_z_jitter_sigma"], 0.003)
+        self.assertEqual(b1["models"], b2["models"])
+        self.assertLess(diff1, 1e-6)
+        self.assertLess(diff2, 1e-6)
+        self.assertLess(diff3, 1e-6)
+        self.assertEqual(b_unjit["fusion_z_jitter_sigma"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

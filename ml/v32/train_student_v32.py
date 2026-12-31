@@ -65,6 +65,8 @@ PAIR_ORDER = "v32_pruned_anchored_768"
 OP_VOCAB = list(sh.OP_VOCAB)
 OP_EMB_DIM = 16
 SPAN_HIDDEN = 128
+FUSION_MAX_BIN = 64
+FUSION_Z_JITTER_SIGMA = 0.003
 
 _RE_CSHARP_USING = re.compile(r"^(?:global\s+)?using\s+(?:static\s+)?[A-Za-z0-9_.\s=]+;\s*$")
 _RE_RUST_USE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;\s*$")
@@ -689,6 +691,9 @@ def _fit_fusion_bundle(
     row_weights: np.ndarray,
     cascade_cfg: dict[str, Any] | None = None,
     smoke: bool = False,
+    max_bin: int = FUSION_MAX_BIN,
+    z_jitter_sigma: float = FUSION_Z_JITTER_SIGMA,
+    jitter_seed: int = 0,
 ):
     feature_names = ["z_student"] + list(v2_features.V32_CLEAN_FEATURE_NAMES)
     assert len(feature_names) == 52, f"expected 52 feature names, got {len(feature_names)}"
@@ -700,8 +705,13 @@ def _fit_fusion_bundle(
     if len(set(y.tolist())) < 2:
         raise SystemExit("cannot fit fusion XGBoost: pool rows contain only a single label class")
 
+    X_fit = X.copy()
+    if z_jitter_sigma > 0.0:
+        rng = np.random.default_rng(int(jitter_seed))
+        X_fit[:, 0] = X_fit[:, 0] + rng.normal(0.0, float(z_jitter_sigma), size=len(X_fit)).astype(np.float32)
+
+    from xgboost import XGBClassifier
     if smoke:
-        from xgboost import XGBClassifier
         xgb = XGBClassifier(
             n_estimators=8,
             max_depth=3,
@@ -709,14 +719,16 @@ def _fit_fusion_bundle(
             subsample=1.0,
             colsample_bytree=0.8,
             reg_lambda=1.0,
+            max_bin=int(max_bin),
             tree_method="hist",
             eval_metric="logloss",
             random_state=0,
             device="cpu",
         )
-        xgb.fit(X, y, sample_weight=row_weights)
+        xgb.fit(X_fit, y, sample_weight=row_weights)
     else:
-        xgb = dc._fit_xgb(X, y, sample_weight=row_weights)
+        xgb = XGBClassifier(**{**dc.FUSION_PARAMS, "max_bin": int(max_bin), "device": "cpu"})
+        xgb.fit(X_fit, y, sample_weight=row_weights)
 
     raw_model = json.loads(xgb.get_booster().save_raw(raw_format="json"))
     learner = raw_model["learner"]
@@ -784,6 +796,8 @@ def _fit_fusion_bundle(
         "tau_by_language": tau_by_lang,
         "tau_route_audit": float(cfg["tau_route_audit"]) if cfg.get("tau_route_audit") is not None else None,
         "tau_route_block": float(cfg["tau_route_block"]) if cfg.get("tau_route_block") is not None else None,
+        "fusion_max_bin": int(max_bin),
+        "fusion_z_jitter_sigma": float(z_jitter_sigma),
         "models": [{"base_score": float(base_score), "trees": trees}],
     }
     return bundle, xgb, X, max_diff
