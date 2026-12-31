@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import r2_features as F  # noqa: E402
 
 TAINT_COLS = [
@@ -66,3 +66,12 @@ def pair_texts(rec):
 def cross_text(rec):
     left, right = pair_texts(rec)
     return left + "\n" + right
+
+
+def pair_texts_assertion_first(rec):
+    """Text pair with TEST+helpers first and SUT+1-hop callees second (assertion-preserving)."""
+    helper = "\n".join(rec.get("inlined_helpers") or [])
+    first = rec.get("test_code_normalized", "") + (("\n" + helper) if helper else "")
+    second = (f"<|{rec.get('language', '')}|> <|taint_summary|> {taint_summary(rec.get('taint_signals'))}\n"
+              f"{sut_block(rec)}")
+    return first, second
