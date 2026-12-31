@@ -27,20 +27,24 @@ def main():
     base = ma.evaluate(rows, y, p_direct, fold)
     cross_ev = ma.evaluate(rows, y, p_cross, fold)
     rules = []
-    for label, lo, hi, include_cs_rs in [
-        ("coderank_all", 0.0, 1.0001, True),
-        ("csharp_rust_only", 0.0, 0.0, True),
-        ("uncertain_0.15_0.85", 0.15, 0.85, False),
-        ("uncertain_0.10_0.90", 0.10, 0.90, False),
-        ("csharp_rust_plus_uncertain_0.15_0.85", 0.15, 0.85, True),
-        ("csharp_rust_plus_uncertain_0.10_0.90", 0.10, 0.90, True),
-        ("csharp_rust_plus_uncertain_0.20_0.80", 0.20, 0.80, True),
-    ]:
-        route = ((p_direct >= lo) & (p_direct <= hi))
-        if include_cs_rs:
-            route |= np.isin(langs, ["csharp", "rust"])
-        if label == "csharp_rust_only":
-            route = np.isin(langs, ["csharp", "rust"])
+    specs = [
+        ("coderank_all", lambda: np.ones(len(rows), bool)),
+        ("csharp_rust_only", lambda: np.isin(langs, ["csharp", "rust"])),
+        ("uncertain_0.15_0.85", lambda: (p_direct >= 0.15) & (p_direct <= 0.85)),
+        ("uncertain_0.10_0.90", lambda: (p_direct >= 0.10) & (p_direct <= 0.90)),
+        ("uncertain_0.30_0.70", lambda: (p_direct >= 0.30) & (p_direct <= 0.70)),
+        ("csharp_rust_plus_uncertain_0.15_0.85", lambda: ((p_direct >= 0.15) & (p_direct <= 0.85)) | np.isin(langs, ["csharp", "rust"])),
+        ("csharp_rust_plus_uncertain_0.10_0.90", lambda: ((p_direct >= 0.10) & (p_direct <= 0.90)) | np.isin(langs, ["csharp", "rust"])),
+        ("csharp_rust_plus_uncertain_0.20_0.80", lambda: ((p_direct >= 0.20) & (p_direct <= 0.80)) | np.isin(langs, ["csharp", "rust"])),
+    ]
+    for frac in (0.10, 0.15, 0.20, 0.30):
+        cutoff = float(np.quantile(p_direct, 1.0 - frac))
+        pct = int(round(frac * 100))
+        specs.append((f"top_{pct}pct_p_direct_{cutoff:.4f}", lambda c=cutoff: p_direct >= c))
+        specs.append((f"top_{pct}pct_plus_csharp_rust", lambda c=cutoff: (p_direct >= c) | np.isin(langs, ["csharp", "rust"])))
+    for label, make_route in specs:
+        route = make_route()
+        lo, hi, include_cs_rs = 0.0, 0.0, False
         p_final = np.where(route, p_cross, p_direct)
         ev = ma.evaluate(rows, y, p_final, fold)
         ev14 = ma.evaluate(rows, y, p_final, fold, subset_folds=[1, 2, 3, 4])

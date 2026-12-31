@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--pool", required=True)
     ap.add_argument("--coderank-oof", required=True)
     ap.add_argument("--feature-set", default="v21_clean")
+    ap.add_argument("--feature-sets", default="v21_clean,v2_43")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     rows, y, fold, p_main, oof = ma.load_oof(args.pool, args.coderank_oof)
@@ -46,23 +47,27 @@ def main():
         ("repo_balanced", {"repo_balanced_weight": True}),
         ("downweight_vb_ret_plus_repo_balanced", {"downweight_vb_ret": True, "repo_balanced_weight": True}),
     ]
-    for label, opts in variants:
-        rw = tc.training_row_weights(rows, **opts) if opts else None
-        p, fm, cals = run_variant(rows, y, fold, z_oof, args.feature_set, row_weight=rw)
-        ev = ma.evaluate(rows, y, p, fold)
-        ev14 = ma.evaluate(rows, y, p, fold, subset_folds=[1, 2, 3, 4])
-        result[label] = {
-            "options": opts,
-            "training_weight_sum": float(rw.sum()) if rw is not None else float(len(rows)),
-            "downweighted_rows": int(sum(1 for r in rows if opts.get("downweight_vb_ret") and
-                int((r.get("sac_counts") or {}).get("vb_valid", 0) or 0) == 1 and
-                int((r.get("sac_counts") or {}).get("ret_valid", 0) or 0) == 0)),
-            "all_folds": ma.summarize_candidate(label, ev),
-            "folds_1_4": ma.summarize_candidate(label, ev14),
-            "p": p.tolist(),
-        }
-        print(label, "prop PR-AUC", round(ev["metrics"]["propensity_weighted"]["pr_auc"], 4),
-              "unweighted", round(ev["metrics"]["unweighted"]["pr_auc"], 4), flush=True)
+    feature_sets = [s.strip() for s in args.feature_sets.split(",") if s.strip()]
+    for feature_set in feature_sets:
+        result[feature_set] = {}
+        for label, opts in variants:
+            rw = tc.training_row_weights(rows, **opts) if opts else None
+            p, fm, cals = run_variant(rows, y, fold, z_oof, feature_set, row_weight=rw)
+            ev = ma.evaluate(rows, y, p, fold)
+            ev14 = ma.evaluate(rows, y, p, fold, subset_folds=[1, 2, 3, 4])
+            result[feature_set][label] = {
+                "feature_set": feature_set,
+                "options": opts,
+                "training_weight_sum": float(rw.sum()) if rw is not None else float(len(rows)),
+                "downweighted_rows": int(sum(1 for r in rows if opts.get("downweight_vb_ret") and
+                    int((r.get("sac_counts") or {}).get("vb_valid", 0) or 0) == 1 and
+                    int((r.get("sac_counts") or {}).get("ret_valid", 0) or 0) == 0)),
+                "all_folds": ma.summarize_candidate(f"{feature_set}:{label}", ev),
+                "folds_1_4": ma.summarize_candidate(f"{feature_set}:{label}", ev14),
+                "p": p.tolist(),
+            }
+            print(feature_set, label, "prop PR-AUC", round(ev["metrics"]["propensity_weighted"]["pr_auc"], 4),
+                  "unweighted", round(ev["metrics"]["unweighted"]["pr_auc"], 4), flush=True)
     Path(args.out).write_text(json.dumps(result, indent=1))
 
 
