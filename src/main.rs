@@ -573,40 +573,232 @@ struct Failure {
 
 struct DiffState {
     records: Vec<dump::DumpRecord>,
+    file_sibling_records: Vec<dump::DumpRecord>,
     impacted_files: Vec<String>,
     touched_test_files: std::collections::HashSet<String>,
     sut_modified_keys: Vec<(String, String)>,
     strict_sut: bool,
     assertion_weakening: Vec<test_audit::diff::AssertionDelta>,
+    deleted_tests: Vec<test_audit::diff::DeletedTestFinding>,
+}
+
+fn contains_ident_word(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = haystack.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(ident) {
+        let start = pos + rel;
+        let end = start + ident.len();
+        let before_ok = start == 0 || !is_word(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = end;
+    }
+    false
+}
+
+fn lang_bucket(path: &str) -> Option<&'static str> {
+    if path.ends_with(".py") {
+        Some("py")
+    } else if path.ends_with(".cs") {
+        Some("cs")
+    } else if path.ends_with(".rs") {
+        Some("rs")
+    } else if path.ends_with(".ts")
+        || path.ends_with(".tsx")
+        || path.ends_with(".js")
+        || path.ends_with(".jsx")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+    {
+        Some("ts")
+    } else {
+        None
+    }
+}
+
+fn is_cross_helper_source(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let parts: Vec<&str> = norm.split('/').collect();
+    if parts.iter().any(|seg| {
+        *seg == "tests"
+            || *seg == "test"
+            || seg.ends_with(".tests")
+            || seg.ends_with(".unittests")
+            || seg.ends_with(".integrationtests")
+    }) {
+        return true;
+    }
+    let name = parts.last().copied().unwrap_or(norm.as_str());
+    name == "conftest.py"
+        || name.contains("helper")
+        || name.contains("fixture")
+        || name.contains("support")
+}
+
+fn is_potential_test_file(path: &str) -> bool {
+    if in_scope(path) {
+        return true;
+    }
+    if path.ends_with(".rs") {
+        let parts: Vec<&str> = path.split('/').collect();
+        let name = parts.last().copied().unwrap_or(path);
+        return parts.contains(&"tests") || name.starts_with("test_") || name.ends_with("_test.rs");
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.contains(".test.") || name.contains(".spec.")
+}
+
+fn collect_filter_tokens(root: &Path, files: &[String], changed: &BTreeMap<String, Vec<[u32; 2]>>) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for p in files {
+        let abs = root.join(p);
+        tokens.extend(test_audit::diff::changed_file_filter_tokens(&abs, &changed[p]));
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn collect_meaningful_tokens(root: &Path, files: &[String], changed: &BTreeMap<String, Vec<[u32; 2]>>) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for p in files {
+        let abs = root.join(p);
+        let syms = test_audit::diff::changed_symbols(&abs, &changed[p]);
+        let long: Vec<String> = syms.iter().filter(|t| t.len() >= 3).cloned().collect();
+        if !long.is_empty() {
+            tokens.extend(long);
+        } else {
+            tokens.extend(syms);
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
 }
 
 fn compute_diff_select(
     root: &Path,
     changed: &BTreeMap<String, Vec<[u32; 2]>>,
+    deleted_files: &[String],
     strict_sut: bool,
     base_ref: &str,
 ) -> Result<Option<DiffState>, ToolError> {
     use std::collections::HashSet;
-    let changed_test: HashSet<String> = changed.keys().cloned().collect();
-    let changed_prod: Vec<String> = changed
+    // Phase A: classify changed paths and extract modified symbols.
+    let changed_test_files: HashSet<String> = changed
         .keys()
-        .filter(|p| test_audit::diff::is_source_file(p) && !in_scope(p))
+        .filter(|p| is_potential_test_file(p) && !test_audit::diff::is_generated_or_ignored_path(p) && root.join(p).is_file())
         .cloned()
         .collect();
-    let mut tokens: Vec<String> = Vec::new();
-    for p in &changed_prod {
-        let abs = root.join(p);
-        tokens.extend(test_audit::diff::changed_symbols(&abs, &changed[p]));
+    let changed_non_test: Vec<String> = changed
+        .keys()
+        .filter(|p| {
+            test_audit::diff::is_source_file(p)
+                && !is_potential_test_file(p)
+                && !test_audit::diff::is_generated_or_ignored_path(p)
+                && root.join(p).is_file()
+        })
+        .cloned()
+        .collect();
+    let mut changed_prod: Vec<String> = Vec::new();
+    let mut changed_cross_helpers: Vec<String> = Vec::new();
+    let mut scan_langs: HashSet<&'static str> = HashSet::new();
+    for p in &changed_non_test {
+        if let Some(lb) = lang_bucket(p) {
+            scan_langs.insert(lb);
+        }
+        if is_cross_helper_source(p) {
+            changed_cross_helpers.push(p.clone());
+        } else {
+            changed_prod.push(p.clone());
+        }
     }
-    tokens.sort();
-    tokens.dedup();
+    // C# files inside *Tests/ dirs without test methods (e.g. Preflight harness helpers)
+    // act as cross-file test helpers for other C# tests.
+    for p in &changed_test_files {
+        if p.ends_with(".cs") {
+            if let Ok(src) = fs::read_to_string(root.join(p)) {
+                if test_audit::csharp::count_test_methods_in_csharp(&src) == 0 {
+                    changed_cross_helpers.push(p.clone());
+                    scan_langs.insert("cs");
+                }
+            }
+        }
+    }
+    let prod_tokens = collect_meaningful_tokens(root, &changed_prod, changed);
+    let prod_filter_tokens = collect_filter_tokens(root, &changed_prod, changed);
+    let helper_filter_tokens = collect_filter_tokens(root, &changed_cross_helpers, changed);
+    let deleted_test_files: Vec<String> = deleted_files
+        .iter()
+        .filter(|p| is_potential_test_file(p) && !test_audit::diff::is_generated_or_ignored_path(p))
+        .cloned()
+        .collect();
+
+    // Phase B: parallel byte/identifier pre-filter across repo test files.
+    let all_files = test_audit::discover::discover_all_files(root)?;
+    let scan_tokens_nonempty = !prod_filter_tokens.is_empty() || !helper_filter_tokens.is_empty();
+    let prefilter_hits: Vec<(String, bool, bool)> = if scan_tokens_nonempty && !scan_langs.is_empty() {
+        let repo_tests: Vec<&String> = all_files
+            .iter()
+            .filter(|p| {
+                !changed_test_files.contains(*p)
+                    && is_potential_test_file(p)
+                    && !test_audit::diff::is_generated_or_ignored_path(p)
+                    && lang_bucket(p).is_some_and(|lb| scan_langs.contains(lb))
+            })
+            .collect();
+        repo_tests
+            .par_iter()
+            .filter_map(|p| {
+                let bytes = fs::read(root.join(p)).ok()?;
+                let text = std::str::from_utf8(&bytes).ok()?;
+                let prod_hit = !prod_filter_tokens.is_empty()
+                    && prod_filter_tokens.iter().any(|t| contains_ident_word(text, t));
+                let helper_hit = !helper_filter_tokens.is_empty()
+                    && helper_filter_tokens.iter().any(|t| contains_ident_word(text, t));
+                if prod_hit || helper_hit {
+                    Some(((*p).clone(), prod_hit, helper_hit))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut cross_helper_hit_files: HashSet<String> = HashSet::new();
+    let mut candidate_test_files: HashSet<String> = changed_test_files.clone();
+    for (p, _prod_hit, helper_hit) in prefilter_hits {
+        if helper_hit {
+            cross_helper_hit_files.insert(p.clone());
+        }
+        candidate_test_files.insert(p);
+    }
+
+    if candidate_test_files.is_empty() && deleted_test_files.is_empty() {
+        return Ok(None);
+    }
+
+    let extra_prod_files: HashSet<String> = changed_prod.iter().cloned().collect();
     let rid = default_repo_id(root);
-    let all = dump::build_records(root, &rid)?;
+    let extracted = if candidate_test_files.is_empty() {
+        Vec::new()
+    } else {
+        dump::build_records_for_files(root, &rid, &all_files, &candidate_test_files, &extra_prod_files)?
+    };
+    let changed_prod_set: HashSet<&str> = changed_prod.iter().map(|s| s.as_str()).collect();
     let mut selected: Vec<dump::DumpRecord> = Vec::new();
-    for rec_ref in &all {
+    for rec_ref in &extracted {
         let mut rec = rec_ref.clone();
         let mut reason: Option<&str> = None;
-        if changed_test.contains(&rec.file_path) {
+        if changed_test_files.contains(&rec.file_path) {
             let hunks = &changed[&rec.file_path];
             if test_audit::diff::path_overlaps_hunks(&rec.file_path, hunks, rec.span) {
                 reason = Some("test_modified");
@@ -618,10 +810,20 @@ fn compute_diff_select(
                 reason = Some("helper_modified");
             }
         }
+        if reason.is_none() && cross_helper_hit_files.contains(&rec.file_path) {
+            let mut hay = rec.test_code_normalized.clone();
+            for h in &rec.inlined_helpers {
+                hay.push('\n');
+                hay.push_str(h);
+            }
+            if helper_filter_tokens.iter().any(|t| contains_ident_word(&hay, t)) {
+                reason = Some("helper_modified");
+            }
+        }
         if reason.is_none() {
             if let (Some(sut), Some(sut_span)) = (rec.sut_file_path.as_deref(), rec.sut_line_span) {
                 if let Some(hunks) = changed.get(sut) {
-                    if changed_prod.iter().any(|p| p == sut)
+                    if changed_prod_set.contains(sut)
                         && test_audit::diff::path_overlaps_hunks(sut, hunks, sut_span)
                     {
                         let hay = format!(
@@ -630,7 +832,7 @@ fn compute_diff_select(
                             rec.resolved_sut.iter().map(|s| s.code.as_str()).collect::<Vec<_>>().join("\n"),
                             rec.resolved_sut_callees.iter().map(|s| s.code.as_str()).collect::<Vec<_>>().join("\n")
                         );
-                        if tokens.is_empty() || tokens.iter().any(|t| hay.contains(t.as_str())) {
+                        if prod_tokens.is_empty() || prod_tokens.iter().any(|t| hay.contains(t.as_str())) {
                             reason = Some("sut_modified");
                         }
                     }
@@ -643,10 +845,11 @@ fn compute_diff_select(
         }
     }
     let mut impacted_set: std::collections::BTreeSet<String> = selected.iter().map(|r| r.file_path.clone()).collect();
-    for p in changed.keys() {
-        if in_scope(p) && root.join(p).is_file() {
-            impacted_set.insert(p.clone());
-        }
+    for p in &changed_test_files {
+        impacted_set.insert(p.clone());
+    }
+    for p in &deleted_test_files {
+        impacted_set.insert(p.clone());
     }
     if impacted_set.is_empty() {
         return Ok(None);
@@ -668,19 +871,42 @@ fn compute_diff_select(
             by_file.entry(rec.file_path.clone()).or_default().push(rec.clone());
         }
     }
-    let mut assertion_weakening: Vec<test_audit::diff::AssertionDelta> = Vec::new();
-    for (file, head_records) in &by_file {
-        let Some(base_src) = test_audit::diff::git_show_file(root, base_ref, file) else { continue };
-        let language = head_records.first().map(|r| r.language.as_str()).unwrap_or("");
+    let all_head_by_file: BTreeMap<String, Vec<dump::DumpRecord>> = {
+        let mut m: BTreeMap<String, Vec<dump::DumpRecord>> = BTreeMap::new();
+        for rec in &extracted {
+            m.entry(rec.file_path.clone()).or_default().push(rec.clone());
+        }
+        m
+    };
+
+    let acknowledgement = test_audit::diff::extract_assert_weakened_trailer(root);
+    let mut base_by_file: BTreeMap<String, Vec<dump::DumpRecord>> = BTreeMap::new();
+    let mut pr_new_test_records: Vec<dump::DumpRecord> = Vec::new();
+    let mut deleted_tests: Vec<test_audit::diff::DeletedTestFinding> = Vec::new();
+
+    for file in &changed_test_files {
+        let head_all = all_head_by_file.get(file).map(|v| v.as_slice()).unwrap_or(&[]);
+        let Some(base_src) = test_audit::diff::git_show_file(root, base_ref, file) else {
+            // Entirely new test file in PR.
+            pr_new_test_records.extend(head_all.iter().cloned());
+            continue;
+        };
+        let language = head_all
+            .first()
+            .map(|r| r.language.as_str())
+            .or_else(|| match lang_bucket(file) {
+                Some("py") => Some("python"),
+                Some("cs") => Some("csharp"),
+                Some("rs") => Some("rust"),
+                Some("ts") => Some("typescript"),
+                _ => None,
+            })
+            .unwrap_or("");
         if language.is_empty() {
             continue;
         }
         let mut sut_context: Vec<dump::SutEntry> = Vec::new();
-        for r in all
-            .iter()
-            .filter(|r| r.file_path == *file && r.language == language)
-            .chain(head_records.iter())
-        {
+        for r in head_all {
             for e in r.resolved_sut.iter().chain(r.resolved_sut_callees.iter()) {
                 if !sut_context.iter().any(|x| x.path == e.path && x.symbol == e.symbol) {
                     sut_context.push(e.clone());
@@ -688,16 +914,67 @@ fn compute_diff_select(
             }
         }
         let base_records = dump::extract_test_records_from_str(language, file, &base_src, &sut_context);
-        assertion_weakening.extend(test_audit::diff::detect_assertion_weakening(&base_records, head_records));
+        let base_ids: HashSet<&str> = base_records.iter().map(|b| b.test_id.as_str()).collect();
+        for hr in head_all {
+            if !base_ids.contains(hr.test_id.as_str()) {
+                pr_new_test_records.push(hr.clone());
+            }
+        }
+        deleted_tests.extend(test_audit::diff::detect_deleted_tests(
+            &base_records,
+            head_all,
+            acknowledgement.as_deref(),
+        ));
+        base_by_file.insert(file.clone(), base_records);
+    }
+    for file in &deleted_test_files {
+        let Some(base_src) = test_audit::diff::git_show_file(root, base_ref, file) else {
+            continue;
+        };
+        let language = match lang_bucket(file) {
+            Some("py") => "python",
+            Some("cs") => "csharp",
+            Some("rs") => "rust",
+            Some("ts") => "typescript",
+            _ => continue,
+        };
+        let base_records = dump::extract_test_records_from_str(language, file, &base_src, &[]);
+        deleted_tests.extend(test_audit::diff::detect_deleted_tests(
+            &base_records,
+            &[],
+            acknowledgement.as_deref(),
+        ));
+    }
+    deleted_tests.sort_by(|a, b| (a.file_path.as_str(), a.test_id.as_str()).cmp(&(b.file_path.as_str(), b.test_id.as_str())));
+
+    let mut assertion_weakening: Vec<test_audit::diff::AssertionDelta> = Vec::new();
+    for (file, head_records) in &by_file {
+        let Some(base_records) = base_by_file.get(file) else { continue };
+        let head_all = all_head_by_file.get(file).map(|v| v.as_slice()).unwrap_or(&[]);
+        assertion_weakening.extend(test_audit::diff::detect_assertion_weakening_with_context(
+            base_records,
+            head_records,
+            head_all,
+            &pr_new_test_records,
+        ));
     }
     assertion_weakening.sort_by(|a, b| (a.file_path.as_str(), a.test_id.as_str()).cmp(&(b.file_path.as_str(), b.test_id.as_str())));
+
+    // Keep sibling records only for files represented in selected impacted tests.
+    let selected_files: HashSet<String> = selected.iter().map(|r| r.file_path.clone()).collect();
+    let file_sibling_records: Vec<dump::DumpRecord> = extracted
+        .into_iter()
+        .filter(|r| selected_files.contains(&r.file_path))
+        .collect();
     Ok(Some(DiffState {
         records: selected,
+        file_sibling_records,
         impacted_files,
         touched_test_files,
         sut_modified_keys,
         strict_sut,
         assertion_weakening,
+        deleted_tests,
     }))
 }
 
@@ -997,6 +1274,16 @@ fn check_mode(
                 line: None,
             });
         }
+        for dt in &ds.deleted_tests {
+            if !dt.acknowledged {
+                failures.push(Failure {
+                    path: dt.file_path.clone(),
+                    message: format!("[diff-test-deleted] {} (base assertions: {})", dt.test_id, dt.base_assertions),
+                    remedy: "restore the deleted test or acknowledge with an Assert-Weakened: commit trailer".into(),
+                    line: None,
+                });
+            }
+        }
     }
     for f in &failures {
         let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
@@ -1009,6 +1296,12 @@ fn check_mode(
         print_rollup_summary(report);
     }
     if let Some(ds) = diff_state {
+        for dt in &ds.deleted_tests {
+            if dt.acknowledged {
+                let ack = dt.acknowledgement.as_deref().unwrap_or("Assert-Weakened:");
+                println!("INFO {} {} [diff-test-deleted-acknowledged] {}", dt.file_path, dt.test_id, ack);
+            }
+        }
         if !ds.strict_sut || !force_tier2 {
             for (f, t) in &ds.sut_modified_keys {
                 println!("WARN {} {} [sut-modified-weak-oracle] production SUT changed on diff; verify assertions or rerun with --verify --diff-strict-sut", f, t);
@@ -1163,9 +1456,11 @@ fn json_findings_v3(
     verify_by_key: &HashMap<(String, String), test_audit::verify::VerifyItem>,
     reasons_by_key: &HashMap<(String, String), Vec<ReasonTag>>,
     verify_resp: Option<&VerifyResponse>,
+    refuted_by_verify: usize,
     rollup_report: Option<&RollupReport>,
     harden_report: Option<&HardenReport>,
     weakening: Option<&[test_audit::diff::AssertionDelta]>,
+    deleted_tests: Option<&[test_audit::diff::DeletedTestFinding]>,
 ) -> String {
     let mut obj = serde_json::Map::new();
     let findings: serde_json::Value = serde_json::from_str(&json_findings(found, verify_by_key, reasons_by_key))
@@ -1180,6 +1475,9 @@ fn json_findings_v3(
         serde_json::json!(rollup_report.map(|r| r.suppressed_count).unwrap_or(0)),
     );
     if let Some(resp) = verify_resp {
+        obj.insert("verified".to_string(), serde_json::to_value(&resp.verified).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+        obj.insert("skipped".to_string(), serde_json::to_value(&resp.skipped).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+        obj.insert("refuted_by_verify".to_string(), serde_json::json!(refuted_by_verify));
         obj.insert("redundant_tests".to_string(), serde_json::json!(resp.redundant_tests.clone()));
         let mut unchecked: Vec<String> = Vec::new();
         for u in &resp.unchecked_outcomes {
@@ -1202,20 +1500,26 @@ fn json_findings_v3(
     if let Some(w) = weakening {
         obj.insert("assertion_weakening".to_string(), serde_json::to_value(w).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
     }
+    if let Some(dt) = deleted_tests {
+        obj.insert("test_functions_deleted".to_string(), serde_json::to_value(dt).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+    }
     serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_mode_with_findings(
     candidates_len: usize,
     tests: usize,
     found: &[Finding],
     as_json: bool,
     verify_resp: Option<&VerifyResponse>,
+    refuted_by_verify: usize,
     reasons_by_key: &HashMap<(String, String), Vec<ReasonTag>>,
     rollup_report: Option<&RollupReport>,
     harden_report: Option<&HardenReport>,
     v3_json: bool,
     weakening: Option<&[test_audit::diff::AssertionDelta]>,
+    deleted_tests: Option<&[test_audit::diff::DeletedTestFinding]>,
 ) -> i32 {
     let mut verify_by_key: HashMap<(String, String), test_audit::verify::VerifyItem> = HashMap::new();
     if let Some(resp) = verify_resp {
@@ -1225,13 +1529,18 @@ fn report_mode_with_findings(
     }
     if as_json {
         if v3_json {
-            println!("{}", json_findings_v3(found, &verify_by_key, reasons_by_key, verify_resp, rollup_report, harden_report, weakening));
-        } else if let Some(w) = weakening {
+            println!("{}", json_findings_v3(found, &verify_by_key, reasons_by_key, verify_resp, refuted_by_verify, rollup_report, harden_report, weakening, deleted_tests));
+        } else if weakening.is_some() || deleted_tests.is_some() {
             let findings: serde_json::Value = serde_json::from_str(&json_findings(found, &verify_by_key, reasons_by_key))
                 .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
             let mut obj = serde_json::Map::new();
             obj.insert("findings".to_string(), findings);
-            obj.insert("assertion_weakening".to_string(), serde_json::to_value(w).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+            if let Some(w) = weakening {
+                obj.insert("assertion_weakening".to_string(), serde_json::to_value(w).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+            }
+            if let Some(dt) = deleted_tests {
+                obj.insert("test_functions_deleted".to_string(), serde_json::to_value(dt).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+            }
             println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".to_string()));
         } else {
             println!("{}", json_findings(found, &verify_by_key, reasons_by_key));
@@ -1265,6 +1574,16 @@ fn report_mode_with_findings(
             println!("WARN {} {} [diff-assertion-weakened] {}", d.file_path, d.test_id, d.reasons.join(", "));
         }
     }
+    if let Some(dt) = deleted_tests {
+        for d in dt {
+            if d.acknowledged {
+                let ack = d.acknowledgement.as_deref().unwrap_or("Assert-Weakened:");
+                println!("INFO {} {} [diff-test-deleted-acknowledged] {}", d.file_path, d.test_id, ack);
+            } else {
+                println!("WARN {} {} [diff-test-deleted] base assertions: {}", d.file_path, d.test_id, d.base_assertions);
+            }
+        }
+    }
     if let Some(resp) = verify_resp {
         println!("{}", summary_line(resp));
     }
@@ -1280,7 +1599,8 @@ fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool, diff_state:
     };
     let (found, tests) = scan_paths(root, &candidates)?;
     let weakening = diff_state.map(|d| d.assertion_weakening.as_slice());
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, &HashMap::new(), None, None, false, weakening))
+    let deleted = diff_state.map(|d| d.deleted_tests.as_slice());
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, 0, &HashMap::new(), None, None, false, weakening, deleted))
 }
 
 fn run() -> i32 {
@@ -1438,7 +1758,14 @@ fn run() -> i32 {
                 return 2;
             }
         };
-        let any_source = changed.keys().any(|p| in_scope(p) || test_audit::diff::is_source_file(p));
+        let deleted_files = match test_audit::diff::collect_deleted_files(&root, diff_ref, staged, args.diff_committed_only) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("ERROR {}", e);
+                return 2;
+            }
+        };
+        let any_source = changed.keys().chain(deleted_files.iter()).any(|p| in_scope(p) || test_audit::diff::is_source_file(p));
         if !any_source {
             println!("0 impacted tests");
             return 0;
@@ -1450,7 +1777,7 @@ fn run() -> i32 {
                 return 2;
             }
         };
-        match compute_diff_select(&root, &changed, args.diff_strict_sut, &base_ref) {
+        match compute_diff_select(&root, &changed, &deleted_files, args.diff_strict_sut, &base_ref) {
             Ok(Some(ds)) => diff_state = Some(ds),
             Ok(None) => {
                 println!("0 impacted tests");
@@ -1479,6 +1806,7 @@ fn run() -> i32 {
                 native_model.as_ref(),
                 args.model_threshold,
                 verify_cfg.as_ref(),
+                ref_cfg.as_ref(),
                 args.suite_rollup,
                 &rollup_cfg,
                 args.harden_json.as_deref(),
@@ -1540,7 +1868,15 @@ fn reextract_mode() -> Result<i32, ToolError> {
 
 fn dump_mode(root: &Path, repo_id: Option<&str>, files: Option<&[String]>) -> Result<i32, ToolError> {
     let rid = repo_id.map(|s| s.to_string()).unwrap_or_else(|| default_repo_id(root));
-    let records = dump::build_records(root, &rid)?;
+    let records = match files {
+        Some(fs) => {
+            let all_files = test_audit::discover::discover_all_files(root)?;
+            let target_set: HashSet<String> = fs.iter().cloned().collect();
+            let empty_prod: HashSet<String> = HashSet::new();
+            dump::build_records_for_files(root, &rid, &all_files, &target_set, &empty_prod)?
+        }
+        None => dump::build_records(root, &rid)?,
+    };
     let filter: Option<std::collections::HashSet<&str>> = files.map(|fs| fs.iter().map(|s| s.as_str()).collect());
     for r in &records {
         if let Some(f) = &filter {
@@ -1554,8 +1890,10 @@ fn dump_mode(root: &Path, repo_id: Option<&str>, files: Option<&[String]>) -> Re
 
 fn eligible_records_for(root: &Path, candidates: &[String]) -> Result<Vec<dump::DumpRecord>, ToolError> {
     let rid = default_repo_id(root);
-    let records = dump::build_records(root, &rid)?;
-    let candidate_set: std::collections::HashSet<&str> = candidates.iter().map(|s| s.as_str()).collect();
+    let all_files = test_audit::discover::discover_all_files(root)?;
+    let candidate_set: HashSet<String> = candidates.iter().cloned().collect();
+    let empty_prod: HashSet<String> = HashSet::new();
+    let records = dump::build_records_for_files(root, &rid, &all_files, &candidate_set, &empty_prod)?;
     Ok(records.into_iter().filter(|r| {
         candidate_set.contains(r.file_path.as_str()) && r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule))
     }).collect())
@@ -1583,6 +1921,7 @@ fn model_findings_for(
     Ok((eligible, findings))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_report_with_model(
     root: &Path,
     paths: Option<&[String]>,
@@ -1591,20 +1930,38 @@ fn run_report_with_model(
     native: Option<&test_audit::native_xgb::NativeModel>,
     threshold: f64,
     verify_cfg: Option<&VerifyConfig>,
+    ref_cfg: Option<&test_audit::referee::RefereeConfig>,
     suite_rollup: bool,
     rollup_cfg: &RollupConfig,
     harden_json: Option<&Path>,
     explain: bool,
     diff_state: Option<&DiffState>,
 ) -> Result<i32, ToolError> {
-    let candidates: Vec<String> = if let Some(ps) = paths {
+    let candidates: Vec<String> = if let Some(ds) = diff_state {
+        ds.impacted_files.iter().filter(|p| in_scope(p) && root.join(p).is_file()).cloned().collect()
+    } else if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p)).cloned().collect()
     } else {
         discover(root)?
     };
     let (mut found, tests) = scan_paths(root, &candidates)?;
+    let diff_override: Option<Vec<dump::DumpRecord>> = diff_state.map(|ds| {
+        ds.file_sibling_records
+            .iter()
+            .filter(|r| r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule)))
+            .cloned()
+            .collect()
+    });
+    let selected_keys: Option<HashSet<(String, String)>> = diff_state.map(|ds| {
+        ds.records
+            .iter()
+            .map(|r| (r.file_path.clone(), r.test_id.clone()))
+            .collect()
+    });
     let (records, results) = if url.is_some() || native.is_some() {
-        model_findings_for(root, &candidates, url, native, None, explain)?
+        model_findings_for(root, &candidates, url, native, diff_override.as_deref(), explain)?
+    } else if let Some(ov) = diff_override {
+        (ov, Vec::new())
     } else {
         (eligible_records_for(root, &candidates)?, Vec::new())
     };
@@ -1619,19 +1976,30 @@ fn run_report_with_model(
         span_by_test.insert((r.file_path.clone(), r.test_id.clone()), r.span[0]);
     }
     for r in &results {
+        if let Some(sk) = &selected_keys {
+            if !sk.contains(&(r.file_path.clone(), r.test_id.clone())) {
+                continue;
+            }
+        }
         if (r.tier != "ok" || explain) && r.defect_probability >= threshold {
             let line = *span_by_test.get(&(r.file_path.clone(), r.test_id.clone())).unwrap_or(&1);
+            let hint = if r.tier == "ok" {
+                "below audit threshold (model-ok)".to_string()
+            } else {
+                hint_for("model-defect").to_string()
+            };
             found.push(Finding {
                 path: r.file_path.clone(),
                 test: r.test_id.clone(),
                 line,
                 rule: "model-defect".into(),
-                hint: hint_for("model-defect").to_string(),
+                hint,
                 category: Some(format!("model-{}", r.tier)),
             });
         }
     }
     let mut rollup_report: Option<RollupReport> = None;
+    let mut retained_keys: Option<HashSet<(String, String)>> = None;
     if suite_rollup && !results.is_empty() {
         let report = rollup_report_for(&records, &results, rollup_cfg);
         let retained: HashSet<(String, String)> = report
@@ -1650,30 +2018,101 @@ fn run_report_with_model(
             let key = (f.path.clone(), f.test.clone());
             !input.contains(&key) || retained.contains(&key)
         });
+        retained_keys = Some(retained);
         rollup_report = Some(report);
     }
+    let mut refuted_by_verify = 0usize;
     let verify_resp = match verify_cfg {
         Some(vcfg) => {
-            let resp = run_verify(root, &records, &results, vcfg)?;
-            for v in &resp.verified {
-                if v.verdict != "verified_defect" {
-                    continue;
-                }
-                let line = if v.line > 0 { v.line } else { *span_by_test.get(&(v.file_path.clone(), v.test_id.clone())).unwrap_or(&1) };
-                if let Some(existing) = found.iter_mut().find(|f| f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id) {
-                    existing.rule = "verified-defect".into();
-                    existing.hint = hint_for("verified-defect").to_string();
-                    existing.category = Some("verified-defect".into());
-                    existing.line = line;
+            let resp = if !results.is_empty() {
+                let verify_findings: Vec<ModelFinding> = results
+                    .iter()
+                    .filter(|f| {
+                        let k = (f.file_path.clone(), f.test_id.clone());
+                        if let Some(sk) = &selected_keys {
+                            if !sk.contains(&k) {
+                                return false;
+                            }
+                        }
+                        if let Some(rk) = &retained_keys {
+                            if !rk.contains(&k) {
+                                return false;
+                            }
+                        }
+                        f.tier == "block" || f.tier == "audit"
+                    })
+                    .cloned()
+                    .collect();
+                let default_ref = test_audit::referee::RefereeConfig {
+                    top_k: vcfg.top_k,
+                    max_blocks: 32,
+                    ..Default::default()
+                };
+                let rcfg = ref_cfg.unwrap_or(&default_ref);
+                let sl = test_audit::referee::build_shortlist(&records, &verify_findings, rcfg);
+                let sl_keys: HashSet<(String, String)> = sl
+                    .entries
+                    .iter()
+                    .map(|e| (e.file_path.clone(), e.test_id.clone()))
+                    .collect();
+                if sl_keys.is_empty() {
+                    VerifyResponse::default()
                 } else {
-                    found.push(Finding {
-                        path: v.file_path.clone(),
-                        test: v.test_id.clone(),
-                        line,
-                        rule: "verified-defect".into(),
-                        hint: hint_for("verified-defect").to_string(),
-                        category: Some("verified-defect".into()),
-                    });
+                    let sl_recs: Vec<dump::DumpRecord> = records
+                        .iter()
+                        .filter(|r| sl_keys.contains(&(r.file_path.clone(), r.test_id.clone())))
+                        .cloned()
+                        .collect();
+                    let sl_findings: Vec<ModelFinding> = verify_findings
+                        .iter()
+                        .filter(|f| sl_keys.contains(&(f.file_path.clone(), f.test_id.clone())))
+                        .cloned()
+                        .collect();
+                    run_verify(root, &sl_recs, &sl_findings, vcfg)?
+                }
+            } else {
+                let target_recs: Vec<dump::DumpRecord> = match &selected_keys {
+                    Some(sk) => records
+                        .iter()
+                        .filter(|r| sk.contains(&(r.file_path.clone(), r.test_id.clone())))
+                        .cloned()
+                        .collect(),
+                    None => records.clone(),
+                };
+                if target_recs.is_empty() {
+                    VerifyResponse::default()
+                } else {
+                    run_verify(root, &target_recs, &results, vcfg)?
+                }
+            };
+            for v in &resp.verified {
+                if v.verdict == "verified_defect" {
+                    let line = if v.line > 0 { v.line } else { *span_by_test.get(&(v.file_path.clone(), v.test_id.clone())).unwrap_or(&1) };
+                    if let Some(existing) = found.iter_mut().find(|f| f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id) {
+                        existing.rule = "verified-defect".into();
+                        existing.hint = hint_for("verified-defect").to_string();
+                        existing.category = Some("verified-defect".into());
+                        existing.line = line;
+                    } else {
+                        found.push(Finding {
+                            path: v.file_path.clone(),
+                            test: v.test_id.clone(),
+                            line,
+                            rule: "verified-defect".into(),
+                            hint: hint_for("verified-defect").to_string(),
+                            category: Some("verified-defect".into()),
+                        });
+                    }
+                } else if v.verdict == "verified_ok" {
+                    refuted_by_verify += 1;
+                    if explain {
+                        if let Some(existing) = found.iter_mut().find(|f| f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id) {
+                            existing.category = Some("verified-ok".into());
+                            existing.hint = "verified ok by assertion kill".into();
+                        }
+                    } else {
+                        found.retain(|f| !(f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id));
+                    }
                 }
             }
             Some(resp)
@@ -1691,19 +2130,23 @@ fn run_report_with_model(
         || harden_json.is_some()
         || verify_cfg
             .map(|c| c.site_model.is_some() || c.matrix_mode || c.base_ref.is_some())
-            .unwrap_or(false);
+            .unwrap_or(false)
+        || diff_state.is_some();
     let weakening = diff_state.map(|d| d.assertion_weakening.as_slice());
+    let deleted = diff_state.map(|d| d.deleted_tests.as_slice());
     Ok(report_mode_with_findings(
         candidates.len(),
         tests,
         &found,
         as_json,
         verify_resp.as_ref(),
+        refuted_by_verify,
         &reasons_by_key,
         rollup_report.as_ref(),
         harden_report.as_ref(),
         v3_json,
         weakening,
+        deleted,
     ))
 }
 

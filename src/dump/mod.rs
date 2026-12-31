@@ -1078,11 +1078,58 @@ pub(super) fn extract_assertion_sites_in_tree<'t>(
 
 pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, ToolError> {
     let all_files = discover_all_files(root)?;
+    build_records_inner(root, repo_id, &all_files, None, None)
+}
+
+pub fn build_records_for_files(
+    root: &Path,
+    repo_id: &str,
+    all_files: &[String],
+    target_test_files: &HashSet<String>,
+    extra_prod_files: &HashSet<String>,
+) -> Result<Vec<DumpRecord>, ToolError> {
+    build_records_inner(
+        root,
+        repo_id,
+        all_files,
+        Some(target_test_files),
+        Some(extra_prod_files),
+    )
+}
+
+fn build_records_inner(
+    root: &Path,
+    repo_id: &str,
+    all_files: &[String],
+    target_tests: Option<&HashSet<String>>,
+    extra_prod: Option<&HashSet<String>>,
+) -> Result<Vec<DumpRecord>, ToolError> {
     let mut records = Vec::new();
-    records.extend(python::collect_records(root, repo_id, &all_files)?);
-    records.extend(csharp::collect_records(root, repo_id, &all_files)?);
-    records.extend(rust::collect_records(root, repo_id, &all_files)?);
-    records.extend(typescript::collect_records(root, repo_id, &all_files)?);
+    let run_py = target_tests.is_none_or(|s| s.iter().any(|p| p.ends_with(".py")));
+    let run_cs = target_tests.is_none_or(|s| s.iter().any(|p| p.ends_with(".cs")));
+    let run_rs = target_tests.is_none_or(|s| s.iter().any(|p| p.ends_with(".rs")));
+    let run_ts = target_tests.is_none_or(|s| {
+        s.iter().any(|p| {
+            p.ends_with(".ts")
+                || p.ends_with(".tsx")
+                || p.ends_with(".js")
+                || p.ends_with(".jsx")
+                || p.ends_with(".mjs")
+                || p.ends_with(".cjs")
+        })
+    });
+    if run_py {
+        records.extend(python::collect_records_filtered(root, repo_id, all_files, target_tests, extra_prod)?);
+    }
+    if run_cs {
+        records.extend(csharp::collect_records_filtered(root, repo_id, all_files, target_tests, extra_prod)?);
+    }
+    if run_rs {
+        records.extend(rust::collect_records_filtered(root, repo_id, all_files, target_tests, extra_prod)?);
+    }
+    if run_ts {
+        records.extend(typescript::collect_records_filtered(root, repo_id, all_files, target_tests, extra_prod)?);
+    }
     records.sort_by(|a, b| {
         (a.file_path.as_str(), a.span[0], a.test_id.as_str()).cmp(&(
             b.file_path.as_str(),

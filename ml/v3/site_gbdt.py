@@ -14,13 +14,17 @@ import argparse
 import json
 import math
 import re
+import struct
 import sys
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np  # type: ignore
+except ImportError:  # pragma: no cover - optional for pure-stdlib inference
+    np = None  # type: ignore[assignment]
 
 HERE = Path(__file__).resolve().parent
 V2_DIR = HERE.parent / "v2"
@@ -28,16 +32,77 @@ for _p in (str(HERE), str(V2_DIR), str(HERE.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import hillclimb  # noqa: E402
-from extract_site_pool import audit_provenance_parity  # noqa: E402
-from site_head import (  # noqa: E402
-    aggregate_metrics,
-    assign_repo_folds,
-    canonical_op,
-    compute_regime_metrics,
-    ranking_metrics,
-    xmt_priority,
-)
+_OP_ALIASES: dict[str, str] = {
+    "return_replace": "return",
+    "return_constant": "return",
+    "return_default": "return",
+    "return_bool_flip": "return",
+    "fnvalue": "fnvalue",
+    "conditionalexpression": "branch",
+    "conditional_expression": "branch",
+    "branch": "branch",
+    "operator_flip": "flip",
+    "relational_flip": "flip",
+    "literal_flip": "flip",
+    "boolean_flip": "flip",
+    "relational_logical_flip": "flip",
+    "equalityoperator": "flip",
+    "logicaloperator": "flip",
+    "binaryoperator": "flip",
+    "unaryoperator": "flip",
+    "updateoperator": "flip",
+    "assignmentoperator": "flip",
+    "bitwiseoperator": "flip",
+    "negate_condition": "negate",
+    "remove_not": "negate",
+    "delete": "delete",
+    "remove_statement": "delete",
+    "literal_inc": "other",
+    "string_empty": "other",
+    "objectliteral": "other",
+    "methodexpression": "other",
+    "optionalchaining": "other",
+    "arraydeclaration": "other",
+    "callexpression": "other",
+    "arrowfunction": "other",
+    "regex": "other",
+    "matcharm": "other",
+    "matcharmguard": "other",
+    "structfield": "other",
+}
+
+
+def canonical_op(op: Any) -> str:
+    """Map a mutation op string to the canonical op vocabulary (<unk> fallback)."""
+    key = str(op or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return _OP_ALIASES.get(key, "<unk>")
+
+
+def xmt_priority(op: Any) -> int:
+    """Deterministic XMT heuristic ordering: return*/fnvalue -> branch/flip/negate -> other -> delete."""
+    norm = str(op or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if norm.startswith("return") or norm.startswith("fnvalue"):
+        return 0
+    canon = canonical_op(op)
+    if canon in ("branch", "flip", "negate"):
+        return 1
+    if "delete" in norm or canon == "delete":
+        return 3
+    return 2
+
+
+def _load_training_deps() -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Lazily import training/eval helpers (which pull in sklearn/torch)."""
+    import hillclimb as _hillclimb
+    from extract_site_pool import audit_provenance_parity as _audit_parity
+    from site_head import (
+        aggregate_metrics as _agg,
+        assign_repo_folds as _assign,
+        compute_regime_metrics as _regime,
+        ranking_metrics as _ranking,
+    )
+
+    return _hillclimb, _audit_parity, _agg, _assign, _regime, _ranking
 
 SITE_GBDT_FEATURE_NAMES: tuple[str, ...] = (
     "op_boundary_relax",
@@ -1136,6 +1201,64 @@ def _lookup_op_prior(bundle: dict[str, Any], op: Any) -> float | None:
     return fallback
 
 
+def _f32(val: float) -> float:
+    """Round a Python float through IEEE-754 float32 for exact Rust/XGBoost parity."""
+    return struct.unpack("<f", struct.pack("<f", float(val)))[0]
+
+
+def _score_compact_bundle_stdlib(bundle: dict[str, Any], rows: list[list[float]]) -> list[float]:
+    """Pure-stdlib tree walker matching src/site_ranker.rs with zero numpy/sklearn."""
+    n = len(rows)
+    models = bundle.get("models") or []
+    if not models or n == 0:
+        return [0.0] * n
+    objective = str(bundle.get("objective") or "binary:logistic")
+    totals = [0.0] * n
+    for model in models:
+        bm = model.get("base_margin")
+        if bm is None:
+            bm = _base_margin(_parse_base_score(model.get("base_score", 0.5)), objective)
+        bm_f = float(bm)
+        trees = model.get("trees") or []
+        for i, raw_x in enumerate(rows):
+            x32 = [_f32(v) for v in raw_x]
+            m = bm_f
+            for tree in trees:
+                left = tree["left_children"]
+                if not left:
+                    continue
+                right = tree["right_children"]
+                split_idx = tree["split_indices"]
+                split_cond = tree["split_conditions"]
+                default_left = tree.get("default_left") or []
+                node = 0
+                while True:
+                    lc = int(left[node])
+                    rc = int(right[node])
+                    if lc == -1 and rc == -1:
+                        m += float(split_cond[node])
+                        break
+                    fi = int(split_idx[node])
+                    if fi < 0 or fi >= len(x32):
+                        nxt = lc
+                    else:
+                        v = x32[fi]
+                        if math.isnan(v):
+                            dl = int(default_left[node]) if node < len(default_left) else 1
+                            nxt = lc if dl != 0 else rc
+                        elif v < _f32(float(split_cond[node])):
+                            nxt = lc
+                        else:
+                            nxt = rc
+                    if nxt < 0:
+                        m += float(split_cond[node])
+                        break
+                    node = nxt
+            totals[i] += m
+    denom = float(len(models))
+    return [t / denom for t in totals]
+
+
 def rank_candidate_sites_gbdt(
     bundle: dict[str, Any], rec: dict[str, Any], candidates: list[Any]
 ) -> list[float]:
@@ -1145,17 +1268,15 @@ def rank_candidate_sites_gbdt(
     rec = rec or {}
     sut_code = _sut_code_of(rec)
     names = list(bundle.get("feature_names") or SITE_GBDT_FEATURE_NAMES)
-    rows = []
+    rows: list[list[float]] = []
     ops: list[str] = []
     for cand in candidates:
         site = _candidate_site(cand, rec)
         ops.append(str(site.get("op") or ""))
         feats = extract_site_features(site, rec, sut_code)
-        rows.append([feats.get(name, 0.0) for name in names])
-    X = np.asarray(rows, dtype=np.float32)
-    margins = score_compact_bundle(bundle, X)
-    clipped = np.clip(np.asarray(margins, dtype=np.float64), -50.0, 50.0)
-    probs = 1.0 / (1.0 + np.exp(-clipped))
+        rows.append([float(feats.get(name, 0.0)) for name in names])
+    margins = _score_compact_bundle_stdlib(bundle, rows)
+    probs = [1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, float(m))))) for m in margins]
     if isinstance(bundle.get("op_survival_priors"), dict):
         w_gbdt = float(bundle.get("blend_gbdt_weight", 0.25))
         w_op = float(bundle.get("blend_op_weight", 0.75))
@@ -1308,6 +1429,7 @@ def evaluate_negative_controls(
     fold_items: list[dict[str, Any]], seed: int = 0
 ) -> dict[str, Any]:
     """OOF negative controls + provenance-leak gate on the same mixed SUTs."""
+    _hc, audit_provenance_parity, aggregate_metrics, _assign, _reg, _rank = _load_training_deps()
     items: list[dict[str, Any]] = []
     for raw in fold_items or []:
         if not isinstance(raw, dict):
@@ -1737,6 +1859,7 @@ def _train_candidate(
 ) -> dict[str, Any]:
     import xgboost as xgb
 
+    _hc, _audit, aggregate_metrics, _assign, _reg, ranking_metrics = _load_training_deps()
     folds: dict[str, Any] = {}
     all_oof: list[dict[str, Any]] = []
     all_model: list[dict[str, float]] = []
@@ -1880,6 +2003,7 @@ def _train_candidate(
 
 
 def train(args: argparse.Namespace) -> int:
+    hillclimb, _audit, _agg, assign_repo_folds, compute_regime_metrics, _rank = _load_training_deps()
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     hillclimb.block_holdout(args.site_pool)
@@ -2092,6 +2216,7 @@ def fit_full_site_ranker_bundle(
     """Fit full-pool rank:pairwise GBDT + empirical-Bayes op_survival_priors bundle."""
     import xgboost as xgb
 
+    hillclimb, _audit, _agg, _assign, _reg, _rank = _load_training_deps()
     hillclimb.block_holdout(site_pool_path)
     rows = hillclimb.load_pool(pool_path)
     by_id = {str(r["id"]): r for r in rows}

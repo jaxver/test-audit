@@ -1799,7 +1799,182 @@ fn is_delegated_helper_name(name: &str) -> bool {
     false
 }
 
-fn delegated_helper_call_args(stmt: &str, sut_names: &BTreeSet<String>) -> Vec<String> {
+fn helper_body_has_assertion(language: &str, code: &str) -> bool {
+    let lower = code.to_lowercase();
+    match language {
+        "python" => {
+            lower.contains("assert ")
+                || lower.contains("assert(")
+                || lower.contains("pytest.fail(")
+                || lower.contains("pytest.raises(")
+                || lower.contains("self.assert")
+        }
+        "csharp" => {
+            lower.contains("assert.")
+                || lower.contains(".should(")
+                || lower.contains(".shouldbe")
+                || lower.contains(".verify(")
+                || lower.contains("assertclean")
+                || lower.contains("throws<")
+                || lower.contains("throwsasync<")
+        }
+        "typescript" => {
+            lower.contains("expect(") || lower.contains("assert(") || lower.contains("assert.")
+        }
+        "rust" => {
+            lower.contains("assert!(") || lower.contains("assert_eq!(") || lower.contains("assert_ne!(")
+        }
+        _ => lower.contains("assert"),
+    }
+}
+
+fn extract_helper_def_name(language: &str, code: &str) -> Option<String> {
+    let first_line = code.lines().find(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('@') && !t.starts_with('[') && !t.starts_with('#')
+    })?;
+    let trimmed = first_line.trim();
+    match language {
+        "python" => {
+            let rest = trimmed
+                .strip_prefix("async def ")
+                .or_else(|| trimmed.strip_prefix("def "))?;
+            let name = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()?;
+            (!name.is_empty()).then(|| name.to_string())
+        }
+        "rust" => {
+            let pos = trimmed.find("fn ")?;
+            let rest = &trimmed[pos + 3..];
+            let name = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()?;
+            (!name.is_empty()).then(|| name.to_string())
+        }
+        "typescript" => {
+            let rest = if let Some(p) = trimmed.find("function ") {
+                &trimmed[p + 9..]
+            } else {
+                let p = trimmed.find("const ")?;
+                &trimmed[p + 6..]
+            };
+            let name = rest.trim_start().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()?;
+            (!name.is_empty()).then(|| name.to_string())
+        }
+        "csharp" => {
+            // Method signature: `... MethodName<T>(...)` or `... MethodName(...)`
+            let paren = trimmed.find('(')?;
+            let before = trimmed[..paren].trim_end();
+            let before = if let Some(lt) = before.find('<') {
+                before[..lt].trim_end()
+            } else {
+                before
+            };
+            let name = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()?;
+            (!name.is_empty()).then(|| name.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn extract_asserting_helper_names(language: &str, inlined_helpers: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for h in inlined_helpers {
+        if helper_body_has_assertion(language, h) {
+            if let Some(name) = extract_helper_def_name(language, h) {
+                if !matches!(
+                    name.as_str(),
+                    "expect" | "assert" | "test_fn" | "main"
+                ) {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_upper_snake_case(s: &str) -> bool {
+    let clean = s.trim();
+    if clean.len() < 2 {
+        return false;
+    }
+    let mut has_upper = false;
+    for b in clean.bytes() {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_digit() || b == b'_' {
+            // ok
+        } else {
+            return false;
+        }
+    }
+    has_upper
+}
+
+fn is_mock_or_callable_patch_val(val: &str) -> bool {
+    let v = val.trim();
+    v.contains("Mock(")
+        || v.contains("MagicMock(")
+        || v.contains("AsyncMock(")
+        || v.starts_with("lambda ")
+        || v.starts_with("lambda:")
+}
+
+fn is_non_callable_config_literal(val: &str) -> bool {
+    let v = val.trim();
+    if v.is_empty() || is_mock_or_callable_patch_val(v) {
+        return false;
+    }
+    if (v.starts_with('"') && v.ends_with('"'))
+        || (v.starts_with('\'') && v.ends_with('\''))
+        || v.starts_with("Path(")
+        || v.starts_with("pathlib.Path(")
+        || v.contains("tmp_path")
+        || matches!(v, "True" | "False" | "None")
+    {
+        return true;
+    }
+    let num = v.strip_prefix('-').unwrap_or(v);
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn unquote_simple(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn is_constant_or_config_patch(marker: &str, arg: &str) -> bool {
+    if !matches!(marker, "monkeypatch.setattr(" | "patch.object(" | "patch(") {
+        return false;
+    }
+    let parts = split_top_level_args(arg);
+    if parts.len() == 3 {
+        let attr = unquote_simple(&parts[1]);
+        let val = &parts[2];
+        if is_mock_or_callable_patch_val(val) {
+            return false;
+        }
+        return is_upper_snake_case(attr) || is_non_callable_config_literal(val);
+    }
+    if parts.len() == 2 {
+        let target = unquote_simple(&parts[0]);
+        let val = &parts[1];
+        if is_mock_or_callable_patch_val(val) {
+            return false;
+        }
+        let last = target.rsplit('.').next().unwrap_or(target);
+        return is_upper_snake_case(last) || is_non_callable_config_literal(val);
+    }
+    false
+}
+
+fn delegated_helper_call_args(
+    stmt: &str,
+    sut_names: &BTreeSet<String>,
+    asserting_helpers: &BTreeSet<String>,
+) -> Vec<(String, bool)> {
     let sut_short_names: BTreeSet<&str> = sut_names
         .iter()
         .map(|n| n.rsplit('.').next().unwrap_or(n).rsplit("::").next().unwrap_or(n))
@@ -1827,8 +2002,13 @@ fn delegated_helper_call_args(stmt: &str, sut_names: &BTreeSet<String>) -> Vec<S
                 );
                 let is_mock_verify = name == "Verify" && receiver.is_some();
                 let is_sut_call = sut_names.contains(name) || sut_short_names.contains(name);
-                if is_delegated_helper_name(name) && !framework_receiver && !is_mock_verify && !is_sut_call {
-                    out.push(extract_balanced_args(stmt, i));
+                let from_body = asserting_helpers.contains(name);
+                if (is_delegated_helper_name(name) || from_body)
+                    && !framework_receiver
+                    && !is_mock_verify
+                    && !is_sut_call
+                {
+                    out.push((extract_balanced_args(stmt, i), from_body));
                 }
             }
         }
@@ -3471,6 +3651,7 @@ pub(super) fn compute_taint_signals(
     let mut relational_assert_count = 0usize;
     let mut presence_only_assert_count = 0usize;
 
+    let asserting_helpers = extract_asserting_helper_names(language, inlined_helpers);
     let all_stmts: Vec<LogicalStmt> = expand_control_statements(
         inlined_helpers
             .iter()
@@ -3527,12 +3708,12 @@ pub(super) fn compute_taint_signals(
         read_mock_verify_count += count_read_mock_verifies(language, stmt);
         let mut delegated_matched = false;
         if !is_assertion_stmt(language, stmt) && split_assignment(stmt).is_none() {
-            for args in delegated_helper_call_args(stmt, &sut_names) {
+            for (args, from_body) in delegated_helper_call_args(stmt, &sut_names, &asserting_helpers) {
                 let tainted = expr_calls_sut(&args, &sut_names).is_some()
                     || extract_identifiers(&args)
                         .iter()
                         .any(|id| env.get(id).is_some_and(|f| (f & TAINT_SUT_RET) != 0));
-                if tainted || count_top_level_args(&args) >= 2 {
+                if from_body || tainted || count_top_level_args(&args) >= 2 {
                     delegated_helper_assert_count += 1;
                     delegated_matched = true;
                     if tainted {
@@ -3557,6 +3738,9 @@ pub(super) fn compute_taint_signals(
                 "Mock::given(",
             ] {
                 if let Some(arg) = extract_call_arg(stmt, marker) {
+                    if is_constant_or_config_patch(marker, &arg) {
+                        continue;
+                    }
                     let hit_sym = sut_names.iter().any(|n| {
                         let short = n.rsplit('.').next().unwrap_or(n).rsplit("::").next().unwrap_or(n);
                         short.len() >= 3 && contains_ident(&arg, short)

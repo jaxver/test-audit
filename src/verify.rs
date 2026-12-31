@@ -137,13 +137,23 @@ pub fn resolve_verify_script(root: &Path) -> Result<PathBuf, ToolError> {
         return Err(ToolError(format!("TEST_AUDIT_VERIFY_SCRIPT not found: {}", p.display())));
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(root.join("ml/verify_top_k.py"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("ml/verify_top_k.py"));
+    }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("../../ml/verify_top_k.py"));
-            candidates.push(exe_dir.join("../share/test-audit/ml/verify_top_k.py"));
+        let mut dir = exe.parent();
+        for _ in 0..=3 {
+            if let Some(d) = dir {
+                candidates.push(d.join("ml/verify_top_k.py"));
+                candidates.push(d.join("share/test-audit/ml/verify_top_k.py"));
+                dir = d.parent();
+            } else {
+                break;
+            }
         }
     }
-    candidates.push(root.join("ml/verify_top_k.py"));
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("ml/verify_top_k.py"));
     for c in candidates {
         if c.is_file() {
             return Ok(c);

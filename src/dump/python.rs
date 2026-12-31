@@ -159,6 +159,9 @@ fn is_non_production_py(path: &str) -> bool {
 }
 
 pub(super) fn is_non_production_cs(path: &str) -> bool {
+    if crate::diff::is_generated_or_ignored_path(path) {
+        return true;
+    }
     let parts: Vec<String> = path.split('/').map(|s| s.to_lowercase()).collect();
     if parts.iter().any(|seg| {
         seg == "tests"
@@ -1076,21 +1079,124 @@ fn simple_signals_python(test_node: &Rc<PyNode>, helpers: &[Rc<PyNode>], rules: 
 }
 
 
+fn build_filtered_py_index(
+    root: &Path,
+    all_files: &[String],
+    target_tests: &HashSet<String>,
+    extra_prod: Option<&HashSet<String>>,
+) -> Result<(PyProdIndex, HashMap<String, Rc<PySourceFile>>), ToolError> {
+    let source_roots = py_source_roots(root, all_files);
+    let mut loaded_tests: HashMap<String, Rc<PySourceFile>> = HashMap::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut seen_conftest: HashSet<String> = HashSet::new();
+
+    if let Some(ep) = extra_prod {
+        for p in ep {
+            if p.ends_with(".py") && !is_non_production_py(p) && queued.insert(p.clone()) {
+                queue.push_back((p.clone(), 0));
+            }
+        }
+    }
+
+    let enqueue_imports = |sf: &PySourceFile, depth: usize, root: &Path, source_roots: &[String], queue: &mut VecDeque<(String, usize)>, queued: &mut HashSet<String>| {
+        if depth > 1 {
+            return;
+        }
+        for (target, _member) in sf.module.imports.values() {
+            if let Some(resolved) = resolve_py_module(root, source_roots, &sf.path, target) {
+                if !is_non_production_py(&resolved) && queued.insert(resolved.clone()) {
+                    queue.push_back((resolved, depth));
+                }
+            } else if let Some((head, _)) = target.rsplit_once('.') {
+                if let Some(resolved) = resolve_py_module(root, source_roots, &sf.path, head) {
+                    if !is_non_production_py(&resolved) && queued.insert(resolved.clone()) {
+                        queue.push_back((resolved, depth));
+                    }
+                }
+            }
+        }
+    };
+
+    for path in all_files {
+        if !path.ends_with(".py") || !target_tests.contains(path) || !is_python_test_file(path) {
+            continue;
+        }
+        let Some(sf) = PySourceFile::load(root, path)? else { continue };
+        enqueue_imports(&sf, 0, root, &source_roots, &mut queue, &mut queued);
+        let parts: Vec<&str> = path.split('/').collect();
+        let dirparts = &parts[..parts.len().saturating_sub(1)];
+        for i in (0..=dirparts.len()).rev() {
+            let mut cparts = dirparts[..i].to_vec();
+            cparts.push("conftest.py");
+            let cand = cparts.join("/");
+            if root.join(&cand).is_file() && seen_conftest.insert(cand.clone()) {
+                if let Some(cf) = PySourceFile::load(root, &cand)? {
+                    enqueue_imports(&cf, 0, root, &source_roots, &mut queue, &mut queued);
+                }
+            }
+        }
+        loaded_tests.insert(path.clone(), sf);
+    }
+
+    // Bounded BFS: direct imports (depth=0) + 1-hop re-exports (depth=1), capped at 128 modules.
+    let mut index = PyProdIndex {
+        source_roots,
+        symbols: Vec::new(),
+        modules: HashMap::new(),
+    };
+    let mut loaded_count = 0usize;
+    while let Some((prod_path, depth)) = queue.pop_front() {
+        if loaded_count >= 128 {
+            break;
+        }
+        let Some(sf) = PySourceFile::load(root, &prod_path)? else { continue };
+        loaded_count += 1;
+        if depth == 0 {
+            enqueue_imports(&sf, 1, root, &index.source_roots, &mut queue, &mut queued);
+        }
+        index.add_module(&sf);
+    }
+    Ok((index, loaded_tests))
+}
+
+#[allow(dead_code)]
 pub(super) fn collect_records(
     root: &Path,
     repo_id: &str,
     all_files: &[String],
 ) -> Result<Vec<DumpRecord>, ToolError> {
-    let py_index = PyProdIndex::build(root, all_files)?;
+    collect_records_filtered(root, repo_id, all_files, None, None)
+}
+
+pub(super) fn collect_records_filtered(
+    root: &Path,
+    repo_id: &str,
+    all_files: &[String],
+    target_tests: Option<&HashSet<String>>,
+    extra_prod: Option<&HashSet<String>>,
+) -> Result<Vec<DumpRecord>, ToolError> {
+    let (py_index, preloaded_tests) = match target_tests {
+        Some(tset) => build_filtered_py_index(root, all_files, tset, extra_prod)?,
+        None => (PyProdIndex::build(root, all_files)?, HashMap::new()),
+    };
     let mut records: Vec<DumpRecord> = Vec::new();
     let mut helper_collector = PyHelperCollector::new(root, py_index.source_roots.clone());
+    let mut scanner = Scanner::new(root);
     // Python files
     for path in all_files {
         if !path.ends_with(".py") || !is_python_test_file(path) { continue; }
-        let sf = match PySourceFile::load(root, path)? { Some(x) => x, None => continue };
+        if let Some(tset) = target_tests {
+            if !tset.contains(path) {
+                continue;
+            }
+        }
+        let sf = match preloaded_tests.get(path) {
+            Some(s) => s.clone(),
+            None => match PySourceFile::load(root, path)? { Some(x) => x, None => continue },
+        };
         let entries = py_test_entries(&sf);
         if entries.is_empty() { continue; }
-        let mut scanner = Scanner::new(root);
         let findings = scanner.scan_file(path)?;
         let mut rules_by_test: HashMap<String, Vec<String>> = HashMap::new();
         for f in findings {
@@ -1113,6 +1219,27 @@ pub(super) fn collect_records(
             let mut helper_nodes: Vec<(Rc<PySourceFile>, Rc<PyNode>)> = Vec::new();
             {
                 let local_defs = collect_py_defs(&sf, owner.as_ref());
+                let mut is_cand: HashSet<String> = local_defs
+                    .map
+                    .iter()
+                    .filter(|(k, d)| is_helper_candidate(k, d))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for _ in 0..2 {
+                    let mut add = Vec::new();
+                    for (k, d) in &local_defs.map {
+                        if !is_cand.contains(k)
+                            && !d.name_starts_test_py()
+                            && py_call_names(d).iter().any(|c| is_cand.contains(c))
+                        {
+                            add.push(k.clone());
+                        }
+                    }
+                    if add.is_empty() {
+                        break;
+                    }
+                    is_cand.extend(add);
+                }
                 let mut seen_names: HashSet<String> = HashSet::new();
                 let mut q: VecDeque<String> = VecDeque::new();
                 for c in py_call_names(&fn_node) { q.push_back(c); }
@@ -1120,7 +1247,7 @@ pub(super) fn collect_records(
                 while let Some(cn) = q.pop_front() {
                     if !seen_names.insert(cn.clone()) { continue; }
                     if let Some(d) = local_defs.map.get(&cn) {
-                        if is_helper_candidate(&cn, d) {
+                        if is_cand.contains(&cn) {
                             helper_nodes.push((local_defs.file.clone(), d.clone()));
                             for c2 in py_call_names(d) { q.push_back(c2); }
                             for p2 in py_all_params(d) { if let Some(d2) = local_defs.map.get(&p2) { if is_fixture_node(d2) { q.push_back(p2); } } }
@@ -1262,6 +1389,27 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         let full_start_byte = match &fn_node.kind { PyKind::FunctionDef { full_start_byte, .. } => *full_start_byte, _ => fn_node.start_byte };
         let normalized = normalize_python_code(&sf, full_start_byte, fn_node.end_byte, &orig_name);
         let local_defs = collect_py_defs(&sf, owner.as_ref());
+        let mut is_cand: HashSet<String> = local_defs
+            .map
+            .iter()
+            .filter(|(k, d)| is_helper_candidate(k, d))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for _ in 0..2 {
+            let mut add = Vec::new();
+            for (k, d) in &local_defs.map {
+                if !is_cand.contains(k)
+                    && !d.name_starts_test_py()
+                    && py_call_names(d).iter().any(|c| is_cand.contains(c))
+                {
+                    add.push(k.clone());
+                }
+            }
+            if add.is_empty() {
+                break;
+            }
+            is_cand.extend(add);
+        }
         let mut helper_nodes: Vec<Rc<PyNode>> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut q: VecDeque<String> = VecDeque::new();
@@ -1269,7 +1417,7 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         while let Some(cn) = q.pop_front() {
             if !seen_names.insert(cn.clone()) { continue; }
             if let Some(d) = local_defs.map.get(&cn) {
-                if is_helper_candidate(&cn, d) {
+                if is_cand.contains(&cn) {
                     helper_nodes.push(d.clone());
                     for c2 in py_call_names(d) { q.push_back(c2); }
                 }

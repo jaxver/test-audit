@@ -72,6 +72,7 @@ def test_python_verify_top_k_proves_smoke_and_passes_strong(tmp_path: Path) -> N
     proc = subprocess.run(
         [sys.executable, str(VERIFY_SCRIPT), "--root", str(tmp_path), "--top-k", "2", "--max-mutants", "5", "--timeout", "30"],
         input="\n".join(json.dumps(r) for r in records) + "\n",
+        env={**os.environ, "TEST_AUDIT_SITE_BUNDLE": "none"},
         capture_output=True,
         text=True,
         check=False,
@@ -192,7 +193,11 @@ def test_fail_fast_exits_on_first_assert_kill(tmp_path: Path) -> None:
     }
     proc = subprocess.run(
         [sys.executable, str(VERIFY_SCRIPT), "--root", str(root), "--top-k", "1", "--max-mutants", "20", "--timeout", "30"],
-        input=json.dumps(rec) + "\n", capture_output=True, text=True, check=False,
+        input=json.dumps(rec) + "\n",
+        env={**os.environ, "TEST_AUDIT_SITE_BUNDLE": "none"},
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert proc.returncode == 0, proc.stderr
     item = json.loads(proc.stdout)["verified"][0]
@@ -204,7 +209,11 @@ def test_fail_fast_exits_on_first_assert_kill(tmp_path: Path) -> None:
 
     proc2 = subprocess.run(
         [sys.executable, str(VERIFY_SCRIPT), "--root", str(root), "--top-k", "1", "--max-mutants", "20", "--timeout", "30", "--no-fail-fast"],
-        input=json.dumps(rec) + "\n", capture_output=True, text=True, check=False,
+        input=json.dumps(rec) + "\n",
+        env={**os.environ, "TEST_AUDIT_SITE_BUNDLE": "none"},
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert proc2.returncode == 0, proc2.stderr
     item2 = json.loads(proc2.stdout)["verified"][0]
@@ -213,6 +222,21 @@ def test_fail_fast_exits_on_first_assert_kill(tmp_path: Path) -> None:
     assert item2["mutants_run"] > 1
     assert item2["mutants_run"] >= 6
     assert item2["sac_counts"]["vb_valid"] >= 6
+
+    proc_site = subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT), "--root", str(root), "--top-k", "1", "--max-mutants", "20", "--timeout", "30"],
+        input=json.dumps(rec) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_site.returncode == 0, proc_site.stderr
+    item_site = json.loads(proc_site.stdout)["verified"][0]
+    assert item_site["verdict"] == "verified_ok", item_site
+    assert item_site["verdict_reason"] == "FAST_ASSERT_KILL"
+    assert item_site["early_exit"] is True
+    assert item_site["probe_order_source"] == "site_gbdt_native"
+    assert item_site["mutants_run"] < item2["mutants_run"]
 
 
 def test_defect_not_short_circuited(tmp_path: Path) -> None:
@@ -314,3 +338,83 @@ def test_fork_runner_parity_and_speed(tmp_path: Path) -> None:
     assert fork_results == sub_results, (fork_results, sub_results)
     assert "A" in fork_results and "S" in fork_results
     print(f"[verify] fork_runner speedup: subprocess={sub_s:.3f}s fork={fork_s:.3f}s factor={sub_s / max(fork_s, 1e-6):.2f}x")
+
+
+def test_site_gbdt_loads_without_sklearn_or_numpy() -> None:
+    """Frozen v3_site_ranker_bundle.json must score cleanly via pure stdlib."""
+    bundle = REPO_ROOT / "models" / "v3_site_ranker_bundle.json"
+    assert bundle.is_file()
+    code = (
+        "import json, sys\n"
+        "for mod in ('sklearn', 'numpy', 'torch', 'xgboost'):\n"
+        "    sys.modules[mod] = None\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'ml')!r})\n"
+        "import verify_top_k as vtk\n"
+        f"scorer = vtk._load_site_scorer({str(bundle)!r})\n"
+        "assert scorer is not None\n"
+        "assert getattr(scorer, 'order_source', None) == 'site_gbdt_native'\n"
+        "rec = {'language': 'python', 'test_code_normalized': 'assert f(1) == 2', "
+        "'resolved_sut': [{'code': 'def f(x):\\n    if x > 0:\\n        return x + 1\\n    return 0\\n', 'line_span': [1, 4]}], "
+        "'taint_signals': {'sut_branch_count': 1, 'sut_ret_value_assert_count': 1}}\n"
+        "cands = [(0, 'return-constant', 3), (1, 'relational-flip', 2)]\n"
+        "scores = scorer(cands, rec)\n"
+        "assert len(scores) == 2 and all(0.0 <= s <= 1.0 for s in scores), scores\n"
+        "print(json.dumps(scores))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout} stderr={proc.stderr}"
+    scores_stdlib = json.loads(proc.stdout)
+
+    # Compare against numpy-enabled path if available.
+    sys.path.insert(0, str(REPO_ROOT / "ml"))
+    from ml.v3.site_gbdt import extract_site_features, _candidate_site, _sut_code_of, _lookup_op_prior, score_compact_bundle
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    data = json.loads(bundle.read_text(encoding="utf-8"))
+    rec = {
+        "language": "python",
+        "test_code_normalized": "assert f(1) == 2",
+        "resolved_sut": [{"code": "def f(x):\n    if x > 0:\n        return x + 1\n    return 0\n", "line_span": [1, 4]}],
+        "taint_signals": {"sut_branch_count": 1, "sut_ret_value_assert_count": 1},
+    }
+    cands = [(0, "return-constant", 3), (1, "relational-flip", 2)]
+    names = list(data["feature_names"])
+    rows = []
+    ops = []
+    for c in cands:
+        site = _candidate_site(c, rec)
+        ops.append(str(site.get("op") or ""))
+        feats = extract_site_features(site, rec, _sut_code_of(rec))
+        rows.append([feats.get(n, 0.0) for n in names])
+    margins = score_compact_bundle(data, np.asarray(rows, dtype=np.float32))
+    w_g = float(data.get("blend_gbdt_weight", 0.25))
+    w_o = float(data.get("blend_op_weight", 0.75))
+    scores_np = [
+        w_g * (1.0 / (1.0 + float(np.exp(-np.clip(m, -50.0, 50.0))))) + w_o * float(_lookup_op_prior(data, op))
+        for m, op in zip(margins, ops)
+    ]
+    for a, b in zip(scores_stdlib, scores_np):
+        assert abs(a - b) < 1e-6, (a, b)
+
+
+def test_copy_isolated_hardlink_write_does_not_mutate_live_root(tmp_path: Path) -> None:
+    sys.path.insert(0, str(REPO_ROOT / "ml"))
+    import verify_top_k as vtk
+
+    live = tmp_path / "live"
+    live.mkdir()
+    src = live / "mod.py"
+    src.write_text("def x():\n    return 1\n", encoding="utf-8")
+    orig_inode = src.stat().st_ino
+    iso = vtk._copy_isolated(live)
+    try:
+        copied = iso / "repo" / "mod.py"
+        assert copied.is_file()
+        vtk._write_detached_text(copied, "def x():\n    return 999\n")
+        assert src.read_text(encoding="utf-8") == "def x():\n    return 1\n"
+        assert src.stat().st_ino == orig_inode
+    finally:
+        import shutil
+        shutil.rmtree(iso, ignore_errors=True)

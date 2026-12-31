@@ -1159,16 +1159,63 @@ fn resolve_rust_test(raw: &RustTestRaw, idx: &RustProdIndex) -> (Vec<SutEntry>, 
     (out, key_counts)
 }
 
+#[allow(dead_code)]
 pub(super) fn collect_records(
     root: &Path,
     repo_id: &str,
     all_files: &[String],
 ) -> Result<Vec<DumpRecord>, ToolError> {
-    let idx = RustProdIndex::build(root, all_files)?;
+    collect_records_filtered(root, repo_id, all_files, None, None)
+}
+
+pub(super) fn collect_records_filtered(
+    root: &Path,
+    repo_id: &str,
+    all_files: &[String],
+    target_tests: Option<&HashSet<String>>,
+    extra_prod: Option<&HashSet<String>>,
+) -> Result<Vec<DumpRecord>, ToolError> {
+    let filtered_files: Vec<String>;
+    let index_files: &[String] = match target_tests {
+        Some(tset) => {
+            let mut dirs: HashSet<String> = HashSet::new();
+            for p in tset.iter().filter(|p| p.ends_with(".rs")) {
+                if let Some((parent, _)) = p.rsplit_once('/') {
+                    dirs.insert(parent.to_string());
+                    if let Some((gp, _)) = parent.rsplit_once('/') {
+                        dirs.insert(gp.to_string());
+                    }
+                } else {
+                    dirs.insert(String::new());
+                }
+            }
+            filtered_files = all_files
+                .iter()
+                .filter(|p| {
+                    if !is_rust_source(p) || crate::diff::is_generated_or_ignored_path(p) {
+                        return false;
+                    }
+                    if tset.contains(*p) || extra_prod.is_some_and(|ep| ep.contains(*p)) {
+                        return true;
+                    }
+                    dirs.iter().any(|d| d.is_empty() || p.starts_with(&format!("{d}/")))
+                })
+                .cloned()
+                .collect();
+            &filtered_files
+        }
+        None => all_files,
+    };
+    let idx = RustProdIndex::build(root, index_files)?;
     let mut raw_tests: Vec<RustTestRaw> = Vec::new();
     for path in all_files {
         if !is_rust_source(path) {
             continue;
+        }
+        if let Some(tset) = target_tests {
+            if !tset.contains(path) {
+                continue;
+            }
         }
         let src = read_utf8_strip_bom(root, path)?;
         let Some(tree) = parse_rust_tree(&src) else {

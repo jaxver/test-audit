@@ -330,3 +330,147 @@ fn diff_base_extraction_seeds_sut_context_from_all_same_file_records() {
     assert!(!stdout.contains("[diff-assertion-weakened] test_keep"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diff_monkeypatch_upper_snake_constant_not_flagged_as_mock_bypass() {
+    let dir = git_repo("const-patch");
+    fs::write(
+        dir.join("src/linter.py"),
+        "DEFAULT_BASELINE = 'baseline.json'\n\ndef run_lint(path=None):\n    return path or DEFAULT_BASELINE\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/test_linter.py"),
+        "from linter import run_lint\nimport linter\n\ndef test_lint(monkeypatch, tmp_path):\n    assert run_lint() == 'baseline.json'\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("tests/test_linter.py"),
+        "from linter import run_lint\nimport linter\n\ndef test_lint(monkeypatch, tmp_path):\n    monkeypatch.setattr(linter, 'DEFAULT_BASELINE', tmp_path / 'b.json')\n    assert run_lint() == tmp_path / 'b.json'\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(!stdout.contains("prod_to_mock_bypass"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_deleted_tests_detected_and_honored_by_assert_weakened_trailer() {
+    let dir = git_repo("deleted-tests");
+    fs::write(dir.join("src/calc.py"), "def compute(x):\n    return x + 1\n").unwrap();
+    fs::write(
+        dir.join("tests/test_calc.py"),
+        "from calc import compute\n\ndef test_keep():\n    assert compute(1) == 2\n\ndef test_gone():\n    assert compute(2) == 3\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("tests/test_calc.py"),
+        "from calc import compute\n\ndef test_keep():\n    assert compute(1) == 2\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("[diff-test-deleted]"), "stdout={stdout}");
+    assert!(stdout.contains("test_gone"), "stdout={stdout}");
+
+    // Commit with Assert-Weakened: trailer -> acknowledged info, exit 0.
+    commit_all(&dir, "refactor calc tests\n\nAssert-Weakened: removed obsolete test_gone");
+    let out2 = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD~1", "--check"])
+        .output()
+        .unwrap();
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert_eq!(out2.status.code(), Some(0), "stdout={stdout2} stderr={}", String::from_utf8_lossy(&out2.stderr));
+    assert!(stdout2.contains("[diff-test-deleted-acknowledged]"), "stdout={stdout2}");
+
+    let json_out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD~1", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "stderr={}", String::from_utf8_lossy(&json_out.stderr));
+    let val: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("json");
+    let dt = val.get("test_functions_deleted").and_then(|v| v.as_array()).expect("test_functions_deleted array");
+    assert_eq!(dt.len(), 1, "{:?}", val);
+    assert_eq!(dt[0]["test_id"], "test_gone");
+    assert_eq!(dt[0]["acknowledged"], true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_csharp_cross_file_helper_recovers_dependent_test_and_excludes_generated() {
+    let dir = git_repo("cs-cross-helper");
+    fs::create_dir_all(dir.join("App/Generated")).unwrap();
+    fs::create_dir_all(dir.join("App.Tests/Preflight")).unwrap();
+    fs::write(
+        dir.join("App/Generated/Contracts.g.cs"),
+        "namespace App { public class GeneratedDto { public int Id { get; set; } } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("App/Service.cs"),
+        "namespace App {\n  public class Service {\n    public int Compute(int x) => x + 1;\n    public int Other(int x) => x - 1;\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("App.Tests/Preflight/Harness.cs"),
+        "namespace App.Tests.Preflight {\n  public class Harness { public static int Run() => 1; }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("App.Tests/Preflight/FlowTests.cs"),
+        "using App;\nusing Xunit;\nnamespace App.Tests.Preflight {\n  public class FlowTests {\n    [Fact]\n    public void UsesHarness() {\n      var s = new Service();\n      Assert.Equal(2, s.Compute(Harness.Run()));\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("App.Tests/Preflight/Harness.cs"),
+        "namespace App.Tests.Preflight {\n  public class Harness { public static int Run() => 2; }\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--dump-pairs"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rec: serde_json::Value = serde_json::from_str(stdout.lines().next().expect("record")).expect("json");
+    assert_eq!(rec["file_path"], "App.Tests/Preflight/FlowTests.cs");
+    let suts = rec["resolved_sut"].as_array().unwrap();
+    assert!(suts.iter().any(|s| s["symbol"] == "Service.Compute"), "{:?}", suts);
+    assert!(!suts.iter().any(|s| s["symbol"] == "Service"), "should scope to member, not class: {:?}", suts);
+    assert!(!suts.iter().any(|s| s["path"].as_str().unwrap_or("").contains("Contracts.g.cs")), "{:?}", suts);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_csharp_same_file_helper_credits_assertions() {
+    let dir = git_repo("cs-helper-credit");
+    fs::create_dir_all(dir.join("App.Tests")).unwrap();
+    fs::write(
+        dir.join("App.Tests/JourneyTests.cs"),
+        "using Xunit;\nnamespace App.Tests {\n  public class JourneyTests {\n    private void RunFeedbackAsync(int x) {\n      Assert.Equal(2, x);\n    }\n    [Fact]\n    public void FeedbackWorks() {\n      RunFeedbackAsync(2);\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--dump-pairs"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rec: serde_json::Value = serde_json::from_str(stdout.lines().next().expect("record")).expect("json");
+    assert!(rec["static_signals"]["assertions"].as_u64().unwrap() >= 1, "{:?}", rec["static_signals"]);
+    assert!(rec["taint_signals"]["delegated_helper_assert_count"].as_u64().unwrap() >= 1, "{:?}", rec["taint_signals"]);
+    let _ = fs::remove_dir_all(&dir);
+}

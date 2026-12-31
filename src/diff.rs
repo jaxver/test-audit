@@ -142,6 +142,114 @@ pub fn collect_changed(root: &Path, base: &str, staged: bool, committed_only: bo
 }
 
 
+pub fn collect_deleted_files(root: &Path, base: &str, staged: bool, committed_only: bool) -> Result<Vec<String>, DiffError> {
+    let prefix = git(root, &["rev-parse", "--show-prefix"]).map_err(DiffError::Tool)?;
+    let prefix = prefix.trim();
+    let text = if staged {
+        git(root, &["diff", "--cached", "--name-only", "--diff-filter=D", "-M"]).map_err(DiffError::Tool)?
+    } else {
+        let mb = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge-base", base, "HEAD"])
+            .output()
+            .map_err(|e| DiffError::Tool(ToolError(format!("failed to run git: {}", e))))?;
+        if !mb.status.success() {
+            return Err(DiffError::BadRef(format!(
+                "git merge-base failed for '{}' — in shallow CI clones, set fetch-depth: 0 or run 'git fetch origin main --deepen=100'",
+                base
+            )));
+        }
+        let merge_sha = String::from_utf8_lossy(&mb.stdout).trim().to_string();
+        let mut args: Vec<&str> = vec!["diff", "--name-only", "--diff-filter=D", "-M"];
+        args.push(&merge_sha);
+        if committed_only {
+            args.push("HEAD");
+        }
+        git(root, &args).map_err(DiffError::Tool)?
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(rel) = prefix_strip(p, prefix) {
+            out.push(rel);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+pub fn extract_assert_weakened_trailer(root: &Path) -> Option<String> {
+    let msg = git(root, &["log", "-1", "--format=%B", "HEAD"]).ok()?;
+    let lines: Vec<String> = msg
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Assert-Weakened:") {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join(" | "))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeletedTestFinding {
+    pub file_path: String,
+    pub test_id: String,
+    pub base_assertions: usize,
+    pub acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledgement: Option<String>,
+}
+
+pub fn detect_deleted_tests(
+    base_records: &[DumpRecord],
+    all_file_head_records: &[DumpRecord],
+    acknowledgement: Option<&str>,
+) -> Vec<DeletedTestFinding> {
+    use std::collections::HashSet;
+    let base_ids: HashSet<&str> = base_records.iter().map(|r| r.test_id.as_str()).collect();
+    let head_ids: HashSet<&str> = all_file_head_records.iter().map(|r| r.test_id.as_str()).collect();
+    let new_head_bodies: HashSet<&str> = all_file_head_records
+        .iter()
+        .filter(|r| !base_ids.contains(r.test_id.as_str()))
+        .map(|r| r.test_code_normalized.trim())
+        .filter(|b| !b.is_empty())
+        .collect();
+    let ack_str = acknowledgement.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let acknowledged = ack_str.is_some();
+    let mut out = Vec::new();
+    for b in base_records {
+        if head_ids.contains(b.test_id.as_str()) {
+            continue;
+        }
+        // Pure rename within the same file preserves normalized body verbatim.
+        if new_head_bodies.contains(b.test_code_normalized.trim()) {
+            continue;
+        }
+        out.push(DeletedTestFinding {
+            file_path: b.file_path.clone(),
+            test_id: b.test_id.clone(),
+            base_assertions: b.static_signals.assertions,
+            acknowledged,
+            acknowledgement: ack_str.clone(),
+        });
+    }
+    out.sort_by(|a, b| (a.file_path.as_str(), a.test_id.as_str()).cmp(&(b.file_path.as_str(), b.test_id.as_str())));
+    out
+}
+
 pub fn git_show_file(root: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
     let mut path = rel_path.to_string();
     if let Ok(prefix_out) = Command::new("git")
@@ -562,6 +670,125 @@ pub fn detect_assertion_weakening(
     deltas
 }
 
+fn helper_has_assertion(language: &str, helper_code: &str) -> bool {
+    let lower = helper_code.to_lowercase();
+    match language {
+        "python" | "py" => {
+            lower.contains("assert ")
+                || lower.contains("assert(")
+                || lower.contains("pytest.fail(")
+                || lower.contains("pytest.raises(")
+                || lower.contains("self.assert")
+        }
+        "csharp" | "cs" => {
+            lower.contains("assert.")
+                || lower.contains(".should(")
+                || lower.contains(".shouldbe")
+                || lower.contains(".verify(")
+                || lower.contains("assertclean")
+        }
+        "typescript" | "ts" | "tsx" | "javascript" => {
+            lower.contains("expect(") || lower.contains("assert(") || lower.contains("assert.")
+        }
+        "rust" | "rs" => {
+            lower.contains("assert!(") || lower.contains("assert_eq!(") || lower.contains("assert_ne!(")
+        }
+        _ => lower.contains("assert"),
+    }
+}
+
+fn same_sut_or_stem(a: &DumpRecord, b: &DumpRecord) -> bool {
+    if let (Some(sa), Some(sb)) = (a.sut_file_path.as_deref(), b.sut_file_path.as_deref()) {
+        if !sa.is_empty() && sa == sb {
+            return true;
+        }
+    }
+    let stem = |p: &str| {
+        let fname = p.rsplit('/').next().unwrap_or(p);
+        let no_ext = fname.rsplit_once('.').map(|(s, _)| s).unwrap_or(fname);
+        let s = no_ext.strip_prefix("test_").unwrap_or(no_ext);
+        let s = s.strip_suffix("_test").unwrap_or(s);
+        let s = s.strip_suffix("Tests").unwrap_or(s);
+        s.strip_suffix("Test").unwrap_or(s).to_lowercase()
+    };
+    let sa = stem(&a.file_path);
+    let sb = stem(&b.file_path);
+    !sa.is_empty() && sa == sb
+}
+
+/// Context-aware weakening detector that suppresses pure `assertions_deleted`
+/// when assertions moved into a newly added asserting helper or net assertions
+/// across the file / matching new PR tests did not decrease.
+pub fn detect_assertion_weakening_with_context(
+    base_records: &[DumpRecord],
+    head_records: &[DumpRecord],
+    all_file_head_records: &[DumpRecord],
+    pr_new_test_records: &[DumpRecord],
+) -> Vec<AssertionDelta> {
+    use std::collections::HashSet;
+    let raw = detect_assertion_weakening(base_records, head_records);
+    if raw.is_empty() {
+        return raw;
+    }
+    let base_ids: HashSet<&str> = base_records.iter().map(|r| r.test_id.as_str()).collect();
+    let file_has_new_test = all_file_head_records
+        .iter()
+        .any(|r| !base_ids.contains(r.test_id.as_str()));
+    let sum_base_file: usize = base_records.iter().map(|r| r.static_signals.assertions).sum();
+    let sum_head_file: usize = all_file_head_records.iter().map(|r| r.static_signals.assertions).sum();
+    let mut out = Vec::with_capacity(raw.len());
+    for d in raw {
+        if d.reasons.len() == 1 && d.reasons[0] == "assertions_deleted" && d.head_assertions > 0 {
+            let base_rec = base_records
+                .iter()
+                .find(|b| b.test_id == d.test_id && b.file_path == d.file_path)
+                .or_else(|| base_records.iter().find(|b| b.test_id == d.test_id));
+            let head_rec = head_records
+                .iter()
+                .find(|h| h.test_id == d.test_id && h.file_path == d.file_path)
+                .or_else(|| head_records.iter().find(|h| h.test_id == d.test_id));
+            if let (Some(b), Some(h)) = (base_rec, head_rec) {
+                let base_helpers: HashSet<&str> = b.inlined_helpers.iter().map(|s| s.trim()).collect();
+                let new_asserting_helper = h.inlined_helpers.iter().any(|hs| {
+                    !base_helpers.contains(hs.trim()) && helper_has_assertion(&h.language, hs)
+                });
+                let file_net_ok = file_has_new_test && sum_head_file >= sum_base_file;
+                let cross_file_new_asserts: usize = pr_new_test_records
+                    .iter()
+                    .filter(|nr| nr.file_path != h.file_path && (same_sut_or_stem(b, nr) || same_sut_or_stem(h, nr)))
+                    .map(|nr| nr.static_signals.assertions)
+                    .sum();
+                let deficit = d.base_assertions.saturating_sub(d.head_assertions);
+                let cross_file_ok = cross_file_new_asserts >= deficit && cross_file_new_asserts > 0;
+                if new_asserting_helper || file_net_ok || cross_file_ok {
+                    continue;
+                }
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+pub fn is_generated_or_ignored_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        let low = seg.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "generated" | "obj" | "bin" | "node_modules" | ".venv" | "venv" | "target" | "__pycache__"
+        ) {
+            return true;
+        }
+    }
+    let name = parts.last().copied().unwrap_or(norm.as_str()).to_ascii_lowercase();
+    name.ends_with(".g.cs")
+        || name.ends_with(".designer.cs")
+        || name.ends_with(".generated.cs")
+        || name == "portshim.cs"
+}
+
 pub fn is_source_file(path: &str) -> bool {
     matches!(
         path.rsplit('.').next(),
@@ -579,7 +806,163 @@ pub fn path_overlaps_hunks(path: &str, ranges: &[[u32; 2]], span: [usize; 2]) ->
     ranges.iter().any(|r| (r[0] as u64) <= e && (r[1] as u64) >= s)
 }
 
-/// Extract function/method symbols whose spans overlap changed hunks (plus the file stem).
+fn is_generic_filter_token(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "__init__"
+            | "main"
+            | "run"
+            | "init"
+            | "setup"
+            | "parse"
+            | "load"
+            | "save"
+            | "build"
+            | "render"
+            | "check"
+            | "format"
+            | "start"
+            | "stop"
+            | "close"
+            | "open"
+            | "update"
+            | "create"
+            | "delete"
+            | "handle"
+            | "execute"
+            | "process"
+            | "compute"
+            | "helper"
+            | "helpers"
+            | "default"
+            | "config"
+            | "status"
+            | "result"
+            | "report"
+            | "cli"
+            | "app"
+            | "utils"
+            | "common"
+            | "types"
+            | "models"
+            | "mod"
+            | "lib"
+            | "index"
+    )
+}
+
+/// Extract conservative, high-specificity tokens for Phase B file-level pre-filtering.
+pub fn changed_file_filter_tokens(abs_path: &Path, ranges: &[[u32; 2]]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let ext = abs_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = abs_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let parent_name = abs_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    let push_if_good = |s: &str, min_len: usize, out: &mut Vec<String>| {
+        if s.len() >= min_len && !is_generic_filter_token(s) {
+            out.push(s.to_string());
+        }
+    };
+
+    if ext == "py" {
+        if stem == "__init__" {
+            push_if_good(parent_name, 3, &mut out);
+        } else if !stem.is_empty() && !is_generic_filter_token(stem) {
+            out.push(stem.to_string());
+            return out;
+        }
+    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx") {
+        if matches!(stem, "mod" | "lib" | "index") {
+            push_if_good(parent_name, 3, &mut out);
+        } else {
+            push_if_good(stem, 3, &mut out);
+        }
+    } else if !stem.is_empty() {
+        out.push(stem.to_string());
+    }
+
+    let src = match std::fs::read_to_string(abs_path) {
+        Ok(s) => s,
+        Err(_) => {
+            out.sort();
+            out.dedup();
+            return out;
+        }
+    };
+    let mut parser = tree_sitter::Parser::new();
+    let ok = match ext {
+        "rs" => parser.set_language(&tree_sitter_rust::LANGUAGE.into()).is_ok(),
+        "py" => parser.set_language(&tree_sitter_python::LANGUAGE.into()).is_ok(),
+        "cs" => parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).is_ok(),
+        "ts" | "tsx" => parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()).is_ok(),
+        _ => false,
+    };
+    if !ok {
+        out.sort();
+        out.dedup();
+        return out;
+    }
+    let Some(tree) = parser.parse(&src, None) else {
+        out.sort();
+        out.dedup();
+        return out;
+    };
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        let is_type = matches!(
+            kind,
+            "class_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "interface_declaration"
+                | "class_definition"
+                | "struct_item"
+                | "enum_item"
+                | "impl_item"
+        );
+        let is_fn = kind.contains("function") || kind.contains("method") || kind == "function_item";
+        let want = match ext {
+            "cs" => is_type,
+            "py" => (is_type || is_fn) && node.parent().is_some_and(|p| p.kind() == "module"),
+            _ => is_type || is_fn,
+        };
+        if want {
+            let start = (node.start_position().row + 1) as u32;
+            let end = (node.end_position().row + 1) as u32;
+            if ranges.iter().any(|r| r[0] <= end && r[1] >= start) {
+                let min_len = match ext {
+                    "cs" => 3,
+                    "py" => 6,
+                    _ => 5,
+                };
+                if let Some(name) = node.child_by_field_name("name") {
+                    let txt = src.get(name.byte_range()).unwrap_or("");
+                    push_if_good(txt, min_len, &mut out);
+                } else if kind == "impl_item" {
+                    if let Some(ty) = node.child_by_field_name("type") {
+                        let txt = src.get(ty.byte_range()).unwrap_or("").trim();
+                        push_if_good(txt, min_len, &mut out);
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Extract function/method and enclosing type symbols whose spans overlap changed hunks (plus the file stem).
 pub fn changed_symbols(abs_path: &Path, ranges: &[[u32; 2]]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if let Some(stem) = abs_path.file_stem().and_then(|s| s.to_str()) {
@@ -608,7 +991,18 @@ pub fn changed_symbols(abs_path: &Path, ranges: &[[u32; 2]]) -> Vec<String> {
     while let Some(node) = stack.pop() {
         let kind = node.kind();
         let is_fn = kind.contains("function") || kind.contains("method") || kind == "function_item";
-        if is_fn {
+        let is_type = matches!(
+            kind,
+            "class_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "interface_declaration"
+                | "class_definition"
+                | "struct_item"
+                | "enum_item"
+                | "impl_item"
+        );
+        if is_fn || is_type {
             let start = (node.start_position().row + 1) as u32;
             let end = (node.end_position().row + 1) as u32;
             if ranges.iter().any(|r| r[0] <= end && r[1] >= start) {
@@ -616,6 +1010,13 @@ pub fn changed_symbols(abs_path: &Path, ranges: &[[u32; 2]]) -> Vec<String> {
                     let txt = src.get(name.byte_range()).unwrap_or("");
                     if !txt.is_empty() {
                         out.push(txt.to_string());
+                    }
+                } else if kind == "impl_item" {
+                    if let Some(ty) = node.child_by_field_name("type") {
+                        let txt = src.get(ty.byte_range()).unwrap_or("").trim();
+                        if !txt.is_empty() {
+                            out.push(txt.to_string());
+                        }
                     }
                 }
             }

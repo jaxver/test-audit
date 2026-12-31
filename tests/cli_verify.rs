@@ -670,3 +670,80 @@ fn referee_null_tau_block_language_audit_prioritized_in_verify() {
     let _ = fs::remove_file(&log);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn report_json_verify_refutes_audit_and_explain_has_neutral_model_ok_hint() {
+    let dir = temp_repo("report-refute");
+    let _ = std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["config", "user.email", "t@example.com"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["add", "-A"]).current_dir(&dir).output();
+    let _ = std::process::Command::new("git").args(["commit", "-q", "-m", "base"]).current_dir(&dir).output();
+    let script = referee_script(&dir);
+    let tree = "{\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],\"split_indices\":[0,0,0],\"split_conditions\":[0.5,0.4054651,1.38629436],\"default_left\":[0,0,0]}";
+    let bundle = write_referee_bundle(&dir, "bundle.json", tree, "0.95", "0.70", "{}");
+
+    // Without --explain: refuted audit is removed, verified/skipped/refuted_by_verify surfaced in JSON.
+    let out = Command::new(bin())
+        .env("TEST_AUDIT_VERIFY_SCRIPT", &script)
+        .env("MOCK_MODE", "ok")
+        .args([
+            "--root",
+            dir.to_str().unwrap(),
+            "--model-bundle",
+            bundle.to_str().unwrap(),
+            "--verify",
+            "--suite-rollup",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert!(v["refuted_by_verify"].as_u64().unwrap() >= 1, "{v}");
+    assert!(!v["verified"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v.get("skipped").and_then(|x| x.as_array()).is_some(), "{v}");
+    assert!(
+        v["findings"].as_array().unwrap().iter().all(|f| f["category"] != "model-audit"),
+        "refuted audit should be dropped without --explain: {v}"
+    );
+
+    // With --explain: model-ok rows carry neutral hint, never "likely defective".
+    let ok_bundle = write_referee_bundle(&dir, "ok_bundle.json", tree, "0.99", "0.95", "{}");
+    let out_exp = Command::new(bin())
+        .args([
+            "--root",
+            dir.to_str().unwrap(),
+            "--model-bundle",
+            ok_bundle.to_str().unwrap(),
+            "--explain",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_exp.status.success(), "stderr={}", String::from_utf8_lossy(&out_exp.stderr));
+    let arr: serde_json::Value = serde_json::from_slice(&out_exp.stdout).expect("json");
+    let ok_rows: Vec<&serde_json::Value> = arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["category"] == "model-ok")
+        .collect();
+    assert!(!ok_rows.is_empty(), "{arr}");
+    for r in ok_rows {
+        assert_eq!(r["hint"], "below audit threshold (model-ok)", "{r}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_script_auto_discovers_without_env_var() {
+    let dir = temp_repo("autodiscover");
+    let p = test_audit::verify::resolve_verify_script(&dir).expect("should auto-discover ml/verify_top_k.py");
+    assert!(p.is_file(), "{}", p.display());
+    assert!(p.ends_with("ml/verify_top_k.py"), "{}", p.display());
+    let _ = fs::remove_dir_all(&dir);
+}

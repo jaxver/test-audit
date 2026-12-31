@@ -100,8 +100,19 @@ pub fn rollup_by_sut(items: &[(&DumpRecord, &ModelFinding)], cfg: &RollupConfig)
         };
         let branch_pressure = (sum_value_asserts as f64 / sut_branch_count.max(1) as f64).min(1.0);
         let unobserved_fields: Vec<String> = f_ret.difference(&union_obs).cloned().collect();
+        let has_strong_ok_sibling = members.iter().any(|(rec, f)| {
+            f.tier == "ok"
+                && (rec.taint_signals.sut_ret_value_assert_count
+                    + rec.taint_signals.sut_stateful_observer_assert_count)
+                    >= 1
+        });
+        let coverage_ok = if field_cov_defined {
+            field_cov >= cfg.min_field_cov
+        } else {
+            has_strong_ok_sibling
+        };
         let suppress = members.len() >= cfg.min_siblings
-            && field_cov >= cfg.min_field_cov
+            && coverage_ok
             && branch_pressure >= cfg.min_branch_pressure;
 
         if suppress {
@@ -368,6 +379,37 @@ mod tests {
         let s = &report.sut_findings[0];
         assert_eq!(s.field_cov, 0.0);
         assert!(!s.field_cov_defined);
+    }
+
+    #[test]
+    fn scalar_sut_with_strong_ok_sibling_suppresses_audits() {
+        let a = rec(
+            "t1",
+            Some("src/check.py"),
+            Some("is_valid"),
+            &[],
+            &[],
+            2,
+            2,
+            &[],
+        );
+        let b = rec(
+            "t2",
+            Some("src/check.py"),
+            Some("is_valid"),
+            &[],
+            &[],
+            0,
+            2,
+            &[],
+        );
+        let fa = finding("t1", "ok", 0.1, "model-ok");
+        let fb = finding("t2", "audit", 0.6, "model-audit");
+        let items = vec![(&a, &fa), (&b, &fb)];
+        let report = rollup_by_sut(&items, &RollupConfig::default());
+        assert_eq!(report.suppressed_count, 1);
+        assert_eq!(report.retained_findings.len(), 1);
+        assert_eq!(report.retained_findings[0].test_id, "t1");
     }
 
     #[test]
