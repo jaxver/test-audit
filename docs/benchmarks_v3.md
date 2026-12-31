@@ -93,7 +93,17 @@ Trained and evaluated on **5,587** real behavioral mutant outcomes (`SURVIVED` /
 
 ---
 
-## 5. Known Limitations & Follow-Ups
+## 5. Packaged Frozen Bundles (`models/`)
+
+| File | Size | Role |
+| --- | ---: | --- |
+| `models/direct_v221_mono_lang_bundle.json` | `3.0 MiB` | Zero-Python Stage-1 `direct_v221_clean` native GBDT bundle (`43` `v22_clean` features + empirical-Bayes per-language Platt offsets); passed explicitly via `--model-bundle` |
+| `models/v221_cascade_config.json` | `679 B` | Fixed `climb_cv`-only Stage-1 cascade routing cutoffs (`tau_route_block=0.55`, `tau_route_audit=0.20`, `tau_route_balanced=0.15`) |
+| `models/v3_site_ranker_bundle.json` | `202.7 KiB` | Auto-loaded Stage-3 pure-Rust mutant ranker (`0.25 * site_gbdt_native + 0.75 * op_freq`, `53` features, `27` ops, `global_op_prior = 0.2917`) |
+
+---
+
+## 6. Known Limitations & Follow-Ups
 - **C# Stage 3 sample size:** Only `6` C# mixed SUTs fell in the `site_head` common intersection; harvesting additional real C# outcomes will tighten C# confidence intervals.
 - **Sibling-test kill matrix:** `evaluate_sibling_test_ordering` is implemented and unit-tested; benchmarking it empirically against `SAPIENT` affinity requires multi-test sibling kill matrices beyond single-test rows.
 - **Rust `const`/`static` outside-method mutations:** Deferred pending compile-time specialization alternatives to `OnceLock` schemata.
