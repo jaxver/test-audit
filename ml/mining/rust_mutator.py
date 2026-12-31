@@ -325,20 +325,31 @@ def collect_llvm_cov_lines(
                 continue
             rel = str(p.relative_to(root_resolved))
             # Parse llvm-cov segments: [line, col, count, has_count, is_region_entry, is_gap]
-            # A region covers lines from entry to next segment with count > 0.
+            # A segment with count > 0 covers through the line before a next segment
+            # that starts at that boundary with has_count=True and count=0.
             segs = file_obj.get("segments") or []
             lines: set[int] = set()
             for idx, seg in enumerate(segs):
-                if len(seg) >= 4 and seg[3] and seg[2] > 0:
-                    start_l = int(seg[0])
-                    if idx + 1 < len(segs):
-                        end_l = int(segs[idx + 1][0])
-                        if end_l >= start_l and (end_l - start_l) <= 200:
-                            lines.update(range(start_l, end_l + 1))
-                        else:
-                            lines.add(start_l)
-                    else:
-                        lines.add(start_l)
+                if not (len(seg) >= 4 and seg[3] and seg[2] > 0):
+                    continue
+                start_l = int(seg[0])
+                if idx + 1 >= len(segs):
+                    lines.add(start_l)
+                    continue
+                nxt = segs[idx + 1]
+                end_l = int(nxt[0])
+                if end_l < start_l or (end_l - start_l) > 200:
+                    lines.add(start_l)
+                    continue
+                if end_l == start_l:
+                    lines.add(start_l)
+                    continue
+                nxt_has_count = len(nxt) >= 4 and bool(nxt[3])
+                nxt_count = int(nxt[2]) if len(nxt) >= 3 else 0
+                if nxt_has_count and nxt_count == 0:
+                    lines.update(range(start_l, end_l))
+                else:
+                    lines.update(range(start_l, end_l + 1))
             if lines:
                 covered[rel] = lines
     return covered

@@ -124,7 +124,30 @@ fn unobserved_for(test_id: &str, sut_file_path: &str, rollup: Option<&RollupRepo
     by_file
 }
 
+const DEFAULT_JIT_GUIDANCE: &str = "Review BASE(x) vs HEAD(x) vs HEAD_mutant(x): compare base_sut_excerpt, head_sut_excerpt, and surviving_diffs, then write assertions that distinguish HEAD(x) from HEAD_mutant(x) instead of a blind Pass(HEAD) assertion.";
+
+fn all_stage(diffs: &[SurvivingDiff], stage: &str) -> bool {
+    !diffs.is_empty() && diffs.iter().all(|d| d.ripr_stage.as_deref() == Some(stage))
+}
+
 fn recommended_strategy(diffs: &[SurvivingDiff]) -> &'static str {
+    let unrevealed = diffs
+        .iter()
+        .filter(|d| d.ripr_stage.as_deref() == Some("unrevealed_oracle"))
+        .count();
+    if unrevealed > 0 {
+        return if unrevealed >= 3 {
+            "property_invariant"
+        } else {
+            "strengthen_assertion"
+        };
+    }
+    if all_stage(diffs, "non_infected") {
+        return "add_boundary_input";
+    }
+    if all_stage(diffs, "non_propagated") {
+        return "verify_side_effect_or_triage_equivalent";
+    }
     if diffs.len() >= 3 {
         "property_invariant"
     } else {
@@ -132,8 +155,34 @@ fn recommended_strategy(diffs: &[SurvivingDiff]) -> &'static str {
     }
 }
 
-fn jit_guidance() -> &'static str {
-    "Review BASE(x) vs HEAD(x) vs HEAD_mutant(x): compare base_sut_excerpt, head_sut_excerpt, and surviving_diffs, then write assertions that distinguish HEAD(x) from HEAD_mutant(x) instead of a blind Pass(HEAD) assertion."
+fn jit_guidance(diffs: &[SurvivingDiff]) -> String {
+    let unrevealed: Vec<&SurvivingDiff> = diffs
+        .iter()
+        .filter(|d| d.ripr_stage.as_deref() == Some("unrevealed_oracle"))
+        .collect();
+    if !unrevealed.is_empty() {
+        let mut msg = String::from(
+            "Strengthen the assertion: the mutant infected the SUT return value and changed its structural digest (unrevealed_oracle); assert directly on the return value.",
+        );
+        let deltas: Vec<&str> = unrevealed
+            .iter()
+            .filter_map(|d| d.ret_delta.as_deref())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !deltas.is_empty() {
+            msg.push_str(" Concrete ret_delta: ");
+            msg.push_str(&deltas.join("; "));
+            msg.push('.');
+        }
+        return msg;
+    }
+    if all_stage(diffs, "non_infected") {
+        return "Add a boundary input: the mutant did not infect the comparison result on current inputs (non_infected); exercise a boundary value where original and mutated conditions diverge.".to_string();
+    }
+    if all_stage(diffs, "non_propagated") {
+        return "Check side effects or possible equivalence: the mutant infected internal state but the SUT return digest is unchanged (non_propagated); verify observable side effects or triage as equivalent.".to_string();
+    }
+    DEFAULT_JIT_GUIDANCE.to_string()
 }
 
 /// Stage 4: split hardening work from JiT catching depending on whether a
@@ -169,7 +218,7 @@ pub fn build_harden_report(
                 base_sut_excerpt,
                 head_sut_excerpt: excerpt(&head_text),
                 surviving_diffs: v.surviving_diffs.clone(),
-                guidance: jit_guidance().to_string(),
+                guidance: jit_guidance(&v.surviving_diffs),
             });
         }
         return HardenReport {
@@ -200,5 +249,76 @@ pub fn build_harden_report(
         mode: "ach_harden".to_string(),
         ach_items,
         jit_items: Vec::new(),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diff(line: usize, stage: Option<&str>, ret_delta: Option<&str>) -> SurvivingDiff {
+        SurvivingDiff {
+            file: "src/lib.rs".to_string(),
+            line,
+            op: "relational-flip".to_string(),
+            before: "a >= 2".to_string(),
+            after: "a > 2".to_string(),
+            ripr_stage: stage.map(str::to_string),
+            ret_delta: ret_delta.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn strategy_unrevealed_oracle() {
+        let one = vec![diff(1, Some("unrevealed_oracle"), Some("a -> b"))];
+        assert_eq!(recommended_strategy(&one), "strengthen_assertion");
+        let three = vec![
+            diff(1, Some("unrevealed_oracle"), None),
+            diff(2, Some("unrevealed_oracle"), None),
+            diff(3, Some("unrevealed_oracle"), None),
+        ];
+        assert_eq!(recommended_strategy(&three), "property_invariant");
+    }
+
+    #[test]
+    fn strategy_non_infected_and_non_propagated() {
+        let non_infected = vec![
+            diff(1, Some("non_infected"), None),
+            diff(2, Some("non_infected"), None),
+        ];
+        assert_eq!(recommended_strategy(&non_infected), "add_boundary_input");
+        let non_propagated = vec![diff(1, Some("non_propagated"), None)];
+        assert_eq!(
+            recommended_strategy(&non_propagated),
+            "verify_side_effect_or_triage_equivalent"
+        );
+    }
+
+    #[test]
+    fn strategy_fallback_preserves_legacy_counts() {
+        let one = vec![diff(1, None, None)];
+        assert_eq!(recommended_strategy(&one), "value_assertion");
+        let unknown = vec![diff(1, Some("unknown"), None)];
+        assert_eq!(recommended_strategy(&unknown), "value_assertion");
+        let three = vec![
+            diff(1, None, None),
+            diff(2, Some("unknown"), None),
+            diff(3, None, None),
+        ];
+        assert_eq!(recommended_strategy(&three), "property_invariant");
+    }
+
+    #[test]
+    fn jit_guidance_tailors_by_stage_and_keeps_default() {
+        let default = jit_guidance(&[diff(1, None, None)]);
+        assert_eq!(default, DEFAULT_JIT_GUIDANCE);
+        let oracle = jit_guidance(&[diff(1, Some("unrevealed_oracle"), Some("base -> mut"))]);
+        assert!(oracle.contains("Strengthen the assertion"), "{oracle}");
+        assert!(oracle.contains("base -> mut"), "{oracle}");
+        let ni = jit_guidance(&[diff(1, Some("non_infected"), None)]);
+        assert!(ni.contains("boundary input"), "{ni}");
+        let np = jit_guidance(&[diff(1, Some("non_propagated"), None)]);
+        assert!(np.contains("side effects"), "{np}");
     }
 }
