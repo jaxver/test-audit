@@ -1297,6 +1297,7 @@ fn walk_ts_tests(
 
                         out.push(DumpRecord {
                             schema_version: 2,
+                            extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
                             repo_id: repo_id.to_string(),
                             test_id,
                             test_selector,

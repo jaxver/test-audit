@@ -93,6 +93,7 @@ mod tests {
     fn rec(id: &str, path: Option<&str>, sym: Option<&str>, ret: usize, obs: usize) -> DumpRecord {
         DumpRecord {
             schema_version: 2,
+            extractor_version: "2.2".into(),
             repo_id: "r".into(),
             test_id: id.into(),
             test_selector: id.into(),

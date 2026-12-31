@@ -1123,6 +1123,7 @@ pub(super) fn collect_records(
             );
             records.push(DumpRecord {
                 schema_version: 2,
+                extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
                 repo_id: repo_id.to_string(),
                 test_selector: format!("{}::{}", path, test_id),
                 test_id,

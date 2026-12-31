@@ -17,9 +17,17 @@ use std::fs;
 use std::path::Path;
 use tree_sitter::Node;
 
+fn default_extractor_version() -> String {
+    "2.1".to_string()
+}
+
+pub const CURRENT_EXTRACTOR_VERSION: &str = "2.2";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DumpRecord {
     pub schema_version: u32,
+    #[serde(default = "default_extractor_version")]
+    pub extractor_version: String,
     pub repo_id: String,
     pub test_id: String,
     pub test_selector: String,
@@ -115,6 +123,7 @@ pub fn reextract_record(rec: &mut DumpRecord) {
         rec.sut_file_path.as_deref(),
         &rec.static_signals,
     );
+    rec.extractor_version = CURRENT_EXTRACTOR_VERSION.to_string();
 }
 
 pub(super) fn collect_node_ranges(root: Node, kind: &str) -> Vec<(usize, usize)> {
@@ -980,6 +989,7 @@ mod tests {
     fn reextract_record_upgrades_v2_to_v2_1_semantics() {
         let mut cs_rec = DumpRecord {
             schema_version: 2,
+            extractor_version: "2.2".into(),
             repo_id: "r".into(),
             test_id: "T::M".into(),
             test_selector: "T.M".into(),
@@ -1012,6 +1022,7 @@ mod tests {
 
         let mut rs_rec = DumpRecord {
             schema_version: 2,
+            extractor_version: "2.2".into(),
             repo_id: "r".into(),
             test_id: "tests::f".into(),
             test_selector: "tests::f".into(),
@@ -1252,5 +1263,209 @@ def test_company_not_wildcard(mock_client):
             .expect("py negative record");
         assert_eq!(py_neg.taint_signals.wildcard_mock_verify_count, 0, "COMPANY must not trigger ANY: {:?}", py_neg.taint_signals);
         let _ = fs::remove_dir_all(&py);
+    }
+
+    fn taint_for(lang: &str, code: &str, sym: &str) -> TaintSignals {
+        let sut = vec![SutEntry {
+            path: "src/sut.py".into(),
+            symbol: sym.into(),
+            code: String::new(),
+            line_span: [1, 1],
+        }];
+        let ss = StaticSignals { assertions: 1, mock_setups: 0, mock_verifies: 0, cannot_fail: false, rules: vec![] };
+        taint::compute_taint_signals(lang, code, &[], &sut, &[], None, &ss)
+    }
+
+    #[test]
+    fn phantom_python_guarded_loop_and_try_except() {
+        let loop_t = taint_for(
+            "python",
+            "def test_loop(sut):\n    for item in sut():\n        assert item.price == 42",
+            "sut",
+        );
+        assert!(loop_t.guarded_or_unawaited_assert_count >= 1, "{:?}", loop_t);
+        assert_eq!(loop_t.sut_ret_value_assert_count, 0, "{:?}", loop_t);
+
+        let try_t = taint_for(
+            "python",
+            "def test_try(sut):\n    try:\n        sut()\n    except ValueError as e:\n        assert \"bad\" in str(e)",
+            "sut",
+        );
+        assert!(try_t.guarded_or_unawaited_assert_count >= 1, "{:?}", try_t);
+        assert_eq!(try_t.sut_ret_value_assert_count, 0, "{:?}", try_t);
+    }
+
+    #[test]
+    fn phantom_python_exempt_guards_and_match_raises() {
+        let raises_t = taint_for(
+            "python",
+            "def test_raises(sut):\n    with pytest.raises(ValueError, match=\"bad\"):\n        sut()",
+            "sut",
+        );
+        assert_eq!(raises_t.guarded_or_unawaited_assert_count, 0, "{:?}", raises_t);
+
+        let if_else_t = taint_for(
+            "python",
+            "def test_if_else():\n    if cond:\n        assert x == 1\n    else:\n        pytest.fail(\"missing\")",
+            "sut",
+        );
+        assert_eq!(if_else_t.guarded_or_unawaited_assert_count, 0, "{:?}", if_else_t);
+    }
+
+    #[test]
+    fn phantom_python_broad_multi_statement_raises() {
+        let t = taint_for(
+            "python",
+            "def test_broad(sut):\n    with pytest.raises(Exception):\n        a = prep()\n        sut(a)",
+            "sut",
+        );
+        assert!(t.guarded_or_unawaited_assert_count >= 1, "{:?}", t);
+    }
+
+    #[test]
+    fn phantom_ts_floating_unawaited_expect() {
+        let t = taint_for(
+            "typescript",
+            "expect(asyncSut()).resolves.toEqual(expected);",
+            "asyncSut",
+        );
+        assert_eq!(t.guarded_or_unawaited_assert_count, 1, "{:?}", t);
+        assert_eq!(t.sut_ret_value_assert_count, 0, "{:?}", t);
+    }
+
+    #[test]
+    fn phantom_ts_exempt_awaited_returned_and_count_guard() {
+        let awaited = taint_for(
+            "typescript",
+            "await expect(asyncSut()).resolves.toEqual(expected);",
+            "asyncSut",
+        );
+        assert_eq!(awaited.guarded_or_unawaited_assert_count, 0, "{:?}", awaited);
+
+        let returned = taint_for(
+            "typescript",
+            "return expect(asyncSut()).resolves.toEqual(expected);",
+            "asyncSut",
+        );
+        assert_eq!(returned.guarded_or_unawaited_assert_count, 0, "{:?}", returned);
+
+        let guarded = taint_for(
+            "typescript",
+            "expect.assertions(1);\nif (x) { expect(sut()).toBe(1); }",
+            "sut",
+        );
+        assert_eq!(guarded.guarded_or_unawaited_assert_count, 0, "{:?}", guarded);
+    }
+
+    #[test]
+    fn phantom_ts_broad_multi_statement_tothrow() {
+        let t = taint_for(
+            "typescript",
+            "expect(() => { setup(); sut(); }).toThrow()",
+            "sut",
+        );
+        assert!(t.guarded_or_unawaited_assert_count >= 1, "{:?}", t);
+    }
+
+    #[test]
+    fn phantom_csharp_throws_and_catch_guarded() {
+        let throws = taint_for(
+            "csharp",
+            "Assert.Throws<Exception>(() => { Setup(); Sut(); });",
+            "Sut",
+        );
+        assert!(throws.guarded_or_unawaited_assert_count >= 1, "{:?}", throws);
+        assert_eq!(throws.sut_ret_value_assert_count, 0, "{:?}", throws);
+
+        let caught = taint_for(
+            "csharp",
+            "try { Sut(); } catch (Exception ex) { Assert.Equal(\"x\", ex.Message); }",
+            "Sut",
+        );
+        assert!(caught.guarded_or_unawaited_assert_count >= 1, "{:?}", caught);
+        assert_eq!(caught.sut_ret_value_assert_count, 0, "{:?}", caught);
+    }
+
+    #[test]
+    fn phantom_rust_for_and_if_let_guarded() {
+        let for_t = taint_for(
+            "rust",
+            "for item in sut() { assert_eq!(item.price, 42); }",
+            "sut",
+        );
+        assert!(for_t.guarded_or_unawaited_assert_count >= 1, "{:?}", for_t);
+        assert_eq!(for_t.sut_ret_value_assert_count, 0, "{:?}", for_t);
+
+        let if_t = taint_for(
+            "rust",
+            "if let Some(v) = sut() { assert_eq!(v, 1); }",
+            "sut",
+        );
+        assert!(if_t.guarded_or_unawaited_assert_count >= 1, "{:?}", if_t);
+        assert_eq!(if_t.sut_ret_value_assert_count, 0, "{:?}", if_t);
+    }
+
+    #[test]
+    fn legacy_v2_1_defaults_and_v2_2_reextract() {
+        let legacy = r#"{"schema_version":2,"repo_id":"r","test_id":"t","test_selector":"t","language":"python","file_path":"t.py","span":[1,2],"test_code_normalized":"def test_x():\n    assert x == 1","static_signals":{"assertions":1,"mock_setups":0,"mock_verifies":0,"cannot_fail":false},"taint_signals":{"mock_passthrough_assert_count":0,"mock_passthrough_ratio":0.0,"untouched_literal_assert_count":0,"sut_ret_value_assert_count":0,"sut_ret_smoke_assert_count":0,"mock_targets_resolved_sut":false,"mock_verify_only_oracle":false,"sut_return_arity_vs_asserted":0.0,"sut_branch_count":0,"test_distinct_sut_calls":0}}"#;
+        let mut rec: DumpRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.schema_version, 2);
+        assert_eq!(rec.extractor_version, "2.1");
+        assert_eq!(rec.taint_signals.guarded_or_unawaited_assert_count, 0);
+        reextract_record(&mut rec);
+        assert_eq!(rec.schema_version, 2);
+        assert_eq!(rec.extractor_version, "2.2");
+    }
+
+    #[test]
+    fn delegated_helper_and_expanded_phantom_signals() {
+        let delegated = taint_for(
+            "python",
+            "def test_delegated(sut):\n    sut_out = sut()\n    AssertPreserved(expected, sut_out)",
+            "sut",
+        );
+        assert!(delegated.delegated_helper_assert_count >= 1, "{:?}", delegated);
+        assert!(delegated.sut_ret_value_assert_count >= 1, "{:?}", delegated);
+
+        let implication = taint_for("python", "def test_impl(x, y):\n    assert not x or y", "sut");
+        assert!(implication.guarded_or_unawaited_assert_count >= 1, "{:?}", implication);
+
+        let discarded = taint_for(
+            "csharp",
+            "async Task Test() {\n    _ = sut.RunAsync();\n}",
+            "sut",
+        );
+        assert!(discarded.guarded_or_unawaited_assert_count >= 1, "{:?}", discarded);
+
+        let silent_catch = taint_for(
+            "csharp",
+            "try { sut(); } catch (Exception) {}",
+            "sut",
+        );
+        assert!(silent_catch.guarded_or_unawaited_assert_count >= 1, "{:?}", silent_catch);
+    }
+
+    #[test]
+    fn expanded_weak_oracle_structural_signals() {
+        let read_verify = taint_for(
+            "csharp",
+            "mock.Verify(x => x.GetUser(1));",
+            "sut",
+        );
+        assert!(read_verify.read_mock_verify_count >= 1, "{:?}", read_verify);
+
+        let reflection = taint_for(
+            "csharp",
+            "Assert.NotNull(typeof(Foo).GetProperty(\"Bar\"));",
+            "sut",
+        );
+        assert!(reflection.reflection_metadata_only, "{:?}", reflection);
+
+        let dto = taint_for(
+            "csharp",
+            "var dto = new Dto(\"alice\", 42);\nAssert.Equal(\"alice\", dto.Name);\nAssert.Equal(42, dto.Age);",
+            "sut",
+        );
+        assert!(dto.constructor_getter_tautology, "{:?}", dto);
     }
 }
