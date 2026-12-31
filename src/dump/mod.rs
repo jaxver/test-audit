@@ -22,7 +22,7 @@ fn default_extractor_version() -> String {
     "2.1".to_string()
 }
 
-pub const CURRENT_EXTRACTOR_VERSION: &str = "2.2.1";
+pub const CURRENT_EXTRACTOR_VERSION: &str = "3.2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssertionSite {
@@ -747,6 +747,13 @@ fn classify_assertion_node(language: &str, n: Node, src: &str, file: &str) -> Op
                         | "prop_assert"
                         | "prop_assert_eq"
                         | "prop_assert_ne"
+                        | "assert_snapshot"
+                        | "assert_debug_snapshot"
+                        | "assert_json_snapshot"
+                        | "assert_yaml_snapshot"
+                        | "assert_ron_snapshot"
+                        | "assert_toml_snapshot"
+                        | "assert_display_snapshot"
                 ) {
                     if short == "assert" {
                         if let Some(tt) = named_noncomment(n).into_iter().find(|c| c.kind() == "token_tree") {
@@ -1676,7 +1683,8 @@ mod tests {
         let recs = build_records(&rs_root, "rs-v21").unwrap();
         let ml = recs.iter().find(|r| r.test_id == "tests::multiline_and_is_err_not_smoke").expect("ml");
         assert!(ml.taint_signals.sut_ret_value_assert_count >= 1, "multiline + is_err: {:?}", ml.taint_signals);
-        assert_eq!(ml.taint_signals.sut_ret_smoke_assert_count, 0, "is_err must not be smoke: {:?}", ml.taint_signals);
+        assert_eq!(ml.taint_signals.weak_variant_only_asserts, 1, "v3.2 is_err is weak variant-only: {:?}", ml.taint_signals);
+        assert_eq!(ml.taint_signals.sut_ret_smoke_assert_count, 1, "v3.2 is_err counts as smoke: {:?}", ml.taint_signals);
 
         let fh = recs.iter().find(|r| r.test_id == "tests::format_and_helper_taint").expect("fh");
         assert!(fh.taint_signals.sut_ret_value_assert_count >= 1, "format!/helper taint: {:?}", fh.taint_signals);
@@ -2120,7 +2128,7 @@ def test_company_not_wildcard(mock_client):
         assert_eq!(rec.taint_signals.guarded_or_unawaited_assert_count, 0);
         reextract_record(&mut rec);
         assert_eq!(rec.schema_version, 2);
-        assert_eq!(rec.extractor_version, "2.2.1");
+        assert_eq!(rec.extractor_version, "3.2");
     }
 
     #[test]

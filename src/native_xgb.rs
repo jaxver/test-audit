@@ -1,5 +1,5 @@
 #![warn(clippy::all)]
-//! Pure-Rust Tier-1 scorer for v2.1/v2.2 direct_xgb bundles (36 or 43 v21/v22 features).
+//! Pure-Rust Tier-1 scorer for v2.1/v2.2/v3.2 direct_xgb bundles (36, 43, or 51 features).
 
 use crate::dump::DumpRecord;
 use crate::model::{ModelFinding, ReasonTag};
@@ -44,9 +44,61 @@ pub const V22_CLEAN_FEATURE_NAMES: [&str; 43] = [
     "v22_constructor_getter_tautology",
 ];
 
+pub const V32_CLEAN_FEATURE_NAMES: [&str; 51] = [
+    "base_assertions", "base_mock_setups", "base_mock_verifies", "base_cannot_fail",
+    "or_assert_strong", "or_assert_weak", "or_assert_value", "or_raises",
+    "or_raises_unchecked", "or_always_true", "or_try_swallow", "or_strong_ratio",
+    "or_weak_ratio", "or_raises_ratio", "or_sut_calls_unasserted_ratio", "or_n_stmts",
+    "al_has_helpers", "al_has_sut_code", "al_sut_symbol_ratio", "al_mock_targets_sut",
+    "al_mock_targets_ratio", "al_assert_mentions_sut", "al_assert_mentions_ratio",
+    "al_ident_jaccard", "al_ident_overlap", "taint_mock_passthrough_count",
+    "taint_mock_passthrough_ratio", "taint_untouched_literal_count", "taint_sut_ret_value_count",
+    "taint_sut_ret_smoke_count", "taint_mock_targets_resolved_sut",
+    "taint_mock_verify_only_oracle", "taint_sut_return_arity_vs_asserted",
+    "clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio",
+    "v22_wildcard_mock_verify", "v22_stateful_observer_assert", "v22_guarded_or_unawaited_assert",
+    "v22_delegated_helper_assert", "v22_read_mock_verify", "v22_reflection_metadata_only",
+    "v22_constructor_getter_tautology",
+    "lang_python", "lang_csharp", "lang_typescript", "lang_rust",
+    "v32_mock_verify_predicate", "v32_param_case_count", "v32_test_has_boundary_inputs",
+    "v32_weak_variant_only_asserts",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaVersion {
+    V2,
+    V32,
+}
+
+impl std::fmt::Display for SchemaVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SchemaVersion::V2 => write!(f, "2"),
+            SchemaVersion::V32 => write!(f, "v3.2"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SchemaVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = serde_json::Value::deserialize(deserializer)?;
+        match v {
+            serde_json::Value::Number(n) if n.as_u64() == Some(2) => Ok(SchemaVersion::V2),
+            serde_json::Value::Number(n) if n.as_u64() == Some(3) => Ok(SchemaVersion::V32),
+            serde_json::Value::String(s) if s == "v3.2" => Ok(SchemaVersion::V32),
+            other => Err(serde::de::Error::custom(format!(
+                "unsupported model bundle schema_version: {other}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NativeBundle {
-    pub schema_version: u32,
+    pub schema_version: SchemaVersion,
     pub feature_names: Vec<String>,
     pub calibrators: Vec<NativeCalibrator>,
     #[serde(default, deserialize_with = "de_opt_tau")]
@@ -126,16 +178,25 @@ impl NativeModel {
     }
 
     fn from_bundle(bundle: NativeBundle) -> Result<Self, ToolError> {
-        if bundle.schema_version != 2 {
-            return Err(ToolError(format!("unsupported model bundle schema_version: {}", bundle.schema_version)));
-        }
         let n_features = bundle.feature_names.len();
-        if n_features != 36 && n_features != 43 {
-            return Err(ToolError(format!("model bundle must name 36 or 43 features, got {}", n_features)));
+        match (bundle.schema_version, n_features) {
+            (SchemaVersion::V2, 36 | 43) | (SchemaVersion::V32, 51) => {}
+            (SchemaVersion::V2, n) => {
+                return Err(ToolError(format!(
+                    "model bundle schema_version 2 must name 36 or 43 features, got {}",
+                    n
+                )));
+            }
+            (SchemaVersion::V32, n) => {
+                return Err(ToolError(format!(
+                    "model bundle schema_version {} must name 51 features, got {}",
+                    bundle.schema_version, n
+                )));
+            }
         }
         let mut feature_map = Vec::with_capacity(n_features);
         for name in &bundle.feature_names {
-            match V22_CLEAN_FEATURE_NAMES.iter().position(|n| n == name) {
+            match V32_CLEAN_FEATURE_NAMES.iter().position(|n| n == name) {
                 Some(i) => feature_map.push(i),
                 None => return Err(ToolError(format!("unknown model feature: {}", name))),
             }
@@ -184,7 +245,7 @@ impl NativeModel {
     }
 
     pub fn score_record(&self, rec: &DumpRecord) -> f64 {
-        let feats = extract_v22_clean_features(rec);
+        let feats = extract_v32_clean_features(rec);
         let x: Vec<f32> = self.feature_map.iter().map(|&src_idx| feats[src_idx]).collect();
         let b_lang = self.bundle.per_language_offsets.get(&rec.language).copied().unwrap_or(0.0);
         let mut total = 0.0f64;
@@ -233,7 +294,7 @@ impl NativeModel {
     }
 
     pub fn explain_record(&self, rec: &DumpRecord, top_k: usize) -> NativeExplanation {
-        let feats = extract_v22_clean_features(rec);
+        let feats = extract_v32_clean_features(rec);
         let x: Vec<f32> = self.feature_map.iter().map(|&src_idx| feats[src_idx]).collect();
         let n_features = x.len();
         let n_folds = self.bundle.models.len();
@@ -267,7 +328,7 @@ impl NativeModel {
                         .feature_names
                         .get(j)
                         .cloned()
-                        .unwrap_or_else(|| V22_CLEAN_FEATURE_NAMES[canonical].to_string()),
+                        .unwrap_or_else(|| V32_CLEAN_FEATURE_NAMES[canonical].to_string()),
                     label: reason_label(canonical).to_string(),
                     value: x[j],
                     contribution: phi[j],
@@ -351,11 +412,19 @@ const V22_REASON_LABELS: [&str; 7] = [
     "constructor_getter_tautology",
 ];
 
+const V32_REASON_LABELS: [&str; 8] = [
+    "lang_python", "lang_csharp", "lang_typescript", "lang_rust",
+    "mock_verify_predicate", "param_case_count", "boundary_inputs",
+    "weak_variant_only_asserts",
+];
+
 fn reason_label(canonical: usize) -> &'static str {
     if canonical < V21_REASON_LABELS.len() {
         V21_REASON_LABELS[canonical]
-    } else {
+    } else if canonical < V21_REASON_LABELS.len() + V22_REASON_LABELS.len() {
         V22_REASON_LABELS[canonical - V21_REASON_LABELS.len()]
+    } else {
+        V32_REASON_LABELS[canonical - V21_REASON_LABELS.len() - V22_REASON_LABELS.len()]
     }
 }
 
@@ -767,6 +836,31 @@ fn typescript_features(test: &str, syms: &[String], mods: &HashSet<String>) -> R
     f
 }
 
+fn count_unchecked_should_panic(test: &str) -> usize {
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = test[pos..].find("#[should_panic") {
+        let idx = pos + rel;
+        let end = test[idx..].find(']').map(|e| idx + e + 1).unwrap_or(test.len());
+        let attr = &test[idx..end];
+        let has_nonempty_expected = attr.find("expected").is_some_and(|ep| {
+            let after = attr[ep + "expected".len()..].trim_start();
+            let Some(after_eq) = after.strip_prefix('=') else { return false };
+            let after_eq = after_eq.trim_start();
+            if let Some(rest) = after_eq.strip_prefix('"') {
+                rest.find('"').is_some_and(|q| q > 0)
+            } else {
+                false
+            }
+        });
+        if !has_nonempty_expected {
+            count += 1;
+        }
+        pos = end;
+    }
+    count
+}
+
 fn rust_features(test: &str, syms: &[String]) -> RawCounts {
     let mut f = RawCounts::default();
     f.assert_strong = (re_count(r"\bassert_eq!|\bassert_ne!", test)
@@ -777,7 +871,7 @@ fn rust_features(test: &str, syms: &[String]) -> RawCounts {
     f.asserts = (re_count(r"\bassert(?:_eq|_ne)?!", test) as f64).max(f.assert_strong + f.assert_weak);
     f.assert_value = f.assert_strong;
     f.raises = re_count(r"#\[should_panic", test) as f64;
-    f.raises_unchecked = f.raises;
+    f.raises_unchecked = count_unchecked_should_panic(test) as f64;
     f.try_swallow = test.matches("catch_unwind").count() as f64;
     if let Some(alt) = sym_alt(syms) {
         let sym_re = cached_re(&format!(r"\b({})\b", alt));
@@ -1114,6 +1208,23 @@ pub fn extract_v22_clean_features(rec: &DumpRecord) -> [f32; 43] {
     out
 }
 
+pub fn extract_v32_clean_features(rec: &DumpRecord) -> [f32; 51] {
+    let base = extract_v22_clean_features(rec);
+    let mut out = [0f32; 51];
+    out[..43].copy_from_slice(&base);
+    let lang = rec.language.to_ascii_lowercase();
+    out[43] = if matches!(lang.as_str(), "python" | "py") { 1.0 } else { 0.0 };
+    out[44] = if matches!(lang.as_str(), "csharp" | "cs") { 1.0 } else { 0.0 };
+    out[45] = if matches!(lang.as_str(), "typescript" | "ts" | "tsx") { 1.0 } else { 0.0 };
+    out[46] = if matches!(lang.as_str(), "rust" | "rs") { 1.0 } else { 0.0 };
+    let taint = &rec.taint_signals;
+    out[47] = (taint.mock_verify_predicate_count as f64).ln_1p() as f32;
+    out[48] = (taint.param_case_count as f64).ln_1p() as f32;
+    out[49] = if taint.test_has_boundary_inputs { 1.0 } else { 0.0 };
+    out[50] = (taint.weak_variant_only_asserts as f64).ln_1p() as f32;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,7 +1233,7 @@ mod tests {
     #[test]
     fn rejects_unknown_feature_names() {
         let bundle = NativeBundle {
-            schema_version: 2,
+            schema_version: SchemaVersion::V2,
             feature_names: vec!["nope".to_string(); 36],
             calibrators: vec![NativeCalibrator { kind: "platt".into(), coef: 1.0, intercept: 0.0 }],
             tau_block: None,
@@ -1417,5 +1528,137 @@ mod tests {
         .expect("sample DumpRecord");
         let p = model.score_record(&rec);
         assert!(p.is_finite() && (0.0..=1.0).contains(&p), "bad prob: {p}");
+    }
+
+    #[test]
+    fn v32_schema_version_deserializes_string_and_int_and_rejects_bad() {
+        let s_v2: SchemaVersion = serde_json::from_str("2").expect("v2 int");
+        assert_eq!(s_v2, SchemaVersion::V2);
+        let s_v3_int: SchemaVersion = serde_json::from_str("3").expect("v3 int");
+        assert_eq!(s_v3_int, SchemaVersion::V32);
+        let s_v3_str: SchemaVersion = serde_json::from_str("\"v3.2\"").expect("v3.2 str");
+        assert_eq!(s_v3_str, SchemaVersion::V32);
+        assert!(serde_json::from_str::<SchemaVersion>("99").is_err());
+        assert!(serde_json::from_str::<SchemaVersion>("\"v9.9\"").is_err());
+    }
+
+    #[test]
+    fn v32_51_feature_extraction_and_treeshap_parity() {
+        let rec: DumpRecord = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "extractor_version": "3.2",
+            "repo_id": "r",
+            "test_id": "t",
+            "test_selector": "t",
+            "language": "rust",
+            "file_path": "src/lib.rs",
+            "span": [1, 3],
+            "test_code_normalized": "#[test]\nfn test_fn() { assert_eq!(calc(0), 1); }",
+            "static_signals": {
+                "assertions": 1,
+                "mock_setups": 0,
+                "mock_verifies": 0,
+                "cannot_fail": false
+            },
+            "taint_signals": {
+                "mock_passthrough_assert_count": 0,
+                "mock_passthrough_ratio": 0.0,
+                "untouched_literal_assert_count": 0,
+                "sut_ret_value_assert_count": 1,
+                "sut_ret_smoke_assert_count": 0,
+                "mock_targets_resolved_sut": false,
+                "mock_verify_only_oracle": false,
+                "sut_return_arity_vs_asserted": 0.0,
+                "sut_branch_count": 0,
+                "test_distinct_sut_calls": 1,
+                "mock_verify_predicate_count": 2,
+                "param_case_count": 3,
+                "test_has_boundary_inputs": true,
+                "weak_variant_only_asserts": 1
+            }
+        }))
+        .expect("v32 record");
+        let f22 = extract_v22_clean_features(&rec);
+        let f32_v = extract_v32_clean_features(&rec);
+        assert_eq!(&f32_v[..43], &f22[..]);
+        assert_eq!(f32_v[43], 0.0); // lang_python
+        assert_eq!(f32_v[44], 0.0); // lang_csharp
+        assert_eq!(f32_v[45], 0.0); // lang_typescript
+        assert_eq!(f32_v[46], 1.0); // lang_rust
+        assert!((f32_v[47] - (2.0f32).ln_1p()).abs() < 1e-6);
+        assert!((f32_v[48] - (3.0f32).ln_1p()).abs() < 1e-6);
+        assert_eq!(f32_v[49], 1.0);
+        assert!((f32_v[50] - (1.0f32).ln_1p()).abs() < 1e-6);
+
+        let names: Vec<String> = V32_CLEAN_FEATURE_NAMES.iter().map(|s| s.to_string()).collect();
+        let bundle: NativeBundle = serde_json::from_value(serde_json::json!({
+            "schema_version": "v3.2",
+            "feature_names": names,
+            "calibrators": [{"kind": "platt", "coef": 1.0, "intercept": 0.0}],
+            "tau_audit": 0.5,
+            "models": [{
+                "base_score": 0.5,
+                "trees": [{
+                    "left_children": [1, -1, 3, -1, -1],
+                    "right_children": [2, -1, 4, -1, -1],
+                    "split_indices": [46, 0, 50, 0, 0],
+                    "split_conditions": [0.5, -0.5, 0.5, 0.2, 1.2],
+                    "default_left": [0, 0, 0, 0, 0],
+                    "base_weights": [0.0, 0.0, 0.0, 0.0, 0.0],
+                    "sum_hessian": [4.0, 2.0, 2.0, 1.0, 1.0]
+                }]
+            }]
+        }))
+        .expect("v32 bundle");
+        let model = NativeModel::from_bundle(bundle).expect("v32 model");
+        let p = model.score_record(&rec);
+        let ex = model.explain_record(&rec, 5);
+        assert_eq!(ex.contributions.len(), 51);
+        let shap_sum: f64 = ex.bias + ex.contributions.iter().map(|c| c.contribution).sum::<f64>();
+        let logit = (p / (1.0 - p)).ln();
+        assert!((shap_sum - logit).abs() < 1e-9, "shap_sum={shap_sum} logit={logit}");
+        assert!(ex.top_reasons.iter().any(|r| r.label == "weak_variant_only_asserts"), "{:?}", ex.top_reasons);
+        assert!(ex.top_reasons.iter().any(|r| r.label == "lang_rust"), "{:?}", ex.top_reasons);
+    }
+
+    #[test]
+    fn v32_bundle_rejects_wrong_feature_count() {
+        let names43: Vec<String> = V22_CLEAN_FEATURE_NAMES.iter().map(|s| s.to_string()).collect();
+        let bad_v32: NativeBundle = serde_json::from_value(serde_json::json!({
+            "schema_version": "v3.2",
+            "feature_names": names43,
+            "calibrators": [{"kind": "platt", "coef": 1.0, "intercept": 0.0}],
+            "models": [{"base_score": 0.5, "trees": []}]
+        }))
+        .expect("parse");
+        assert!(NativeModel::from_bundle(bad_v32).is_err());
+
+        let names51: Vec<String> = V32_CLEAN_FEATURE_NAMES.iter().map(|s| s.to_string()).collect();
+        let bad_v2: NativeBundle = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "feature_names": names51,
+            "calibrators": [{"kind": "platt", "coef": 1.0, "intercept": 0.0}],
+            "models": [{"base_score": 0.5, "trees": []}]
+        }))
+        .expect("parse");
+        assert!(NativeModel::from_bundle(bad_v2).is_err());
+    }
+
+    #[test]
+    fn rust_should_panic_expected_not_counted_as_unchecked() {
+        let bare = "#[test]\n#[should_panic]\nfn t() { boom(); }";
+        let f_bare = rust_features(bare, &["boom".into()]);
+        assert_eq!(f_bare.raises, 1.0);
+        assert_eq!(f_bare.raises_unchecked, 1.0);
+
+        let expected = "#[test]\n#[should_panic(expected = \"invalid input\")]\nfn t() { boom(); }";
+        let f_exp = rust_features(expected, &["boom".into()]);
+        assert_eq!(f_exp.raises, 1.0);
+        assert_eq!(f_exp.raises_unchecked, 0.0);
+
+        let empty_exp = "#[test]\n#[should_panic(expected = \"\")]\nfn t() { boom(); }";
+        let f_empty = rust_features(empty_exp, &["boom".into()]);
+        assert_eq!(f_empty.raises, 1.0);
+        assert_eq!(f_empty.raises_unchecked, 1.0);
     }
 }
