@@ -237,56 +237,24 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
     step = 0
     epoch = 0
 
-    if fold_twins:
+    pair_batcher = None
+    enc_by_id = None
+    if fold_twins and margin_weight > 0.0 and pairs_per_batch > 0:
         enc_by_id = {str(r["id"]): e for r, e in zip(rows, encoded)}
         if twin_encoded is None:
             twin_encoded = _encode_items(tok, [t["record"] for t in fold_twins])
         for t, te in zip(fold_twins, twin_encoded):
             enc_by_id[str(t["id"])] = te
-        w_by_id = {str(r["id"]): float(row_weights[i]) for i, r in enumerate(rows)} if row_weights is not None else {}
-        sampler = contrastive_loss.ContrastivePairSampler(
-            rows, fold_twins, batch_size=batch, seed=seed, pairs_per_batch=pairs_per_batch,
+        pair_batcher = contrastive_loss.StratifiedTwinPairBatcher(
+            rows, fold_twins, seed=seed, pairs_per_batch=pairs_per_batch,
         )
-        while step < steps:
-            sampler.set_epoch(epoch)
-            for bdict in sampler:
-                if step >= steps:
-                    break
-                batch_rows = bdict["rows"]
-                enc = collate_encoded_batch([enc_by_id[str(r["id"])] for r in batch_rows],
-                                            pad_token_id=pad_id, pad_to_multiple=pad_mult, max_len=MAX_LEN)
-                enc = _move(enc, device)
-                y = torch.tensor([r["y"] for r in batch_rows], dtype=torch.float32, device=device)
-                kr = [r.get("assert_kill_rate", float("nan")) for r in batch_rows]
-                kill = torch.tensor([float("nan") if k is None else float(k) for k in kr],
-                                    dtype=torch.float32, device=device)
-                opt.zero_grad()
-                bw = None
-                if row_weights is not None:
-                    bw = torch.tensor([w_by_id.get(str(r["id"]), 1.0) for r in batch_rows],
-                                      dtype=torch.float32, device=device)
-                logits = model(**enc)
-                loss = dual_loss(logits, y, kill, sample_weight=bw)
-                pairs = bdict["pair_positions"]
-                if pairs and margin_weight > 0.0:
-                    sp = torch.tensor([p[0] for p in pairs], dtype=torch.long, device=device)
-                    wp = torch.tensor([p[1] for p in pairs], dtype=torch.long, device=device)
-                    loss = loss + float(margin_weight) * contrastive_loss.pairwise_margin_loss(
-                        logits[wp], logits[sp], margin=1.0,
-                    )
-                loss.backward()
-                opt.step()
-                losses.append(float(loss.detach()))
-                step += 1
-                if log_every and ((step - 1) % log_every == 0 or step == steps):
-                    print(f"  step {step}/{steps} loss {loss:.4f}", flush=True)
-            epoch += 1
-        return losses
 
     lengths = [len(it["input_ids"]) for it in encoded]
     sampler = LengthBucketBatchSampler(lengths, batch, seed=seed, shuffle=True, drop_last=False)
     while step < steps:
         sampler.set_epoch(epoch)
+        if pair_batcher is not None:
+            pair_batcher.set_epoch(epoch)
         for idx in sampler:
             if step >= steps:
                 break
@@ -304,6 +272,20 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
             if row_weights is not None:
                 bw = torch.tensor([float(row_weights[i]) for i in idx], dtype=torch.float32, device=device)
             loss = dual_loss(model(**enc), y, kill, sample_weight=bw)
+            if pair_batcher is not None:
+                s_rows, w_rows = pair_batcher.next_pairs()
+                if s_rows:
+                    pair_items = []
+                    for sr, wr in zip(s_rows, w_rows):
+                        pair_items.append(enc_by_id[str(sr["id"])])
+                        pair_items.append(enc_by_id[str(wr["id"])])
+                    enc_pair = collate_encoded_batch(pair_items, pad_token_id=pad_id,
+                                                     pad_to_multiple=pad_mult, max_len=MAX_LEN)
+                    enc_pair = _move(enc_pair, device)
+                    z_pair = model(**enc_pair)
+                    loss = loss + float(margin_weight) * contrastive_loss.pairwise_margin_loss(
+                        z_pair[1::2], z_pair[0::2], margin=1.0,
+                    )
             loss.backward()
             opt.step()
             losses.append(float(loss.detach()))
