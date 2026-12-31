@@ -326,5 +326,248 @@ class ClampTimeoutAndBuildersTests(unittest.TestCase):
         )
 
 
+class DualAxisSchedulingTests(unittest.TestCase):
+    def test_xmt_tier_and_affinity_scoring(self):
+        self.assertEqual(sv._xmt_tier("return_value"), 0)
+        self.assertEqual(sv._xmt_tier("fnvalue"), 0)
+        self.assertEqual(sv._xmt_tier("flip_branch"), 1)
+        self.assertEqual(sv._xmt_tier("relational_ge"), 1)
+        self.assertEqual(sv._xmt_tier("replace_op"), 2)
+        self.assertEqual(sv._xmt_tier("delete_stmt"), 3)
+
+        empty_score = sv.score_test_kill_affinity({}, {"op": "relational"})
+        self.assertIsInstance(empty_score, float)
+        self.assertTrue(empty_score == empty_score and abs(empty_score) != float("inf"))
+
+        site = {
+            "op": "relational",
+            "before": "price >= 42",
+            "after": "price > 42",
+            "line_text": "if price >= 42: discount = discount",
+            "field_names": ["discount"],
+        }
+        strong = {
+            "observed_return_fields": ["discount"],
+            "test_code_normalized": "assert order.discount == 42 and qty == 1",
+            "assert_text": "assert result == 1",
+            "sut_ret_value_assert_count": 2,
+        }
+        mock_only = {
+            "test_code_normalized": "assert mock.verify()",
+            "mock_verify_only_oracle": True,
+        }
+        self.assertGreater(
+            sv.score_test_kill_affinity(strong, site),
+            sv.score_test_kill_affinity(mock_only, site),
+        )
+        taint_rec = {
+            "taint_signals": {
+                "observed_return_fields": ["discount"],
+                "sut_ret_value_assert_count": 1,
+            }
+        }
+        self.assertGreater(
+            sv.score_test_kill_affinity(taint_rec, site),
+            sv.score_test_kill_affinity({}, site),
+        )
+
+    def test_outer_axis_survival_then_xmt_tier(self):
+        sites = [
+            sv.MutantSite("s_del_high", "src/a.py", 1, "delete_stmt"),
+            sv.MutantSite("s_return", "src/a.py", 2, "return_value"),
+            sv.MutantSite("s_branch", "src/a.py", 3, "flip_branch"),
+            sv.MutantSite("s_other", "src/a.py", 4, "replace_op"),
+            sv.MutantSite("s_delete", "src/a.py", 5, "delete_stmt"),
+        ]
+        scores = {
+            "s_del_high": 0.95,
+            "s_return": 0.5,
+            "s_branch": 0.5,
+            "s_other": 0.5,
+            "s_delete": 0.5,
+        }
+        _, stats = sv.schedule_dual_axis_probes(
+            sites,
+            {},
+            {},
+            site_survival_scores=scores,
+            probe_fn=lambda tid, site: sv.OUTCOME_SURVIVED,
+        )
+        self.assertEqual(
+            stats["outer_order"],
+            ["s_del_high", "s_return", "s_branch", "s_other", "s_delete"],
+        )
+        _, default_stats = sv.schedule_dual_axis_probes(
+            sites, {}, {}, site_survival_scores=None, probe_fn=lambda tid, site: sv.OUTCOME_SURVIVED
+        )
+        self.assertEqual(
+            default_stats["outer_order"],
+            ["s_return", "s_branch", "s_other", "s_del_high", "s_delete"],
+        )
+
+    def test_inner_sapient_affinity_and_assert_kill_early_exit(self):
+        site = sv.MutantSite(
+            "s_fixed",
+            "src/pricing.py",
+            10,
+            "relational_ge",
+            before="price >= 42",
+            after="price > 42",
+            line_text="if price >= 42: total = price * 2",
+            field_names=("discount",),
+        )
+        tests = {
+            "T_mock": {
+                "test_code_normalized": "assert mock.verify()",
+                "mock_verify_only_oracle": True,
+            },
+            "T_unrelated": {
+                "test_code_normalized": "assert total == 7",
+                "observed_return_fields": ["tax"],
+                "sut_ret_value_assert_count": 1,
+            },
+            "T_killer": {
+                "test_code_normalized": "assert order.discount == 42 and boundary == 1",
+                "observed_return_fields": ["discount"],
+                "sut_ret_value_assert_count": 2,
+            },
+        }
+        calls = []
+
+        def probe(tid, queried):
+            calls.append((tid, queried.site_id))
+            return sv.OUTCOME_ASSERT_KILL if tid == "T_killer" else sv.OUTCOME_SURVIVED
+
+        matrix, stats = sv.schedule_dual_axis_probes(
+            [site],
+            {"s_fixed": ["T_mock", "T_unrelated", "T_killer"]},
+            tests,
+            site_survival_scores={"s_fixed": 0.8},
+            probe_fn=probe,
+        )
+        self.assertEqual(stats["inner_orders"]["s_fixed"], ["T_killer", "T_unrelated", "T_mock"])
+        self.assertEqual(stats["probes_executed"], 1)
+        self.assertEqual(stats["total_possible_probes"], 3)
+        self.assertEqual(stats["probes_saved"], 2)
+        self.assertEqual(stats["early_exited_sites"], ["s_fixed"])
+        self.assertEqual(calls, [("T_killer", "s_fixed")])
+        self.assertEqual(matrix.outcome("T_killer", "s_fixed"), sv.OUTCOME_ASSERT_KILL)
+
+    def test_crash_kill_does_not_early_exit_and_preserves_guard_credit(self):
+        sites = [
+            sv.MutantSite("g_ret", "src/guard.py", 20, "return_value"),
+            sv.MutantSite(
+                "g_guard",
+                "src/guard.py",
+                21,
+                "flip_branch",
+                is_guard_fallthrough=True,
+                guard_return_site_id="g_ret",
+            ),
+        ]
+        tests = {"T1": {}, "T2": {}, "T3": {}}
+        calls = []
+
+        def probe(tid, site):
+            calls.append((tid, site.site_id))
+            if site.site_id == "g_guard":
+                if tid == "T1":
+                    return sv.OUTCOME_CRASH_KILL
+                return sv.OUTCOME_SURVIVED
+            if site.site_id == "g_ret" and tid == "T1":
+                return sv.OUTCOME_ASSERT_KILL
+            return sv.OUTCOME_SURVIVED
+
+        matrix, stats = sv.schedule_dual_axis_probes(
+            sites,
+            {"g_guard": ["T1", "T2"], "g_ret": ["T1"]},
+            tests,
+            site_survival_scores={"g_guard": 0.9, "g_ret": 0.1},
+            probe_fn=probe,
+        )
+        self.assertEqual(stats["probes_executed"], 3)
+        self.assertEqual(stats["early_exited_sites"], ["g_ret"])
+        self.assertIn(("T2", "g_guard"), calls)
+        evaluation = stats["evaluation"]
+        self.assertEqual(evaluation["checked_reasons"]["g_guard"], "guard_fallthrough_credit")
+        self.assertEqual(evaluation["checked_by"]["g_guard"], ["T1"])
+        self.assertEqual(evaluation["checked_reasons"]["g_ret"], "assert_kill")
+
+        calls.clear()
+
+        def probe_later_assert(tid, site):
+            calls.append((tid, site.site_id))
+            if site.site_id == "g_guard":
+                if tid == "T1":
+                    return sv.OUTCOME_CRASH_KILL
+                if tid == "T2":
+                    return sv.OUTCOME_ASSERT_KILL
+                return sv.OUTCOME_SURVIVED
+            return sv.OUTCOME_SURVIVED
+
+        matrix2, stats2 = sv.schedule_dual_axis_probes(
+            [sites[1]],
+            {"g_guard": ["T1", "T2", "T3"]},
+            tests,
+            site_survival_scores={"g_guard": 0.9},
+            probe_fn=probe_later_assert,
+        )
+        self.assertEqual(stats2["probes_executed"], 2)
+        self.assertEqual(stats2["early_exited_sites"], ["g_guard"])
+        self.assertEqual(calls, [("T1", "g_guard"), ("T2", "g_guard")])
+        self.assertEqual(matrix2.outcome("T2", "g_guard"), sv.OUTCOME_ASSERT_KILL)
+
+    def test_stop_on_first_assert_kill_false_runs_all_reaching_tests(self):
+        sites = [
+            sv.MutantSite("s1", "src/x.py", 1, "other_op"),
+            sv.MutantSite("s2", "src/x.py", 2, "other_op"),
+        ]
+        matrix, stats = sv.schedule_dual_axis_probes(
+            sites,
+            {"s1": ["T1", "T2"], "s2": ["T1", "T2"]},
+            {},
+            site_survival_scores={},
+            probe_fn=lambda tid, site: sv.OUTCOME_ASSERT_KILL,
+            stop_on_first_assert_kill=False,
+        )
+        self.assertEqual(stats["probes_executed"], 4)
+        self.assertEqual(stats["total_possible_probes"], 4)
+        self.assertEqual(stats["probes_saved"], 0)
+        self.assertEqual(stats["early_exited_sites"], [])
+        self.assertEqual(len(matrix.tests()), 2)
+        self.assertEqual(len(matrix.rows()["T1"]), 2)
+
+    def test_sparse_inputs_and_none_scores_are_deterministic(self):
+        sites = [sv.MutantSite("s1", "src/x.py", 1, "unknown_op")]
+        kwargs = {
+            "sites": sites,
+            "reach_map": {},
+            "test_records": {},
+            "site_survival_scores": None,
+            "probe_fn": lambda tid, site: sv.OUTCOME_SURVIVED,
+        }
+        _, stats_a = sv.schedule_dual_axis_probes(**kwargs)
+        _, stats_b = sv.schedule_dual_axis_probes(**kwargs)
+        self.assertEqual(stats_a, stats_b)
+        self.assertEqual(stats_a["probes_executed"], 0)
+        self.assertEqual(stats_a["total_possible_probes"], 0)
+        self.assertEqual(stats_a["probes_saved"], 0)
+        self.assertEqual(stats_a["outer_order"], ["s1"])
+        self.assertEqual(stats_a["inner_orders"], {"s1": []})
+        self.assertIn("checked_sites", stats_a["evaluation"])
+
+        _, sparse_stats = sv.schedule_dual_axis_probes(
+            sites,
+            {"s1": ["T_missing"]},
+            {},
+            site_survival_scores=None,
+            probe_fn=lambda tid, site: sv.OUTCOME_SURVIVED,
+        )
+        self.assertEqual(sparse_stats["inner_orders"], {"s1": ["T_missing"]})
+        self.assertEqual(sparse_stats["probes_executed"], 1)
+        with self.assertRaises(ValueError):
+            sv.schedule_dual_axis_probes(sites, {}, {}, probe_fn=None)
+
+
 if __name__ == "__main__":
     unittest.main()
