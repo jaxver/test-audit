@@ -83,6 +83,7 @@ mod tests {
     fn rec(i: usize) -> DumpRecord {
         DumpRecord {
             schema_version: 2,
+            extractor_version: "2.2".into(),
             repo_id: "demo".into(),
             test_id: format!("test_{}", i),
             test_selector: format!("tests/test_{}.py::test_{}", i, i),
