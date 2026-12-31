@@ -1,6 +1,6 @@
 #![warn(clippy::all)]
 
-use super::{StaticSignals, SutEntry};
+use super::{fields, StaticSignals, SutEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -36,6 +36,10 @@ pub struct TaintSignals {
     pub reflection_metadata_only: bool,
     #[serde(default)]
     pub constructor_getter_tautology: bool,
+    #[serde(default)]
+    pub sut_return_fields: Vec<String>,
+    #[serde(default)]
+    pub observed_return_fields: Vec<String>,
 }
 
 const IGNORED_IDENTIFIERS: &[&str] = &[
@@ -2071,6 +2075,19 @@ pub(super) fn compute_taint_signals(
     let constructor_getter_tautology = distinct_sut_calls.is_empty() && has_constructor_getter_tautology(test_code);
     let mock_passthrough_ratio = round4(mock_passthrough_assert_count as f64 / total_asserts.max(1) as f64);
     let mock_verify_only_oracle = static_signals.mock_verifies >= 1 && sut_ret_value_assert_count == 0;
+    let sut_code: String = resolved_sut
+        .iter()
+        .map(|s| s.code.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sut_return_fields: Vec<String> = fields::extract_sut_return_fields(language, &sut_code)
+        .into_iter()
+        .collect();
+    let observed_vars = fields::identify_sut_ret_vars(language, test_code, &fields::sut_short_symbols(resolved_sut));
+    let observed_return_fields =
+        fields::extract_observed_ret_fields(language, test_code, inlined_helpers, &observed_vars)
+            .into_iter()
+            .collect();
 
     TaintSignals {
         mock_passthrough_assert_count,
@@ -2090,6 +2107,8 @@ pub(super) fn compute_taint_signals(
         read_mock_verify_count,
         reflection_metadata_only,
         constructor_getter_tautology,
+        sut_return_fields,
+        observed_return_fields,
     }
 }
 
