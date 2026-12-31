@@ -266,12 +266,21 @@ class NomicBertModel(nn.Module):
             _log_backends(model, device, dtype)
         return model
 
-    def forward(self, input_ids, attention_mask=None, token_type_ids=None, position_ids=None, return_dict=None):
+    def forward(self, input_ids, attention_mask=None, token_type_ids=None, position_ids=None, return_dict=None, extra_emb=None):
         hidden_states = self.embeddings(input_ids, token_type_ids)
+        if extra_emb is not None:
+            hidden_states = hidden_states + extra_emb.to(dtype=hidden_states.dtype)
         hidden_states = self.emb_ln(hidden_states)
         hidden_states = self.emb_drop(hidden_states)
         seq_len = hidden_states.shape[1]
-        cos, sin = _rope_cos_sin(seq_len, self._head_dim, self._rope_base, hidden_states.dtype, hidden_states.device)
+        if position_ids is None:
+            cos, sin = _rope_cos_sin(seq_len, self._head_dim, self._rope_base, hidden_states.dtype, hidden_states.device)
+        else:
+            pos = position_ids.to(device=hidden_states.device, dtype=torch.long).clamp(min=0, max=self.config.n_positions - 1)
+            max_pos = int(pos.max().item()) if pos.numel() else 0
+            table_cos, table_sin = _rope_cos_sin(max_pos + 1, self._head_dim, self._rope_base, hidden_states.dtype, hidden_states.device)
+            cos = table_cos[0, 0][pos].unsqueeze(1).contiguous()
+            sin = table_sin[0, 0][pos].unsqueeze(1).contiguous()
         attn_mask = _build_attn_mask(attention_mask, hidden_states.dtype)
         hidden_states = self.encoder(hidden_states, attn_mask, cos, sin)
         return NomicBertOutput(last_hidden_state=hidden_states)
