@@ -676,7 +676,8 @@ def _encode_batch(model, batch: list[dict], device, max_len: int, pad_multiple: 
     return input_ids, attn, sep, tt
 
 
-def compute_batch_loss(model, batch: list[dict], lang_weights: dict[str, float], args, device):
+def compute_batch_loss(model, batch: list[dict], lang_weights: dict[str, float], args, device,
+                       keep_real_e1: bool = False):
     input_ids, attn, sep, tt = _encode_batch(model, batch, device, args.max_len, _pad_multiple(device))
     with _autocast(device):
         hidden = model.encode_sequences(input_ids, attn, sep, tt)
@@ -689,7 +690,11 @@ def compute_batch_loss(model, batch: list[dict], lang_weights: dict[str, float],
             spans.append((bi, site["tok_start"], site["tok_end"], site["op"]))
             labels.append(int(site["y"]))
             w = float(lang_weights.get(row["language"], 1.0))
-            if str(site.get("scrub_tag") or "").strip().upper() == "OUT_OF_SCOPE_FOCUSED_TEST":
+            bypass_oos_weight = bool(keep_real_e1) or bool(getattr(args, "keep_real_e1", False))
+            if (
+                not bypass_oos_weight
+                and str(site.get("scrub_tag") or "").strip().upper() == "OUT_OF_SCOPE_FOCUSED_TEST"
+            ):
                 w *= float(args.oos_weight)
             weights.append(w)
         row_sizes.append(len(row["sites"]))
@@ -914,7 +919,9 @@ def train(args) -> int:
             n_batches = 0
             for batch_idx in sampler:
                 batch = [train_rows[i] for i in batch_idx]
-                loss, _, _ = compute_batch_loss(model, batch, lang_weights, args, device)
+                loss, _, _ = compute_batch_loss(
+                    model, batch, lang_weights, args, device, keep_real_e1=keep_real_e1
+                )
                 optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
