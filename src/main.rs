@@ -9,6 +9,8 @@ use test_audit::dump;
 use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding, ReasonTag};
 use test_audit::rules::*;
 use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyItem, VerifyResponse};
+use test_audit::harden::{build_harden_report, HardenReport};
+use test_audit::rollup::{RollupConfig, RollupReport};
 use rayon::prelude::*;
 
 #[derive(Default)]
@@ -40,6 +42,14 @@ struct Args {
     diff: Option<String>,
     diff_committed_only: bool,
     diff_strict_sut: bool,
+    suite_rollup: bool,
+    rollup_min_siblings: usize,
+    rollup_min_field_cov: f64,
+    rollup_min_branch_pressure: f64,
+    site_model: Option<PathBuf>,
+    matrix_mode: bool,
+    base_ref: Option<String>,
+    harden_json: Option<PathBuf>,
 }
 
 fn usage_error(msg: &str) -> ! {
@@ -59,6 +69,9 @@ fn parse_args() -> Args {
         verify_timeout: 60,
         verify_max_mutants: 5,
         verify_max_blocks: 32,
+        rollup_min_siblings: 2,
+        rollup_min_field_cov: 0.75,
+        rollup_min_branch_pressure: 0.50,
         ..Default::default()
     };
     let mut i = 0;
@@ -153,6 +166,45 @@ fn parse_args() -> Args {
             args.verify_cache = Some(PathBuf::from(take_val("--verify-cache")));
         } else if let Some(v) = a.strip_prefix("--verify-cache=") {
             args.verify_cache = Some(PathBuf::from(v));
+        } else if a == "--suite-rollup" {
+            args.suite_rollup = true;
+        } else if a == "--rollup-min-siblings" {
+            let v = take_val("--rollup-min-siblings");
+            args.rollup_min_siblings = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --rollup-min-siblings"));
+        } else if let Some(v) = a.strip_prefix("--rollup-min-siblings=") {
+            args.rollup_min_siblings = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --rollup-min-siblings"));
+        } else if a == "--rollup-min-field-cov" {
+            let v = take_val("--rollup-min-field-cov");
+            let f = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --rollup-min-field-cov"));
+            if !(0.0..=1.0).contains(&f) { usage_error("--rollup-min-field-cov must be in [0.0, 1.0]"); }
+            args.rollup_min_field_cov = f;
+        } else if let Some(v) = a.strip_prefix("--rollup-min-field-cov=") {
+            let f = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --rollup-min-field-cov"));
+            if !(0.0..=1.0).contains(&f) { usage_error("--rollup-min-field-cov must be in [0.0, 1.0]"); }
+            args.rollup_min_field_cov = f;
+        } else if a == "--rollup-min-branch-pressure" {
+            let v = take_val("--rollup-min-branch-pressure");
+            let f = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --rollup-min-branch-pressure"));
+            if !(0.0..=1.0).contains(&f) { usage_error("--rollup-min-branch-pressure must be in [0.0, 1.0]"); }
+            args.rollup_min_branch_pressure = f;
+        } else if let Some(v) = a.strip_prefix("--rollup-min-branch-pressure=") {
+            let f = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --rollup-min-branch-pressure"));
+            if !(0.0..=1.0).contains(&f) { usage_error("--rollup-min-branch-pressure must be in [0.0, 1.0]"); }
+            args.rollup_min_branch_pressure = f;
+        } else if a == "--site-model" {
+            args.site_model = Some(PathBuf::from(take_val("--site-model")));
+        } else if let Some(v) = a.strip_prefix("--site-model=") {
+            args.site_model = Some(PathBuf::from(v));
+        } else if a == "--matrix-mode" {
+            args.matrix_mode = true;
+        } else if a == "--base-ref" {
+            args.base_ref = Some(take_val("--base-ref"));
+        } else if let Some(v) = a.strip_prefix("--base-ref=") {
+            args.base_ref = Some(v.to_string());
+        } else if a == "--harden-json" {
+            args.harden_json = Some(PathBuf::from(take_val("--harden-json")));
+        } else if let Some(v) = a.strip_prefix("--harden-json=") {
+            args.harden_json = Some(PathBuf::from(v));
         } else if a == "--diff" {
             args.diff = Some(take_val("--diff"));
         } else if let Some(v) = a.strip_prefix("--diff=") {
@@ -579,6 +631,9 @@ fn check_mode(
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
     cache_path: Option<&Path>,
     diff_state: Option<&DiffState>,
+    suite_rollup: bool,
+    rollup_cfg: &RollupConfig,
+    harden_json: Option<&Path>,
     explain: bool,
 ) -> Result<i32, ToolError> {
     let scoped = paths.is_some() || diff_state.is_some();
@@ -636,6 +691,7 @@ fn check_mode(
     let mut audit: Vec<ModelFinding> = Vec::new();
     let mut verify_resp: Option<VerifyResponse> = None;
     let mut referee_outcome: Option<test_audit::referee::RefereeOutcome> = None;
+    let mut rollup_report: Option<RollupReport> = None;
     let force_tier2 = diff_state
         .map(|ds| ds.strict_sut && !ds.sut_modified_keys.is_empty())
         .unwrap_or(false)
@@ -730,7 +786,13 @@ fn check_mode(
                 cache.save(cp)?;
             }
         }
-        let mut combined = VerifyResponse { verified: Vec::new(), skipped: fresh.skipped.clone(), elapsed_s: fresh.elapsed_s };
+        let mut combined = VerifyResponse {
+            verified: Vec::new(),
+            skipped: fresh.skipped.clone(),
+            elapsed_s: fresh.elapsed_s,
+            redundant_tests: fresh.redundant_tests.clone(),
+            unchecked_outcomes: fresh.unchecked_outcomes.clone(),
+        };
         combined.verified.extend(cached_items);
         combined.verified.extend(fresh.verified);
         let outcome = test_audit::referee::adjudicate(&shortlist, &model_results, &combined, &rcfg_eff)?;
@@ -794,6 +856,23 @@ fn check_mode(
         }
         verify_resp = Some(resp);
     }
+    if suite_rollup && !model_results.is_empty() {
+        let report = rollup_report_for(&model_records, &model_results, rollup_cfg);
+        let retained: HashSet<(String, String)> = report
+            .retained_findings
+            .iter()
+            .map(|f| (f.file_path.clone(), f.test_id.clone()))
+            .collect();
+        let input: HashSet<(String, String)> = model_results
+            .iter()
+            .map(|f| (f.file_path.clone(), f.test_id.clone()))
+            .collect();
+        audit.retain(|f| {
+            let key = (f.file_path.clone(), f.test_id.clone());
+            !input.contains(&key) || retained.contains(&key)
+        });
+        rollup_report = Some(report);
+    }
     if tier2_active {
         if let Some(bf) = &baseline.model_findings {
             for (key, &count) in &model_counts {
@@ -831,6 +910,9 @@ fn check_mode(
     for f in &audit {
         println!("WARN {} {} [model-audit] probability {:.3} {}{}", f.file_path, f.test_id, f.defect_probability, f.category, reasons_suffix(&f.reasons));
     }
+    if let Some(report) = &rollup_report {
+        print_rollup_summary(report);
+    }
     if let Some(ds) = diff_state {
         if !ds.strict_sut || !force_tier2 {
             for (f, t) in &ds.sut_modified_keys {
@@ -852,6 +934,11 @@ fn check_mode(
     }
     if let Some(resp) = &verify_resp {
         println!("{}", summary_line(resp));
+    }
+    if let (Some(resp), Some(path)) = (verify_resp.as_ref(), harden_json) {
+        let base_ref = verify_cfg.and_then(|c| c.base_ref.as_deref());
+        let report = build_harden_report(root, &resp.verified, rollup_report.as_ref(), base_ref);
+        write_harden_report(path, &report)?;
     }
     println!("{}: scanned {} tests in {} files, violations {}", CHECK, tests, scanned, failures.len());
     Ok(if failures.is_empty() { 0 } else { 1 })
@@ -924,6 +1011,101 @@ fn py_counts_json(by_rule: &BTreeMap<String, usize>) -> String {
     s
 }
 
+fn rollup_report_for(
+    records: &[dump::DumpRecord],
+    findings: &[ModelFinding],
+    cfg: &RollupConfig,
+) -> RollupReport {
+    let mut by_key: HashMap<(&str, &str), &dump::DumpRecord> = HashMap::new();
+    for r in records {
+        by_key.entry((r.file_path.as_str(), r.test_id.as_str())).or_insert(r);
+    }
+    let mut pairs: Vec<(&dump::DumpRecord, &ModelFinding)> = Vec::new();
+    let mut unmatched: Vec<&ModelFinding> = Vec::new();
+    for f in findings {
+        match by_key.get(&(f.file_path.as_str(), f.test_id.as_str())) {
+            Some(r) => pairs.push((*r, f)),
+            None => unmatched.push(f),
+        }
+    }
+    let mut report = test_audit::rollup::rollup_by_sut(&pairs, cfg);
+    for f in unmatched {
+        report.retained_findings.push((*f).clone());
+    }
+    report
+}
+
+fn print_rollup_summary(report: &RollupReport) {
+    for s in &report.sut_findings {
+        println!(
+            "ROLLUP {} tests={} field_cov={:.2} branch_pressure={:.2} unobserved_fields=[{}] max_prob={:.3}",
+            s.sut_key,
+            s.test_count,
+            s.field_cov,
+            s.branch_pressure,
+            s.unobserved_fields.join(", "),
+            s.max_defect_probability
+        );
+    }
+    if report.suppressed_count > 0 {
+        println!("test-audit: suite rollup suppressed {} focused sibling audit finding(s)", report.suppressed_count);
+    }
+}
+
+fn write_harden_report(path: &Path, report: &HardenReport) -> Result<(), ToolError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| ToolError(e.to_string()))?;
+        }
+    }
+    let text = serde_json::to_string_pretty(report).map_err(|e| ToolError(e.to_string()))?;
+    fs::write(path, format!("{}\n", text)).map_err(|e| ToolError(e.to_string()))?;
+    Ok(())
+}
+
+fn json_findings_v3(
+    found: &[Finding],
+    verify_by_key: &HashMap<(String, String), test_audit::verify::VerifyItem>,
+    reasons_by_key: &HashMap<(String, String), Vec<ReasonTag>>,
+    verify_resp: Option<&VerifyResponse>,
+    rollup_report: Option<&RollupReport>,
+    harden_report: Option<&HardenReport>,
+) -> String {
+    let mut obj = serde_json::Map::new();
+    let findings: serde_json::Value = serde_json::from_str(&json_findings(found, verify_by_key, reasons_by_key))
+        .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+    obj.insert("findings".to_string(), findings);
+    let sut_rollup = rollup_report
+        .map(|r| serde_json::to_value(&r.sut_findings).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())))
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    obj.insert("sut_rollup".to_string(), sut_rollup);
+    obj.insert(
+        "suppressed_by_rollup".to_string(),
+        serde_json::json!(rollup_report.map(|r| r.suppressed_count).unwrap_or(0)),
+    );
+    if let Some(resp) = verify_resp {
+        obj.insert("redundant_tests".to_string(), serde_json::json!(resp.redundant_tests.clone()));
+        let mut unchecked: Vec<String> = Vec::new();
+        for u in &resp.unchecked_outcomes {
+            if !unchecked.contains(u) {
+                unchecked.push(u.clone());
+            }
+        }
+        for v in &resp.verified {
+            for u in &v.unchecked_outcomes {
+                if !unchecked.contains(u) {
+                    unchecked.push(u.clone());
+                }
+            }
+        }
+        obj.insert("unchecked_outcomes".to_string(), serde_json::json!(unchecked));
+    }
+    if let Some(h) = harden_report {
+        obj.insert("harden_report".to_string(), serde_json::to_value(h).unwrap_or(serde_json::Value::Null));
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
+}
+
 fn report_mode_with_findings(
     candidates_len: usize,
     tests: usize,
@@ -931,6 +1113,9 @@ fn report_mode_with_findings(
     as_json: bool,
     verify_resp: Option<&VerifyResponse>,
     reasons_by_key: &HashMap<(String, String), Vec<ReasonTag>>,
+    rollup_report: Option<&RollupReport>,
+    harden_report: Option<&HardenReport>,
+    v3_json: bool,
 ) -> i32 {
     let mut verify_by_key: HashMap<(String, String), test_audit::verify::VerifyItem> = HashMap::new();
     if let Some(resp) = verify_resp {
@@ -939,7 +1124,11 @@ fn report_mode_with_findings(
         }
     }
     if as_json {
-        println!("{}", json_findings(found, &verify_by_key, reasons_by_key));
+        if v3_json {
+            println!("{}", json_findings_v3(found, &verify_by_key, reasons_by_key, verify_resp, rollup_report, harden_report));
+        } else {
+            println!("{}", json_findings(found, &verify_by_key, reasons_by_key));
+        }
         return 0;
     }
     let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
@@ -961,6 +1150,9 @@ fn report_mode_with_findings(
         println!("{}:{} {} [{}] {}{}", f.path, f.line, f.test, f.rule, f.hint, reasons);
         *by_rule.entry(f.rule.clone()).or_insert(0) += 1;
     }
+    if let Some(report) = rollup_report {
+        print_rollup_summary(report);
+    }
     if let Some(resp) = verify_resp {
         println!("{}", summary_line(resp));
     }
@@ -975,7 +1167,7 @@ fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool) -> Result<i
         discover(root)?
     };
     let (found, tests) = scan_paths(root, &candidates)?;
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, &HashMap::new()))
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, &HashMap::new(), None, None, false))
 }
 
 fn run() -> i32 {
@@ -1069,15 +1261,28 @@ fn run() -> i32 {
             usage_error(&format!("--verify-scores file not found: {}", sp.display()));
         }
     }
+    if let Some(sm) = &args.site_model {
+        if !sm.is_file() {
+            usage_error(&format!("--site-model file not found: {}", sm.display()));
+        }
+    }
     let verify_cfg = if args.verify {
         Some(VerifyConfig {
             top_k: args.verify_top_k,
             timeout_sec: args.verify_timeout,
             max_mutants: args.verify_max_mutants,
             scores_path: args.verify_scores.clone(),
+            site_model: args.site_model.clone(),
+            matrix_mode: args.matrix_mode,
+            base_ref: args.base_ref.clone(),
         })
     } else {
         None
+    };
+    let rollup_cfg = RollupConfig {
+        min_siblings: args.rollup_min_siblings,
+        min_field_cov: args.rollup_min_field_cov,
+        min_branch_pressure: args.rollup_min_branch_pressure,
     };
     let ref_cfg = if args.verify {
         let null_tau_block_languages = args
@@ -1144,13 +1349,16 @@ fn run() -> i32 {
                 native_model.as_ref(),
                 args.model_threshold,
                 verify_cfg.as_ref(),
+                args.suite_rollup,
+                &rollup_cfg,
+                args.harden_json.as_deref(),
                 args.explain,
             )
         } else {
             report_mode(&root, expanded.as_deref(), args.json)
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verify_cache.as_deref(), diff_state.as_ref(), args.explain)
+        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
     };
     match result {
         Ok(code) => code,
@@ -1252,6 +1460,9 @@ fn run_report_with_model(
     native: Option<&test_audit::native_xgb::NativeModel>,
     threshold: f64,
     verify_cfg: Option<&VerifyConfig>,
+    suite_rollup: bool,
+    rollup_cfg: &RollupConfig,
+    harden_json: Option<&Path>,
     explain: bool,
 ) -> Result<i32, ToolError> {
     let candidates: Vec<String> = if let Some(ps) = paths {
@@ -1288,6 +1499,27 @@ fn run_report_with_model(
             });
         }
     }
+    let mut rollup_report: Option<RollupReport> = None;
+    if suite_rollup && !results.is_empty() {
+        let report = rollup_report_for(&records, &results, rollup_cfg);
+        let retained: HashSet<(String, String)> = report
+            .retained_findings
+            .iter()
+            .map(|f| (f.file_path.clone(), f.test_id.clone()))
+            .collect();
+        let input: HashSet<(String, String)> = results
+            .iter()
+            .map(|f| (f.file_path.clone(), f.test_id.clone()))
+            .collect();
+        found.retain(|f| {
+            if f.rule != "model-defect" {
+                return true;
+            }
+            let key = (f.path.clone(), f.test.clone());
+            !input.contains(&key) || retained.contains(&key)
+        });
+        rollup_report = Some(report);
+    }
     let verify_resp = match verify_cfg {
         Some(vcfg) => {
             let resp = run_verify(root, &records, &results, vcfg)?;
@@ -1316,7 +1548,29 @@ fn run_report_with_model(
         }
         None => None,
     };
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, verify_resp.as_ref(), &reasons_by_key))
+    let harden_report = verify_resp.as_ref().map(|resp| {
+        let base_ref = verify_cfg.and_then(|c| c.base_ref.as_deref());
+        build_harden_report(root, &resp.verified, rollup_report.as_ref(), base_ref)
+    });
+    if let (Some(report), Some(path)) = (harden_report.as_ref(), harden_json) {
+        write_harden_report(path, report)?;
+    }
+    let v3_json = suite_rollup
+        || harden_json.is_some()
+        || verify_cfg
+            .map(|c| c.site_model.is_some() || c.matrix_mode || c.base_ref.is_some())
+            .unwrap_or(false);
+    Ok(report_mode_with_findings(
+        candidates.len(),
+        tests,
+        &found,
+        as_json,
+        verify_resp.as_ref(),
+        &reasons_by_key,
+        rollup_report.as_ref(),
+        harden_report.as_ref(),
+        v3_json,
+    ))
 }
 
 fn main() -> ExitCode {
