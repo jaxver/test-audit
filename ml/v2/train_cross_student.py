@@ -378,6 +378,7 @@ def run_training(args):
     rc_check = calibrate.random_control_check(y_climb, oof_p, climb_rows, tol=0.015)
     if args.calibration == "platt" and not rc_check["pass"]:
         raise AssertionError(f"random_control calibration check failed: {rc_check}")
+    rc_by_lang = calibrate.random_control_by_language(y_climb, oof_p, climb_rows, tol=0.015)
     tail_check = calibrate.reliability_tail(y_climb, oof_p, threshold=0.70)
     thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y_climb, "fold": fold_climb,
                                                "sample_weight": w_climb})
@@ -389,6 +390,7 @@ def run_training(args):
         "random_control_check": rc_check,
         "random_control_mean_p": rc_check["mean_p"],
         "random_control_gap": rc_check["gap"],
+        "pi_random_control_by_language": rc_by_lang,
         "tail_gt_070": tail_check,
         "sample_weighted_platt": bool(args.calibration == "platt"),
     })
@@ -454,6 +456,7 @@ def run_training(args):
                 "prior_shift_applied": False,
                 "prior_shift_diagnostic_only": True,
                 "random_control_check": rc_check,
+                "pi_random_control_by_language": rc_by_lang,
                 "tail_gt_070": tail_check,
                 "tier": thresholds.get("tier"), "tau_block": thresholds.get("tau_block"),
                 "tau_audit": thresholds.get("tau_audit"),
