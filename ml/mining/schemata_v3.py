@@ -22,8 +22,15 @@ OUTCOME_SURVIVED = "SURVIVED"
 OUTCOME_ASSERT_KILL = "ASSERT_KILL"
 OUTCOME_CRASH_KILL = "CRASH_KILL"
 OUTCOME_NOT_REACHED = "NOT_REACHED"
+OUTCOME_UNPROBED = "UNPROBED"
 VALID_OUTCOMES = frozenset(
-    {OUTCOME_SURVIVED, OUTCOME_ASSERT_KILL, OUTCOME_CRASH_KILL, OUTCOME_NOT_REACHED}
+    {
+        OUTCOME_SURVIVED,
+        OUTCOME_ASSERT_KILL,
+        OUTCOME_CRASH_KILL,
+        OUTCOME_NOT_REACHED,
+        OUTCOME_UNPROBED,
+    }
 )
 
 
@@ -505,9 +512,32 @@ class FaultMatrix:
         if site_key not in self.sites:
             raise KeyError(f"unknown site_id: {site_key}")
         self._outcomes.setdefault(test_key, {})[site_key] = outcome
-
     add_outcome = record
     set_outcome = record
+
+    def register_test(self, test_id: Any) -> None:
+        self._outcomes.setdefault(str(test_id), {})
+
+    def has_unprobed(self) -> bool:
+        return any(
+            outcome == OUTCOME_UNPROBED
+            for row in self._outcomes.values()
+            for outcome in row.values()
+        )
+
+    def site_unprobed_count(self, site_id: str) -> int:
+        site_key = str(site_id)
+        return sum(
+            1
+            for row in self._outcomes.values()
+            if row.get(site_key) == OUTCOME_UNPROBED
+        )
+
+    def unprobed_sites(self) -> list[str]:
+        return [
+            sid for sid in self.sites
+            if self.site_unprobed_count(sid) > 0
+        ]
 
     def outcome(self, test_id: Any, site_id: str) -> str:
         return self._outcomes.get(str(test_id), {}).get(str(site_id), OUTCOME_NOT_REACHED)
@@ -523,10 +553,15 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
     """Evaluate checked sites, guard credit, marginal unique kills, redundant tests."""
     tests = matrix.tests()
     assert_kills: dict[str, set[str]] = {t: set() for t in tests}
+    unprobed_by_test: dict[str, set[str]] = {t: set() for t in tests}
     reached_sites: dict[str, int] = {t: 0 for t in tests}
+    unprobed_cells = 0
     for test_id in tests:
         row = matrix._outcomes.get(test_id, {})
         for site_id, outcome in row.items():
+            if outcome == OUTCOME_UNPROBED:
+                unprobed_cells += 1
+                unprobed_by_test[test_id].add(site_id)
             if outcome != OUTCOME_NOT_REACHED:
                 reached_sites[test_id] += 1
             if outcome == OUTCOME_ASSERT_KILL:
@@ -568,22 +603,76 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
             matrix._outcomes.get(t, {}).get(site_id, OUTCOME_NOT_REACHED)
             for t in tests
         ]
-        if any(o in (OUTCOME_SURVIVED, OUTCOME_CRASH_KILL) for o in outcomes):
+        if any(
+            o in (OUTCOME_SURVIVED, OUTCOME_CRASH_KILL, OUTCOME_UNPROBED)
+            for o in outcomes
+        ):
             unchecked_outcomes.append(site_id)
         else:
             unreached_sites.append(site_id)
 
-    marginal_unique_assert_kills: dict[str, int] = {}
-    for test_id in tests:
-        others: set[str] = set()
-        for other in tests:
-            if other != test_id:
-                others |= assert_kills[other]
-        marginal_unique_assert_kills[test_id] = len(assert_kills[test_id] - others)
+    complete = not matrix.has_unprobed()
+    redundancy_valid = all(
+        len(
+            [
+                t
+                for t in tests
+                if matrix.outcome(t, sid) == OUTCOME_ASSERT_KILL
+            ]
+        )
+        >= 2
+        for sid in matrix.unprobed_sites()
+    )
 
-    redundant_tests = [
-        t for t in tests if reached_sites[t] > 0 and marginal_unique_assert_kills[t] == 0
-    ]
+    marginal_unique_assert_kills: dict[str, int] | None
+    redundant_tests: list[str] | None
+    symmetric_duplicate_clusters: list[list[str]] | None
+    strictly_subsumed_tests: list[str] | None
+    if redundancy_valid:
+        marginal_unique_assert_kills = {}
+        for test_id in tests:
+            others: set[str] = set()
+            for other in tests:
+                if other != test_id:
+                    others |= assert_kills[other]
+            marginal_unique_assert_kills[test_id] = len(
+                assert_kills[test_id] - others
+            )
+        redundant_tests = [
+            t
+            for t in tests
+            if reached_sites[t] > 0 and marginal_unique_assert_kills[t] == 0
+        ]
+        if complete:
+            clusters: dict[frozenset[str], list[str]] = {}
+            for test_id in tests:
+                key = frozenset(assert_kills[test_id])
+                if key:
+                    clusters.setdefault(key, []).append(test_id)
+            symmetric_duplicate_clusters = [
+                group for group in clusters.values() if len(group) >= 2
+            ]
+        else:
+            symmetric_duplicate_clusters = None
+        strictly_subsumed_tests = []
+        for t in tests:
+            if reached_sites[t] <= 0:
+                continue
+            for u in tests:
+                if u == t:
+                    continue
+                if (
+                    assert_kills[t] <= assert_kills[u]
+                    and unprobed_by_test[t] <= assert_kills[u]
+                    and (assert_kills[t] < assert_kills[u] or t > u)
+                ):
+                    strictly_subsumed_tests.append(t)
+                    break
+    else:
+        marginal_unique_assert_kills = None
+        redundant_tests = None
+        symmetric_duplicate_clusters = None
+        strictly_subsumed_tests = None
 
     return {
         "checked_sites": checked_sites,
@@ -593,7 +682,12 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
         "unreached_sites": unreached_sites,
         "marginal_unique_assert_kills": marginal_unique_assert_kills,
         "redundant_tests": redundant_tests,
+        "symmetric_duplicate_clusters": symmetric_duplicate_clusters,
+        "strictly_subsumed_tests": strictly_subsumed_tests,
         "reached_sites": reached_sites,
+        "complete": complete,
+        "redundancy_valid": redundancy_valid,
+        "unprobed_cells": unprobed_cells,
     }
 
 
@@ -753,12 +847,29 @@ def schedule_dual_axis_probes(
     site_survival_scores: Mapping[str, float] | None = None,
     probe_fn: Callable[[str, MutantSite], str] | None = None,
     stop_on_first_assert_kill: bool = True,
+    mode: str | None = None,
 ) -> tuple[FaultMatrix, dict[str, Any]]:
     """Schedule probes outer by survival (XMT tie-break), inner by SAPIENT affinity."""
     if not callable(probe_fn):
         raise ValueError("probe_fn must be callable")
+    if mode is None:
+        mode = "fast_survivor" if stop_on_first_assert_kill else "full_attribution"
+    if mode not in {"fast_survivor", "redundancy_2kill", "full_attribution"}:
+        raise ValueError(f"unknown scheduling mode: {mode!r}")
+    target_kills = {
+        "fast_survivor": 1,
+        "redundancy_2kill": 2,
+        "full_attribution": None,
+    }[mode]
     matrix = FaultMatrix(sites)
     scores = site_survival_scores or {}
+
+    if isinstance(reach_map, Mapping):
+        for raw_reach in reach_map.values():
+            if isinstance(raw_reach, str):
+                raw_reach = (raw_reach,)
+            for raw_tid in raw_reach or ():
+                matrix.register_test(str(raw_tid))
 
     def _survival(site: MutantSite) -> float:
         raw = scores.get(site.site_id, 0.5) if isinstance(scores, Mapping) else 0.5
@@ -799,14 +910,59 @@ def schedule_dual_axis_probes(
         ordered_tests = sorted(candidate_tests, key=lambda tid: (-_affinity(tid), tid))
         inner_orders[site.site_id] = ordered_tests
         total_possible_probes += len(ordered_tests)
-        for tid in ordered_tests:
+        assert_kill_count = 0
+        for idx, tid in enumerate(ordered_tests):
+            if target_kills is not None and assert_kill_count >= target_kills:
+                for remaining_tid in ordered_tests[idx:]:
+                    matrix.record(remaining_tid, site.site_id, OUTCOME_UNPROBED)
+                early_exited_sites.append(site.site_id)
+                break
             outcome = probe_fn(tid, site)
             matrix.record(tid, site.site_id, outcome)
             probes_executed += 1
-            if stop_on_first_assert_kill and outcome == OUTCOME_ASSERT_KILL:
+            if outcome == OUTCOME_ASSERT_KILL:
+                assert_kill_count += 1
+        else:
+            if target_kills is not None and assert_kill_count >= target_kills:
                 early_exited_sites.append(site.site_id)
-                break
 
+    # On-demand guard-fallthrough completion for early-exited guard-return cells.
+    for guard_site in outer:
+        if not (guard_site.is_guard_fallthrough and guard_site.guard_return_site_id):
+            continue
+        ret_id = str(guard_site.guard_return_site_id)
+        ret_site = matrix.sites.get(ret_id)
+        if ret_site is None:
+            continue
+        if any(
+            matrix.outcome(t, guard_site.site_id) == OUTCOME_ASSERT_KILL
+            for t in matrix.tests()
+        ):
+            continue
+        credited = any(
+            matrix.outcome(t, guard_site.site_id) == OUTCOME_CRASH_KILL
+            and matrix.outcome(t, ret_id) == OUTCOME_ASSERT_KILL
+            for t in matrix.tests()
+        )
+        for tid in inner_orders.get(ret_id, matrix.tests()):
+            if credited and mode != "full_attribution":
+                break
+            if (
+                matrix.outcome(tid, guard_site.site_id) == OUTCOME_CRASH_KILL
+                and matrix.outcome(tid, ret_id) == OUTCOME_UNPROBED
+            ):
+                outcome = probe_fn(tid, ret_site)
+                matrix.record(tid, ret_id, outcome)
+                probes_executed += 1
+                if outcome == OUTCOME_ASSERT_KILL:
+                    credited = True
+
+    unprobed_count = sum(
+        1
+        for row in matrix._outcomes.values()
+        for outcome in row.values()
+        if outcome == OUTCOME_UNPROBED
+    )
     stats: dict[str, Any] = {
         "probes_executed": probes_executed,
         "total_possible_probes": total_possible_probes,
@@ -814,6 +970,8 @@ def schedule_dual_axis_probes(
         "outer_order": outer_order,
         "inner_orders": inner_orders,
         "early_exited_sites": early_exited_sites,
+        "mode": mode,
+        "unprobed_probes": unprobed_count,
         "evaluation": evaluate_matrix(matrix),
     }
     return matrix, stats

@@ -193,6 +193,39 @@ def _is_guard_diff(d: dict[str, Any]) -> bool:
     return "guard" in op or "fallthrough" in op
 
 
+_VALID_MUTANT_OUTCOMES = frozenset({"SURVIVED", "ASSERT_KILL", "CRASH_KILL"})
+
+
+def _normalize_mutant_outcomes(raw: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return out
+    for d in raw:
+        if not isinstance(d, dict):
+            continue
+        outcome = str(d.get("outcome") or "").upper()
+        if outcome not in _VALID_MUTANT_OUTCOMES:
+            continue
+        file = _norm_sut_path(d.get("file") or "")
+        line = int(d.get("line") or 0)
+        op = str(d.get("op") or "mutation")
+        sid = str(d.get("site_id") or f"{file}:{line}:{op}")
+        out.append({"site_id": sid, "file": file, "line": line, "op": op, "outcome": outcome})
+    return out
+
+
+def _site_from_site_id(sid: str) -> dict[str, Any]:
+    parts = str(sid).rsplit(":", 2)
+    if len(parts) == 3:
+        file, line_s, op = parts
+        try:
+            line = int(line_s)
+        except ValueError:
+            line = 0
+        return {"site_id": str(sid), "file": _norm_sut_path(file), "line": line, "op": op or "mutation"}
+    return {"site_id": str(sid), "file": "", "line": 0, "op": "mutation"}
+
+
 def aggregate_sut_matrix(
     verified_items: list[dict[str, Any]],
     records: list[dict[str, Any]],
@@ -200,10 +233,9 @@ def aggregate_sut_matrix(
 ) -> dict[str, Any]:
     """Build per-SUT tests x mutant-site matrices and evaluate redundancy/unchecked sites."""
     from schemata_v3 import (  # noqa: E402
-        OUTCOME_ASSERT_KILL,
-        OUTCOME_CRASH_KILL,
         OUTCOME_NOT_REACHED,
         OUTCOME_SURVIVED,
+        OUTCOME_UNPROBED,
         FaultMatrix,
         MutantSite,
         evaluate_matrix,
@@ -237,10 +269,13 @@ def aggregate_sut_matrix(
             summaries.append({
                 "sut_file_path": sut_path, "symbol": symbol, "tests": tests, "evaluated": False,
                 "redundant_tests": [], "unchecked_outcomes": [],
+                "marginal_unique_assert_kills": None,
+                "redundancy_valid": False, "matrix_complete": False,
+                "redundancy_status": "suppressed_incomplete",
             })
             continue
         site_diffs: dict[str, dict[str, Any]] = {}
-        surviving_sets: list[set[str]] = []
+        item_meta: list[dict[str, Any]] = []
         for it in items:
             surv: set[str] = set()
             for d in it.get("surviving_diffs") or []:
@@ -252,7 +287,39 @@ def aggregate_sut_matrix(
             for d in it.get("mutant_sites") or it.get("sites") or []:
                 if isinstance(d, dict):
                     site_diffs.setdefault(_diff_site_id(d), d)
-            surviving_sets.append(surv)
+            stats = it.get("stats") or {}
+            raw_outcomes = it.get("mutant_outcomes")
+            if raw_outcomes is None:
+                raw_outcomes = it.get("all_mutant_outcomes")
+            if raw_outcomes is None:
+                raw_outcomes = stats.get("mutant_outcomes")
+            if raw_outcomes is None:
+                raw_outcomes = stats.get("all_mutant_outcomes")
+            normalized = _normalize_mutant_outcomes(raw_outcomes)
+            has_recorded = bool(normalized)
+            recorded: dict[str, str] = {}
+            for d in normalized:
+                sid = _diff_site_id(d)
+                site_diffs.setdefault(sid, {"file": d["file"], "line": d["line"], "op": d["op"]})
+                recorded[sid] = d["outcome"]
+            covered_raw = it.get("covered_sites")
+            if covered_raw is None:
+                covered_raw = stats.get("covered_sites")
+            covered = {str(s) for s in (covered_raw or [])}
+            for sid in covered:
+                if sid not in site_diffs:
+                    site_diffs[sid] = _site_from_site_id(sid)
+            counts = it.get("sac_counts") or stats
+            item_meta.append({
+                "surv": surv,
+                "recorded": recorded,
+                "has_recorded": has_recorded,
+                "covered": covered,
+                "early": bool(it.get("early_exit", stats.get("early_exit", False))),
+                "a": int(counts.get("A") or 0),
+                "c": int(counts.get("C") or 0),
+                "del_ak": int(counts.get("del_assert_kills") or 0),
+            })
 
         return_sites = [
             sid for sid, d in site_diffs.items() if "return" in str(d.get("op") or "").lower()
@@ -281,34 +348,64 @@ def aggregate_sut_matrix(
             for sid, d in site_diffs.items()
         ]
         matrix = FaultMatrix(sites)
-        for idx, it in enumerate(items):
+        for idx in range(len(items)):
             test_key = tests[idx] or f"item_{idx}"
             if test_key in matrix.tests():
                 test_key = f"{test_key}#{idx}"
-            counts = it.get("sac_counts") or it.get("stats") or {}
-            a_cnt = int(counts.get("A") or 0)
-            c_cnt = int(counts.get("C") or 0)
-            surv = surviving_sets[idx]
+            matrix.register_test(test_key)
+            meta = item_meta[idx]
             for sid in site_diffs:
-                if sid in surv:
+                if sid in meta["surv"]:
                     outc = OUTCOME_SURVIVED
-                elif sid in guard_returns:
-                    outc = OUTCOME_CRASH_KILL if c_cnt > 0 else OUTCOME_NOT_REACHED
-                elif a_cnt > 0:
-                    outc = OUTCOME_ASSERT_KILL
+                elif sid in meta["recorded"]:
+                    outc = meta["recorded"][sid]
+                elif meta["early"] or sid in meta["covered"]:
+                    outc = OUTCOME_UNPROBED
+                elif meta["has_recorded"]:
+                    outc = OUTCOME_NOT_REACHED
+                elif meta["a"] > 0 or meta["c"] > 0 or meta["del_ak"] > 0:
+                    outc = OUTCOME_UNPROBED
                 else:
                     outc = OUTCOME_NOT_REACHED
                 matrix.record(test_key, sid, outc)
+        forced_incomplete = any(
+            m["early"] and not m["covered"] for m in item_meta
+        ) or (
+            not site_diffs
+            and any(
+                (not m["has_recorded"])
+                and (m["a"] > 0 or m["c"] > 0 or m["del_ak"] > 0)
+                for m in item_meta
+            )
+        )
         result = evaluate_matrix(matrix)
-        summaries.append({
+        redundancy_valid = bool(result["redundancy_valid"]) and not forced_incomplete
+        summary = {
             "sut_file_path": sut_path, "symbol": symbol, "tests": tests, "evaluated": True,
-            "redundant_tests": result["redundant_tests"],
+            "redundant_tests": result["redundant_tests"] if redundancy_valid else [],
             "unchecked_outcomes": result["unchecked_outcomes"],
-            "marginal_unique_assert_kills": result["marginal_unique_assert_kills"],
-        })
-        all_redundant.extend(result["redundant_tests"])
-        all_unchecked.extend(result["unchecked_outcomes"])
-    return {"redundant_tests": all_redundant, "unchecked_outcomes": all_unchecked, "groups": summaries}
+            "marginal_unique_assert_kills": (
+                result["marginal_unique_assert_kills"] if redundancy_valid else None
+            ),
+            "redundancy_valid": redundancy_valid,
+            "matrix_complete": bool(result["complete"]) and not forced_incomplete,
+            "redundancy_status": "verified" if redundancy_valid else "suppressed_incomplete",
+        }
+        summaries.append(summary)
+        all_redundant.extend(summary["redundant_tests"])
+        all_unchecked.extend(summary["unchecked_outcomes"])
+
+    evaluated_groups = [g for g in summaries if g["evaluated"]]
+    top_valid = bool(evaluated_groups) and all(g["redundancy_valid"] for g in evaluated_groups)
+    top_complete = bool(evaluated_groups) and all(g["matrix_complete"] for g in evaluated_groups)
+    return {
+        "redundant_tests": all_redundant,
+        "unchecked_outcomes": all_unchecked,
+        "redundancy_valid": top_valid,
+        "matrix_complete": top_complete,
+        "redundancy_status": "verified" if top_valid else "suppressed_incomplete",
+        "groups": summaries,
+    }
 
 
 def _copy_isolated(root: Path, prefix: str = "testaudit-verify-") -> Path:
@@ -397,6 +494,10 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
 
     s_cnt = a_cnt = c_cnt = invalid = vb_valid = ret_valid = ret_surv = del_ak = 0
     surviving_diffs: list[dict[str, Any]] = []
+    mutant_outcomes: list[dict[str, Any]] = []
+    covered_sites = [
+        f"{_norm_sut_path(sut_file)}:{int(line)}:{op}" for _idx, op, line in ordered
+    ]
     mutants_run = 0
     early_exit = False
     runner: Any = None
@@ -435,6 +536,19 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
             if raw == "invalid":
                 invalid += 1
                 continue
+            outcome_name = {
+                "survived": "SURVIVED",
+                "caught-assert": "ASSERT_KILL",
+                "caught-crash": "CRASH_KILL",
+            }.get(raw)
+            if outcome_name:
+                mutant_outcomes.append({
+                    "site_id": f"{_norm_sut_path(sut_file)}:{line}:{op}",
+                    "file": _norm_sut_path(sut_file),
+                    "line": int(line),
+                    "op": op,
+                    "outcome": outcome_name,
+                })
             is_vb = op in pm.VALUE_BRANCH_OPS
             is_ret = op == "return-constant"
             if is_vb:
@@ -473,6 +587,9 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
     stats["mutants_skipped_early"] = len(chosen) - mutants_run
     stats["early_exit"] = early_exit
     stats["probe_order_source"] = order_source
+    stats["mutant_outcomes"] = mutant_outcomes
+    stats["all_mutant_outcomes"] = mutant_outcomes
+    stats["covered_sites"] = covered_sites
     if early_exit:
         label, reason = "OK", "FAST_ASSERT_KILL"
     return {"label": label, "reason": reason, "stats": stats}
@@ -786,6 +903,10 @@ def main() -> int:
                     "surviving_diffs": diffs,
                     "mutants_run": int(stats.get("mutants_run") or 0),
                     "early_exit": bool(stats.get("early_exit", False)),
+                    "mutant_outcomes": _normalize_mutant_outcomes(
+                        stats.get("all_mutant_outcomes") or stats.get("mutant_outcomes") or []
+                    ),
+                    "covered_sites": [str(s) for s in (stats.get("covered_sites") or [])],
                     "elapsed_s": dt,
                     "probe_order_source": str(stats.get("probe_order_source") or "xmt_heuristic"),
                     "unchecked_outcomes": [],
@@ -813,6 +934,9 @@ def main() -> int:
         "elapsed_s": round(time.monotonic() - t0, 3),
         "redundant_tests": matrix_summary["redundant_tests"],
         "unchecked_outcomes": matrix_summary["unchecked_outcomes"],
+        "redundancy_valid": matrix_summary["redundancy_valid"],
+        "matrix_complete": matrix_summary["matrix_complete"],
+        "redundancy_status": matrix_summary["redundancy_status"],
     }
     if args.base_ref:
         out_obj["metadata"] = {"base_ref": args.base_ref}
