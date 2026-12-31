@@ -792,6 +792,9 @@ fn check_mode(
             elapsed_s: fresh.elapsed_s,
             redundant_tests: fresh.redundant_tests.clone(),
             unchecked_outcomes: fresh.unchecked_outcomes.clone(),
+            redundancy_valid: fresh.redundancy_valid,
+            matrix_complete: fresh.matrix_complete,
+            redundancy_status: fresh.redundancy_status.clone(),
         };
         combined.verified.extend(cached_items);
         combined.verified.extend(fresh.verified);

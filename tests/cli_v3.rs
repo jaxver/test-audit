@@ -177,6 +177,8 @@ fn surviving(file: &str, line: usize) -> test_audit::verify::SurvivingDiff {
         op: "return-constant".to_string(),
         before: "return x + 1".to_string(),
         after: "return None".to_string(),
+        ripr_stage: None,
+        ret_delta: None,
     }
 }
 
