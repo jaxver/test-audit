@@ -558,7 +558,7 @@ fn collect_rust_signals(fn_node: Node, helpers_text: &[String], attrs: &[Node], 
                             .map(|f| node_text(&f, src).trim())
                             .unwrap_or("");
                         if matches!(field, "unwrap" | "expect" | "unwrap_err" | "expect_err") {
-                            assertions += 1;
+                            // Do not inflate static_signals.assertions with panic/unwrap plumbing.
                         } else if field.starts_with("expect_") {
                             mock_setups += 1;
                         } else if matches!(field, "times" | "checkpoint" | "received_requests" | "assert_hits" | "verify") {

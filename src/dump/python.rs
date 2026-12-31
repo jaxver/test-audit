@@ -156,9 +156,17 @@ fn is_non_production_py(path: &str) -> bool {
 }
 
 pub(super) fn is_non_production_cs(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.iter().any(|seg| *seg == "tests" || *seg == "test") { return true; }
-    let name = parts.last().copied().unwrap_or(path).to_lowercase();
+    let parts: Vec<String> = path.split('/').map(|s| s.to_lowercase()).collect();
+    if parts.iter().any(|seg| {
+        seg == "tests"
+            || seg == "test"
+            || seg.ends_with(".tests")
+            || seg.ends_with(".unittests")
+            || seg.ends_with(".integrationtests")
+    }) {
+        return true;
+    }
+    let name = parts.last().map(String::as_str).unwrap_or(path);
     name.contains("test") || name.contains("helper") || name.contains("fixture")
 }
 

@@ -242,7 +242,18 @@ fn cs_test_signal_counts(method: Node, src: &str) -> (usize, usize, usize, bool)
     let mut setups = 0usize;
     let mut verifies = 0usize;
     let mut cannot_fail = false;
-    let assert_names: HashSet<&str> = ["Equal", "NotEqual", "True", "False", "Null", "NotNull", "Same", "NotSame", "Throws", "ThrowsAsync", "Contains", "DoesNotContain", "Empty", "NotEmpty", "Greater", "GreaterOrEqual", "Less", "LessOrEqual", "StartsWith", "EndsWith", "Matches", "Single", "Empty", "IsType", "IsNotType", "InRange", "NotInRange", "Fail", "Pass", "Subset", "ProperSubset", "Superset", "ProperSuperset", "Equivalent", "Collection", "Property"].into_iter().collect();
+    let assert_names: HashSet<&str> = [
+        "Equal", "NotEqual", "True", "False", "Null", "NotNull", "Same", "NotSame",
+        "Throws", "ThrowsAsync", "ThrowsAny", "ThrowsAnyAsync", "DoesNotThrow", "DoesNotThrowAsync",
+        "Catch", "CatchAsync", "Contains", "DoesNotContain", "Empty", "NotEmpty",
+        "Greater", "GreaterOrEqual", "Less", "LessOrEqual", "StartsWith", "EndsWith",
+        "Matches", "Single", "IsType", "IsNotType", "InRange", "NotInRange", "Fail", "Pass",
+        "Subset", "ProperSubset", "Superset", "ProperSuperset", "Equivalent", "Collection", "Property",
+        // NUnit / MSTest
+        "That", "AreEqual", "AreNotEqual", "AreSame", "AreNotSame",
+        "IsTrue", "IsFalse", "IsNull", "IsNotNull", "IsEmpty", "IsNotEmpty",
+        "IsInstanceOf", "IsNotInstanceOf", "IsInstanceOfType", "IsNotInstanceOfType",
+    ].into_iter().collect();
     for n in walk_tree_nodes(method) {
         match n.kind() {
             "invocation_expression" => {
@@ -250,8 +261,22 @@ fn cs_test_signal_counts(method: Node, src: &str) -> (usize, usize, usize, bool)
                 if let Some(f) = func {
                     let (recv, member) = cs_call_member(&f, src);
                     let lrecv = recv.to_lowercase();
-                    let is_assert_recv = lrecv == "assert" || lrecv.ends_with(".assert");
+                    let is_assert_recv = lrecv == "assert"
+                        || lrecv.ends_with(".assert")
+                        || lrecv == "stringassert"
+                        || lrecv.ends_with(".stringassert")
+                        || lrecv == "collectionassert"
+                        || lrecv.ends_with(".collectionassert");
                     if is_assert_recv && assert_names.contains(member.as_str()) {
+                        assertions += 1;
+                    } else if member == "Should"
+                        || member.starts_with("ShouldBe")
+                        || member.starts_with("ShouldNotBe")
+                        || member.starts_with("ShouldThrow")
+                        || member.starts_with("ShouldNotThrow")
+                        || member.starts_with("ShouldContain")
+                        || member.starts_with("ShouldNotContain")
+                    {
                         assertions += 1;
                     }
                     if matches!(member.as_str(), "Setup" | "SetupSequence" | "SetupGet" | "SetupSet") {
@@ -280,7 +305,7 @@ fn cs_test_signal_counts(method: Node, src: &str) -> (usize, usize, usize, bool)
             "object_creation_expression" => {
                 if let Some(t) = n.child_by_field_name("type") {
                     let base = cs_base_type_name(node_text(&t, src));
-                    if base == "Mock" || base.starts_with("Mock<") || base.starts_with("Mock") {
+                    if base == "Mock" || base.starts_with("Mock<") {
                         setups += 1;
                     }
                 }
