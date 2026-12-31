@@ -366,8 +366,24 @@ def run_training(args):
     z_oof = np.array([z_margins[fold_climb[j], climb_idx[j]] for j in range(len(climb_rows))], np.float32)
     f_margins, _, fusion_models = fusion_fold_margins(climb_rows, z_oof, y_climb, fold_climb,
                                                       device=args.fusion_device)
-    oof_p, ens_p, cals = calibrate.calibrate_ensemble(f_margins, y_climb, fold_climb, method=args.calibration)
-    thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y_climb, "fold": fold_climb})
+    w_climb = hillclimb.propensity_weights(climb_rows)
+    pi_mined = float(y_climb.mean()) if len(y_climb) else 0.0
+    pi_mined_weighted = calibrate.weighted_prevalence(y_climb, w_climb)
+    rc_mask = np.array([r.get("slice") == "random_control" for r in climb_rows], bool)
+    pi_rc = float(y_climb[rc_mask].mean()) if rc_mask.any() else None
+    prior_delta = calibrate.bayes_prior_shift(pi_mined, pi_rc)
+    oof_p, ens_p, cals = calibrate.calibrate_ensemble(
+        f_margins, y_climb, fold_climb, method=args.calibration,
+        sample_weight=w_climb, pi_nat=pi_rc if args.calibration == "platt" else None,
+    )
+    thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y_climb, "fold": fold_climb,
+                                               "sample_weight": w_climb})
+    thresholds.update({
+        "pi_mined": pi_mined, "pi_mined_weighted": pi_mined_weighted, "pi_random_control": pi_rc,
+        "prior_shift_bayes_intercept": prior_delta,
+        "prior_shift_applied": bool(args.calibration == "platt" and prior_delta != 0.0),
+        "sample_weighted_platt": bool(args.calibration == "platt"),
+    })
     metrics = report_block("climb_oof", climb_rows, oof_p, y_climb)
     print(f"thresholds: tau_block={thresholds['tau_block']} tau_audit={thresholds['tau_audit']}", flush=True)
 
@@ -423,13 +439,25 @@ def run_training(args):
             "steps": steps_full, "head_steps": args.head_steps, "lr": args.lr, "batch": args.batch,
             "seed": args.seed, "canary_frac": args.canary_frac, "calibration": args.calibration,
             "fold_seconds": fold_seconds, "stage_a": stage_a_info, "metrics": metrics,
-            "thresholds": thresholds, "gate4": g4, "peak_vram_gb": float(peak_vram_gb),
+            "thresholds": thresholds, "calibration_diagnostics": {
+                "method": args.calibration, "sample_weighted_platt": args.calibration == "platt",
+                "pi_mined": pi_mined, "pi_mined_weighted": pi_mined_weighted, "pi_random_control": pi_rc, "pi_nat": pi_rc,
+                "prior_shift_bayes_intercept": prior_delta,
+                "prior_shift_applied": bool(args.calibration == "platt" and prior_delta != 0.0),
+                "tier": thresholds.get("tier"), "tau_block": thresholds.get("tau_block"),
+                "tau_audit": thresholds.get("tau_audit"),
+                "weighted_precision": thresholds.get("weighted_precision"),
+                "weighted_wilson_lcb": thresholds.get("weighted_wilson_lcb"),
+                "n_eff": thresholds.get("n_eff"),
+            }, "gate4": g4, "peak_vram_gb": float(peak_vram_gb),
             "gates": gate_result, "pool_ids": [r["id"] for r in rows],
             "features": list(v2_features.FEATURE_NAMES)}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     (out / "oof.json").write_text(json.dumps({
         "ids": [r["id"] for r in climb_rows], "p": oof_p.tolist(), "y": y_climb.tolist(),
-        "fold": fold_climb.tolist(), "margins": [m.tolist() for m in f_margins], "method": args.calibration}))
+        "fold": fold_climb.tolist(), "margins": [m.tolist() for m in f_margins], "method": args.calibration,
+        "sample_weight": w_climb.tolist(), "pi_mined": pi_mined, "pi_random_control": pi_rc,
+        "prior_shift_bayes_intercept": prior_delta}))
     (out / "score.json").write_text(json.dumps({"p": p_full.tolist()}))
     print(f"saved -> {out}", flush=True)
     return meta

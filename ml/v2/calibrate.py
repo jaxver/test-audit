@@ -2,7 +2,8 @@
 
 fit_ensemble / calibrate_ensemble: 5 per-fold models, each with its own Platt (2-param on the raw margin) or isotonic
 calibrator fitted on that fold's held-out OOF rows; deployment averages the five calibrated probabilities.
-choose_threshold: precision is judged by its one-sided Wilson lower confidence bound, never the point estimate."""
+choose_threshold: precision is judged by its one-sided Wilson lower confidence bound, never the point estimate.
+Optional sample_weight fits weighted Platt calibrators and uses Kish effective sample size for weighted Wilson bounds."""
 import numpy as np
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
@@ -22,8 +23,46 @@ def math_sqrt(x):
     return float(np.sqrt(max(0.0, x)))
 
 
-def fit_platt(margins, y):
-    lr = LogisticRegression(C=1e6, solver="lbfgs").fit(np.asarray(margins, float)[:, None], np.asarray(y, int))
+def _weights(n, sample_weight):
+    if sample_weight is None:
+        return None
+    w = np.asarray(sample_weight, float)
+    if w.shape != (n,):
+        raise ValueError(f"sample_weight shape {w.shape} != ({n},)")
+    return w
+
+
+def _logit(p):
+    p = float(np.clip(p, 1e-9, 1.0 - 1e-9))
+    return float(np.log(p / (1.0 - p)))
+
+
+def bayes_prior_shift(pi_mined, pi_nat):
+    if pi_mined is None or pi_nat is None:
+        return 0.0
+    if not (0.0 < float(pi_mined) < 1.0 and 0.0 < float(pi_nat) < 1.0):
+        return 0.0
+    return _logit(pi_nat) - _logit(pi_mined)
+
+
+def weighted_prevalence(y, sample_weight=None):
+    y = np.asarray(y, float)
+    w = _weights(len(y), sample_weight)
+    if w is None:
+        return float(y.mean()) if len(y) else 0.0
+    total = float(w.sum())
+    return float(np.sum(w * y) / total) if total > 0 else 0.0
+
+
+def fit_platt(margins, y, sample_weight=None):
+    m = np.asarray(margins, float)
+    yy = np.asarray(y, int)
+    w = _weights(len(yy), sample_weight)
+    lr = LogisticRegression(C=1e6, solver="lbfgs")
+    if w is None:
+        lr.fit(m[:, None], yy)
+    else:
+        lr.fit(m[:, None], yy, sample_weight=w)
     return {"kind": "platt", "coef": float(lr.coef_[0][0]), "intercept": float(lr.intercept_[0])}
 
 
@@ -39,62 +78,110 @@ def apply_calibrator(cal, margins):
     return np.interp(m, cal["x"], cal["y"])
 
 
-def fit_fold_calibrators(margins, y, fold, method="platt"):
+def fit_fold_calibrators(margins, y, fold, method="platt", sample_weight=None):
     """margins[k]: margin of fold-k model on every row. Calibrator k is fitted only on fold k rows."""
     y, fold = np.asarray(y, int), np.asarray(fold, int)
+    w = _weights(len(y), sample_weight)
     cals = []
     for k in range(5):
         mask = fold == k
-        cals.append(fit_platt(margins[k][mask], y[mask]) if method == "platt" else fit_isotonic(margins[k][mask], y[mask]))
+        wk = None if w is None else w[mask]
+        cals.append(fit_platt(margins[k][mask], y[mask], sample_weight=wk) if method == "platt"
+                    else fit_isotonic(margins[k][mask], y[mask]))
     return cals
 
 
-def calibrate_ensemble(margins, y, fold, method="platt"):
+def calibrate_ensemble(margins, y, fold, method="platt", sample_weight=None, pi_nat=None):
     """Returns (oof_p, ensemble_p, cals). oof_p[i] is fold(i)'s calibrated probability (OOF aligned);
     ensemble_p is the mean of the five calibrated probabilities for every row."""
     margins = [np.asarray(m, float) for m in margins]
     y, fold = np.asarray(y, int), np.asarray(fold, int)
     n = len(margins[0])
-    cals = fit_fold_calibrators(margins, y, fold, method)
+    w = _weights(n, sample_weight)
+    cals = fit_fold_calibrators(margins, y, fold, method, sample_weight=w)
+    if pi_nat is not None and method == "platt":
+        delta = bayes_prior_shift(float(y.mean()) if len(y) else 0.0, pi_nat)
+        if delta != 0.0:
+            cals = [dict(cal, intercept=cal["intercept"] + delta) if cal["kind"] == "platt" else cal for cal in cals]
     per = np.stack([apply_calibrator(c, m) for c, m in zip(cals, margins)])
     ensemble = per.mean(0)
     oof = np.array([per[fold[i], i] for i in range(n)])
     return oof, ensemble, cals
 
 
-def choose_threshold(y, p, min_precision, lcb_conf=0.90, min_tp=10):
-    """Lowest threshold whose flagged set meets Wilson-LCB precision >= min_precision with >= min_tp true positives.
-    Returns None when no threshold qualifies."""
+def choose_threshold(y, p, min_precision, lcb_conf=0.90, min_tp=10, sample_weight=None, min_point_precision=0.0):
+    """Lowest threshold whose flagged set meets Wilson-LCB precision >= min_precision with >= min_tp raw true positives.
+    With sample_weight, n_eff is the Kish effective sample size, weighted precision is sum(w*y)/sum(w), and the
+    Wilson bound is wilson_lcb(weighted_precision * n_eff, n_eff, lcb_conf)."""
     y = np.asarray(y, int)
     p = np.asarray(p, float)
+    w = _weights(len(y), sample_weight)
+    if w is None:
+        w = np.ones(len(y), float)
     order = np.argsort(-p, kind="stable")
-    ys, ps = y[order], p[order]
+    ys, ps, ws = y[order], p[order], w[order]
     tps = np.cumsum(ys)
-    npred = np.arange(1, len(ys) + 1)
-    lcb = np.array([wilson_lcb(int(k), int(m), lcb_conf) for k, m in zip(tps, npred)])
-    ok = np.where((lcb >= min_precision) & (tps >= min_tp))[0]
+    wsum = np.cumsum(ws)
+    wtp = np.cumsum(ws * ys)
+    w2sum = np.cumsum(ws * ws)
+    n_eff = np.where(wsum > 0, (wsum * wsum) / np.maximum(w2sum, 1e-12), 0.0)
+    p_hat = np.where(wsum > 0, wtp / np.maximum(wsum, 1e-12), 0.0)
+    lcb = np.array([wilson_lcb(float(p_hat[i] * n_eff[i]), float(n_eff[i]), lcb_conf) for i in range(len(ys))])
+    ok = np.where((lcb >= min_precision) & (tps >= min_tp) & (p_hat >= min_point_precision))[0]
     if len(ok) == 0:
         return None
     i = ok[-1]
-    return {"threshold": float(ps[i]), "tp": int(tps[i]), "flagged": int(npred[i]),
-            "precision": float(tps[i] / npred[i]), "wilson_lcb": float(lcb[i]), "lcb_conf": lcb_conf,
-            "recall": float(tps[i] / max(1, ys.sum()))}
+    return {
+        "threshold": float(ps[i]), "tp": int(tps[i]), "flagged": int(i + 1),
+        "precision": float(tps[i] / (i + 1)), "wilson_lcb": float(lcb[i]), "lcb_conf": lcb_conf,
+        "recall": float(tps[i] / max(1, ys.sum())),
+        "weighted_precision": float(p_hat[i]), "weighted_wilson_lcb": float(lcb[i]),
+        "n_eff": float(n_eff[i]), "weighted_tp": float(wtp[i]), "weighted_flagged": float(wsum[i]),
+        "sample_weighted": sample_weight is not None,
+    }
 
 
 def thresholds_for_oof(oof):
     """oof: dict with p/y/fold (and optional margins list per fold). Returns tau_block and tau_audit, Wilson-LCB only."""
+    sample_weight = oof.get("sample_weight")
     if "margins" in oof:
-        oof_p, ens, cals = calibrate_ensemble(oof["margins"], oof["y"], oof["fold"],
-                                               oof.get("method", "platt"))
+        oof_p, ens, cals = calibrate_ensemble(
+            oof["margins"], oof["y"], oof["fold"], oof.get("method", "platt"),
+            sample_weight=sample_weight, pi_nat=oof.get("pi_nat"),
+        )
         probs = ens if oof.get("use_ensemble", False) else oof_p
     else:
         probs = np.asarray(oof["p"], float)
     y = np.asarray(oof["y"], int)
-    return {
-        "tau_block": choose_threshold(y, probs, 0.90, lcb_conf=0.90, min_tp=10),
-        "tau_audit": choose_threshold(y, probs, 0.65, lcb_conf=0.80, min_tp=10),
-        "wilson_only": True,
+    tau_audit = choose_threshold(y, probs, 0.65, lcb_conf=0.80, min_tp=10, sample_weight=sample_weight)
+    tau_block = choose_threshold(
+        y, probs, 0.80, lcb_conf=0.90, min_tp=10, sample_weight=sample_weight, min_point_precision=0.90,
+    )
+    if tau_block is not None:
+        if not (tau_block["weighted_precision"] >= 0.90 and tau_block["weighted_wilson_lcb"] >= 0.80
+                and tau_block["tp"] >= 10):
+            tau_block = None
+    out = {
+        "tau_block": tau_block, "tau_audit": tau_audit, "wilson_only": True,
+        "tier": "audit" if tau_block is None else "block",
+        "tau_block_rule": "weighted_precision>=0.90 & weighted_wilson_lcb>=0.80 & raw_tp>=10",
     }
+    for key in ("pi_mined", "pi_random_control", "prior_shift_bayes_intercept"):
+        if key in oof:
+            out[key] = oof[key]
+    active = tau_block if tau_block is not None else tau_audit
+    if active is not None:
+        out["weighted_precision"] = active["weighted_precision"]
+        out["weighted_wilson_lcb"] = active["weighted_wilson_lcb"]
+        out["n_eff"] = active["n_eff"]
+    else:
+        out["weighted_precision"] = None
+        out["weighted_wilson_lcb"] = None
+        out["n_eff"] = 0.0
+    out["active_threshold"] = "tau_block" if tau_block is not None else "tau_audit"
+    out["tau_audit_weighted_precision"] = tau_audit["weighted_precision"] if tau_audit else None
+    out["tau_audit_weighted_wilson_lcb"] = tau_audit["weighted_wilson_lcb"] if tau_audit else None
+    return out
 
 
 if __name__ == "__main__":
