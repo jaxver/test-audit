@@ -279,6 +279,148 @@ class FaultMatrixTests(unittest.TestCase):
         self.assertEqual(res["redundant_tests"], ["T_duplicate"])
         self.assertEqual(res["reached_sites"]["T_nonreaching"], 0)
 
+    def test_unprobed_cell_with_single_assert_kill_is_structurally_unsound(self):
+        sites = [sv.MutantSite("s1", "src/mod.py", 1, "op1")]
+        matrix = sv.FaultMatrix(
+            sites,
+            outcomes={
+                "T1": {"s1": "ASSERT_KILL"},
+                "T2": {"s1": "UNPROBED"},
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        self.assertFalse(res["redundancy_valid"])
+        self.assertFalse(res["complete"])
+        self.assertIsNone(res["marginal_unique_assert_kills"])
+        self.assertIsNone(res["redundant_tests"])
+        self.assertIsNone(res["symmetric_duplicate_clusters"])
+        self.assertIsNone(res["strictly_subsumed_tests"])
+        self.assertEqual(res["unprobed_cells"], 1)
+        self.assertEqual(res["reached_sites"]["T2"], 1)
+        self.assertEqual(matrix.unprobed_sites(), ["s1"])
+        self.assertEqual(matrix.site_unprobed_count("s1"), 1)
+        self.assertTrue(matrix.has_unprobed())
+
+    def test_five_test_redundancy_2kill_matches_full_attribution(self):
+        sites = [
+            sv.MutantSite("s_hot", "src/m.py", 1, "op"),
+            sv.MutantSite("s_pair", "src/m.py", 2, "op"),
+            sv.MutantSite("s_sub", "src/m.py", 3, "op"),
+            sv.MutantSite("s_extra", "src/m.py", 4, "op"),
+            sv.MutantSite("s_unique", "src/m.py", 5, "op"),
+        ]
+        reach = {
+            "s_hot": ["T1", "T2", "T3", "T4", "T5"],
+            "s_pair": ["T4", "T5"],
+            "s_sub": ["T1", "T2"],
+            "s_extra": ["T2"],
+            "s_unique": ["T3"],
+        }
+        kills = {
+            "s_hot": {"T1", "T2", "T3", "T4", "T5"},
+            "s_pair": {"T4", "T5"},
+            "s_sub": {"T1", "T2"},
+            "s_extra": {"T2"},
+            "s_unique": {"T3"},
+        }
+
+        def probe(tid, site):
+            return sv.OUTCOME_ASSERT_KILL if tid in kills[site.site_id] else sv.OUTCOME_SURVIVED
+
+        runs = {}
+        for mode in ("redundancy_2kill", "full_attribution"):
+            runs[mode] = sv.schedule_dual_axis_probes(
+                sites, reach, {}, mode=mode, probe_fn=probe
+            )
+        matrix2, stats2 = runs["redundancy_2kill"]
+        _, stats_full = runs["full_attribution"]
+        ev2, evfull = stats2["evaluation"], stats_full["evaluation"]
+        for key in ("checked_sites", "unchecked_outcomes", "marginal_unique_assert_kills", "redundant_tests"):
+            self.assertEqual(ev2[key], evfull[key], key)
+        self.assertEqual(ev2["redundant_tests"], ["T1", "T4", "T5"])
+        self.assertIsNone(ev2["symmetric_duplicate_clusters"])
+        self.assertIn(["T4", "T5"], evfull["symmetric_duplicate_clusters"])
+        self.assertIn("T1", ev2["strictly_subsumed_tests"])
+        self.assertEqual(ev2["marginal_unique_assert_kills"]["T3"], 1)
+        self.assertGreaterEqual(stats2["probes_saved"], 3)
+        self.assertEqual(stats2["unprobed_probes"], 3)
+        self.assertEqual(matrix2.outcome("T5", "s_hot"), sv.OUTCOME_UNPROBED)
+        self.assertEqual(stats_full["probes_saved"], 0)
+
+    def test_partial_strict_subsumption_excludes_nonreaching_and_uncovered_unprobed(self):
+        sites = [
+            sv.MutantSite("s1", "src/m.py", 1, "op"),
+            sv.MutantSite("s2", "src/m.py", 2, "op"),
+        ]
+        matrix = sv.FaultMatrix(
+            sites,
+            outcomes={
+                "T_a_sub": {"s1": "ASSERT_KILL", "s2": "NOT_REACHED"},
+                "T_aa_other1": {"s1": "NOT_REACHED", "s2": "ASSERT_KILL"},
+                "T_ab_other2": {"s1": "NOT_REACHED", "s2": "ASSERT_KILL"},
+                "T_z_partial": {"s1": "ASSERT_KILL", "s2": "UNPROBED"},
+                "T_empty": {"s1": "NOT_REACHED", "s2": "NOT_REACHED"},
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        self.assertTrue(res["redundancy_valid"])
+        self.assertFalse(res["complete"])
+        self.assertNotIn("T_empty", res["strictly_subsumed_tests"])
+        self.assertNotIn("T_z_partial", res["strictly_subsumed_tests"])
+        self.assertIsNone(res["symmetric_duplicate_clusters"])
+
+    def test_fast_survivor_is_incomplete_and_on_demand_restores_guard_credit(self):
+        sites = [
+            sv.MutantSite("g_ret", "src/guard.py", 20, "return_value"),
+            sv.MutantSite(
+                "g_guard",
+                "src/guard.py",
+                21,
+                "flip_branch",
+                is_guard_fallthrough=True,
+                guard_return_site_id="g_ret",
+            ),
+        ]
+        calls = []
+
+        def probe(tid, site):
+            calls.append((tid, site.site_id))
+            if site.site_id == "g_guard":
+                return sv.OUTCOME_CRASH_KILL if tid == "T_b_crash" else sv.OUTCOME_SURVIVED
+            return sv.OUTCOME_ASSERT_KILL if tid in ("T_a_killer", "T_b_crash") else sv.OUTCOME_SURVIVED
+
+        matrix, stats = sv.schedule_dual_axis_probes(
+            sites,
+            {"g_ret": ["T_a_killer", "T_b_crash", "T_c_other"], "g_guard": ["T_b_crash"]},
+            {},
+            site_survival_scores={"g_ret": 0.9, "g_guard": 0.1},
+            probe_fn=probe,
+            mode="fast_survivor",
+        )
+        self.assertEqual(stats["mode"], "fast_survivor")
+        ev = stats["evaluation"]
+        self.assertFalse(ev["complete"])
+        self.assertIn(("T_b_crash", "g_ret"), calls)
+        self.assertNotIn(("T_c_other", "g_ret"), calls)
+        self.assertEqual(ev["checked_reasons"]["g_guard"], "guard_fallthrough_credit")
+        self.assertEqual(ev["checked_by"]["g_guard"], ["T_b_crash"])
+        self.assertEqual(matrix.outcome("T_c_other", "g_ret"), sv.OUTCOME_UNPROBED)
+
+        sites_hot = [sv.MutantSite("s_hot", "src/m.py", 1, "op")]
+        reach = {"s_hot": ["T1", "T2", "T3", "T4", "T5"]}
+        _, hot_stats = sv.schedule_dual_axis_probes(
+            sites_hot, reach, {},
+            mode="fast_survivor",
+            probe_fn=lambda tid, site: sv.OUTCOME_ASSERT_KILL,
+        )
+        hot_ev = hot_stats["evaluation"]
+        self.assertFalse(hot_ev["complete"])
+        self.assertFalse(hot_ev["redundancy_valid"])
+        self.assertIsNone(hot_ev["redundant_tests"])
+        self.assertIsNone(hot_ev["marginal_unique_assert_kills"])
+        with self.assertRaises(ValueError):
+            sv.schedule_dual_axis_probes(sites_hot, reach, {}, probe_fn=lambda t, s: sv.OUTCOME_SURVIVED, mode="bogus")
+
 
 class ClampTimeoutAndBuildersTests(unittest.TestCase):
     def test_clamp_timeout(self):
