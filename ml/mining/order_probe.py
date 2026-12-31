@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any
 
 _OK_STATUSES = {"PASSED", "XPASS"}
-_STATUS_RE = re.compile(r"^(?P<nodeid>[^\s]+::[^\s]+)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
-_STATUS_PREFIX_RE = re.compile(r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<nodeid>[^\s]+::[^\s]+)")
+_NON_FAILING_STATUSES = {"PASSED", "XPASS", "SKIPPED", "XFAIL"}
+_SKIPPED_STATUSES = {"SKIPPED", "XFAIL"}
+_STATUS_RE = re.compile(r"^(?P<nodeid>.+?::.+?)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
+_STATUS_PREFIX_RE = re.compile(r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<nodeid>.+::.+)$")
 _ANY_STATUS_RE = re.compile(r"\b(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
 
 
@@ -101,7 +103,7 @@ def _parse_nodeids(stdout: str) -> list[str]:
         if line.startswith(("=", "-", "no tests ran", "collected ")):
             continue
         m = _STATUS_RE.match(line) or _STATUS_PREFIX_RE.match(line)
-        token = m.group("nodeid") if m else line.split()[0]
+        token = m.group("nodeid").strip() if m else line
         if "::" not in token or token in seen:
             continue
         seen.add(token)
@@ -140,7 +142,7 @@ def _status_ok(
     status = statuses.get(nodeid)
     if status is None:
         return returncode == 0
-    return status in _OK_STATUSES
+    return status in _NON_FAILING_STATUSES
 
 
 def probe_pytest_file_order(
@@ -183,9 +185,15 @@ def probe_pytest_file_order(
     reversed_statuses = _parse_statuses(rout, nodeids)
     reversed_ok = {nid: _status_ok(reversed_statuses, rrc, nid) for nid in nodeids}
 
+    def _is_skipped(nid: str) -> bool:
+        return (
+            normal_statuses.get(nid) in _SKIPPED_STATUSES
+            or reversed_statuses.get(nid) in _SKIPPED_STATUSES
+        )
+
     candidates = [
         nid for nid in nodeids
-        if (normal_ok[nid] != reversed_ok[nid]) or not normal_ok[nid]
+        if not _is_skipped(nid) and ((normal_ok[nid] != reversed_ok[nid]) or not normal_ok[nid])
     ]
 
     shuffle_statuses: list[tuple[int, dict[str, str]]] = []

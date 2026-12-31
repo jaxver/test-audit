@@ -188,10 +188,16 @@ def trace_test_coverage_by_file_py(test_pairs: Any, code_objects: Any) -> dict[s
 def _norm_path(path: Any) -> str:
     if path is None:
         return ""
+    p = str(path).replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
     try:
-        return os.path.realpath(os.path.abspath(os.fspath(path)))
-    except (TypeError, ValueError, OSError):
-        return os.path.normpath(str(path))
+        p = os.path.normpath(p).replace("\\", "/")
+    except (TypeError, ValueError):
+        pass
+    if p == ".":
+        return ""
+    return p
 
 
 def _site_get(site: Any, key: str, default: Any = None) -> Any:
@@ -254,12 +260,19 @@ def _merge_executed(executed_lines_by_file: Any, parametrize_group_executed: Any
     return merged
 
 
+def _path_suffix_match(site_path: str, key: str) -> bool:
+    a = site_path.strip("/")
+    b = key.strip("/")
+    if not a or not b:
+        return False
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
 def _lines_for_file(file_name: Any, executed: dict[str, set[int]]) -> set[int]:
     norm = _norm_path(file_name)
     if norm in executed:
         return executed[norm]
-    suffix = os.sep + str(file_name).lstrip("./").replace("\\", "/")
-    matches = [lines for key, lines in executed.items() if key.endswith(suffix)]
+    matches = [lines for key, lines in executed.items() if _path_suffix_match(norm, key)]
     if len(matches) == 1:
         return matches[0]
     return set()
