@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Stage 3 targeted micro-mutation prover (reuses ml/mining/* (S, A, C) engines).
+
+Reads DumpRecord JSONL lines from stdin (or --records), picks the top-K highest-suspicion
+candidates (inline defect_probability > --scores JSONL > taint_suspicion_score), runs
+targeted mutations strictly inside an isolated temp copy of --root, and emits a single
+JSON object on stdout: {"verified": [...], "skipped": [...], "elapsed_s": float}.
+All progress/warnings go to stderr; the live --root tree is never mutated.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+_MINING_DIR = Path(__file__).resolve().parent / "mining"
+if str(_MINING_DIR) not in sys.path:
+    sys.path.insert(0, str(_MINING_DIR))
+
+from sac_verdict import classify_sac, taint_suspicion_score  # noqa: E402
+
+_COPY_IGNORES = shutil.ignore_patterns(
+    ".git",
+    "target",
+    "bin",
+    "obj",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".stryker-tmp",
+    "node_modules",
+)
+
+
+def _log(msg: str) -> None:
+    print(f"[verify] {msg}", file=sys.stderr, flush=True)
+
+
+def _normalize_diffs(raw_diffs: list[dict[str, Any]], work_root: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for d in raw_diffs:
+        rel = str(d.get("file") or "")
+        line = int(d.get("line") or 0)
+        op = str(d.get("op") or d.get("genre") or d.get("mutator") or "mutation")
+        after = str(d.get("after") if "after" in d else (d.get("replacement") or ""))
+        before = str(d.get("before") or "")
+        if not before and rel and line > 0:
+            fp = work_root / rel
+            if fp.is_file():
+                try:
+                    lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if 1 <= line <= len(lines):
+                        before = lines[line - 1].strip()[:160]
+                except OSError:
+                    pass
+        out.append({"file": rel, "line": line, "op": op, "before": before[:160], "after": after[:160]})
+    return out
+
+
+def _map_verdict(label: str | None) -> str:
+    if label == "DEFECT":
+        return "verified_defect"
+    if label == "OK":
+        return "verified_ok"
+    return "verified_inconclusive"
+
+
+def _copy_isolated(root: Path, prefix: str = "testaudit-verify-") -> Path:
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    dest = tmp / "repo"
+    shutil.copytree(root, dest, symlinks=True, ignore=_COPY_IGNORES)
+    # Symlink node_modules instead of copying GBs for TS/Vitest Stryker runs
+    nm = root / "node_modules"
+    if nm.is_dir() and not (dest / "node_modules").exists():
+        (dest / "node_modules").symlink_to(nm.resolve())
+    return tmp
+
+
+def _python_bin(root: Path) -> str:
+    for cand in (root / ".venv/bin/python", root / "venv/bin/python"):
+        if cand.is_file():
+            return str(cand)
+    sys_py = shutil.which("python3")
+    if sys_py:
+        probe = subprocess.run([sys.executable, "-c", "import coverage"], capture_output=True, check=False)
+        if probe.returncode != 0:
+            return sys_py
+    return sys.executable
+
+
+def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int, max_mutants: int) -> dict[str, Any] | str:
+    import py_mutator as pm
+
+    py = _python_bin(root)
+    rel_test = str(rec.get("file_path") or "")
+    test_id = str(rec.get("test_id") or "")
+    sut_file = str(rec.get("sut_file_path") or "")
+    if not sut_file or not (work / sut_file).is_file():
+        return "unresolved_sut"
+    if not pm.is_production(sut_file):
+        return "non_prod_sut"
+
+    py_path_parts = [str(work)]
+    if (work / "src").is_dir():
+        py_path_parts.insert(0, str(work / "src"))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(py_path_parts)}
+    test_arg = f"{rel_test}::{test_id}" if "::" not in test_id and test_id else (test_id or rel_test)
+    if rel_test and test_id and not test_arg.startswith(rel_test):
+        test_arg = f"{rel_test}::{test_id}"
+
+    # 1. Single-test coverage over sut_file
+    with tempfile.TemporaryDirectory(prefix="pycov_") as cov_tmp:
+        cov_file = Path(cov_tmp) / ".coverage"
+        cov_json = Path(cov_tmp) / "cov.json"
+        cov_env = {**env, "COVERAGE_FILE": str(cov_file)}
+        try:
+            cp = subprocess.run(
+                [py, "-m", "coverage", "run", "--include", str(work / sut_file), "-m", "pytest", "-q", "--no-header", test_arg],
+                cwd=work, env=cov_env, capture_output=True, text=True, timeout=timeout_sec, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return "baseline_timeout"
+        if cp.returncode != 0:
+            return "baseline_failed"
+        subprocess.run([py, "-m", "coverage", "json", "-o", str(cov_json)], cwd=work, env=cov_env, capture_output=True, timeout=30, check=False)
+        covered: set[int] = set()
+        if cov_json.is_file():
+            data = json.loads(cov_json.read_text(encoding="utf-8"))
+            sut_abs = str((work / sut_file).resolve())
+            for fpath, info in (data.get("files") or {}).items():
+                if str((work / fpath).resolve()) == sut_abs or fpath.endswith(sut_file):
+                    covered.update(int(x) for x in (info.get("executed_lines") or []))
+
+    target = work / sut_file
+    orig_bytes = target.read_bytes()
+    orig_src = orig_bytes.decode("utf-8", errors="replace")
+    tree = ast.parse(orig_src)
+    span = rec.get("sut_line_span")
+    if span and len(span) == 2 and int(span[0]) > 0:
+        span_lines = set(range(int(span[0]), int(span[1]) + 1))
+        cov_in_span = covered & span_lines
+        if cov_in_span:
+            covered = cov_in_span
+    blines = pm.body_lines(tree) & covered
+    cands = pm.candidates(tree, blines)
+    # Prioritize value/branch mutants before delete-statement
+    vb_cands = [c for c in cands if c[1] in pm.VALUE_BRANCH_OPS]
+    del_cands = [c for c in cands if c[1] not in pm.VALUE_BRANCH_OPS]
+    chosen = (vb_cands + del_cands)[:max_mutants]
+    if not chosen:
+        return "no_covered_mutants"
+
+    s_cnt = a_cnt = c_cnt = invalid = vb_valid = ret_valid = ret_surv = del_ak = 0
+    surviving_diffs: list[dict[str, Any]] = []
+    try:
+        for idx, op, line in chosen:
+            try:
+                mut_src, before, after = pm.apply_mutant(tree, idx, op)
+            except Exception:
+                invalid += 1
+                continue
+            target.write_text(mut_src, encoding="utf-8")
+            try:
+                rp = subprocess.run(
+                    [py, "-m", "pytest", "-q", "--no-header", "-x", test_arg],
+                    cwd=work, env=env, capture_output=True, text=True, timeout=timeout_sec, check=False,
+                )
+                raw = "caught-crash" if rp.returncode in (124, 137) else pm._classify_raw(rp.returncode, rp.stdout, rp.stderr, test_file=rel_test)
+            except subprocess.TimeoutExpired:
+                raw = "caught-crash"
+            if raw == "invalid":
+                invalid += 1
+                continue
+            is_vb = op in pm.VALUE_BRANCH_OPS
+            is_ret = op == "return-constant"
+            if is_vb:
+                vb_valid += 1
+                if is_ret:
+                    ret_valid += 1
+                if raw == "survived":
+                    s_cnt += 1
+                    if is_ret:
+                        ret_surv += 1
+                    surviving_diffs.append({"file": sut_file, "line": line, "op": op, "before": before, "after": after})
+                elif raw == "caught-assert":
+                    a_cnt += 1
+                else:
+                    c_cnt += 1
+            else:
+                if raw == "caught-assert":
+                    del_ak += 1
+                elif raw == "caught-crash":
+                    c_cnt += 1
+    finally:
+        target.write_bytes(orig_bytes)
+
+    label, reason, stats = classify_sac(
+        s=s_cnt, a=a_cnt, c=c_cnt, invalid=invalid,
+        valid_behavioral=vb_valid, ret_valid=ret_valid, ret_survived=ret_surv,
+        del_assert_kills=del_ak, surviving_diffs=surviving_diffs,
+        rec=rec, test_selector=test_arg,
+    )
+    return {"label": label, "reason": reason, "stats": stats}
+
+
+def _verify_rust(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutants: int) -> dict[str, Any] | str:
+    import rust_mutator as rm
+    import rust_schemata as rs
+
+    if not shutil.which("cargo") or not rm.has_cargo_subcommand("mutants") or not rm.has_cargo_subcommand("llvm-cov"):
+        return "missing_tool:cargo-mutants/llvm-cov"
+    sut_file = str(rec.get("sut_file_path") or "")
+    test_sel = str(rec.get("test_selector") or rec.get("test_id") or "")
+    if not sut_file or not (work / sut_file).is_file():
+        return "unresolved_sut"
+    crate_info = rs.detect_crate_root(work, sut_file)
+    pkg = rs.crate_package_name(crate_info[0]) if crate_info else None
+    cov = rm.collect_llvm_cov_lines(work, test_sel, build_jobs=2, sandbox_docker=False, package_name=pkg)
+    if not cov:
+        return "coverage_failed"
+    cmd = rm.build_cargo_mutants_cmd(sut_file, None, test_sel, str(work / "mutants.out"), list_only=True, package_name=pkg)
+    lp = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=120, check=False)
+    if lp.returncode != 0:
+        return "list_mutants_failed"
+    try:
+        listed = json.loads(lp.stdout) if lp.stdout.strip().startswith("[") else [json.loads(x) for x in lp.stdout.splitlines() if x.strip().startswith("{")]
+    except json.JSONDecodeError:
+        return "list_mutants_parse_failed"
+    sut_spans = {}
+    span = rec.get("sut_line_span")
+    if span and len(span) == 2 and int(span[0]) > 0:
+        sut_spans[sut_file] = [(int(span[0]), int(span[1]))]
+    outcomes = rs.run_schemata_for_test(
+        work, sut_file, test_sel, cov, listed,
+        build_jobs=2, per_mutant_timeout=timeout_sec, sandbox_docker=False,
+        max_arms=max_mutants, sut_spans=sut_spans or None,
+    )
+    if outcomes is None:
+        return "schemata_failed"
+    label, reason, stats = rm.parse_schemata_outcomes(outcomes, 0, rec=rec)
+    return {"label": label, "reason": reason, "stats": stats}
+
+
+def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutants: int) -> dict[str, Any] | str:
+    import csharp_mutator as cm
+
+    if not shutil.which("dotnet"):
+        return "missing_tool:dotnet"
+    test_rel = str(rec.get("file_path") or "")
+    sut_file = str(rec.get("sut_file_path") or "")
+    test_sel = str(rec.get("test_selector") or rec.get("test_id") or "")
+    if not sut_file or not (work / sut_file).is_file():
+        return "unresolved_sut"
+    proj = cm._find_project_for_test(work, test_rel)
+    if proj is None:
+        return "missing_csproj"
+    tfm = cm.pick_linux_tfm(proj)
+    tfm_args = ["-f", tfm] if tfm else []
+    sut_path = work / sut_file
+    orig_src = sut_path.read_text(encoding="utf-8", errors="replace")
+    scoped_span, _ = cm._select_cs_sut_span(rec)
+    mutants = cm.generate_cs_mutants(orig_src, scoped_span)[:max_mutants]
+    if not mutants:
+        return "no_mutants"
+    schemata_src, entries = cm.generate_cs_schemata(orig_src, mutants)
+    if not entries:
+        return "no_schemata_mutants"
+    flt = f"FullyQualifiedName~{test_sel.split('::')[-1]}"
+    s_cnt = a_cnt = c_cnt = invalid = vb_valid = ret_valid = ret_surv = del_ak = 0
+    surviving_diffs: list[dict[str, Any]] = []
+    try:
+        sut_path.write_text(schemata_src, encoding="utf-8")
+        bp = cm._run_dotnet(["dotnet", "build", str(proj), *tfm_args, "--nologo", "-v", "q", *cm.MSBUILD_FAST_FLAGS], cwd=work, timeout_sec=180)
+        if bp.returncode != 0:
+            return "schemata_build_failed"
+        with tempfile.TemporaryDirectory(prefix="cscov_") as tmp:
+            cov_file = Path(tmp) / "cov.txt"
+            cp = cm._run_dotnet(
+                ["dotnet", "test", str(proj), *tfm_args, "--no-build", "--nologo", "-v", "n", "--filter", flt],
+                cwd=work, timeout_sec=timeout_sec, extra_env={cm.MUTANT_ENV_VAR: "-1", cm.COV_FILE_ENV_VAR: str(cov_file)},
+            )
+            if not cm._dotnet_test_passed(cp.stdout + cp.stderr, cp.returncode):
+                return "coverage_probe_failed"
+            cov_lines = {int(x.strip()) for x in cov_file.read_text(encoding="utf-8").splitlines() if x.strip().isdigit()} if cov_file.is_file() else set()
+        covered = [m for m in entries if int(m["line"]) in cov_lines]
+        if not covered:
+            return "no_covered_mutants"
+        for m in covered:
+            try:
+                mp = cm._run_dotnet(
+                    ["dotnet", "test", str(proj), *tfm_args, "--no-build", "--nologo", "-v", "n", "--filter", flt],
+                    cwd=work, timeout_sec=timeout_sec, extra_env={cm.MUTANT_ENV_VAR: str(m["slot"])},
+                )
+                outc = cm.classify_dotnet_outcome(mp.returncode, mp.stdout + mp.stderr, test_file=test_rel, test_span=rec.get("span"))
+            except subprocess.TimeoutExpired:
+                outc = "C"
+            if outc == "invalid":
+                invalid += 1
+                continue
+            if m.get("is_vb"):
+                vb_valid += 1
+                if m.get("op") == "return-default":
+                    ret_valid += 1
+                if outc == "S":
+                    s_cnt += 1
+                    if m.get("op") == "return-default":
+                        ret_surv += 1
+                    surviving_diffs.append({"file": sut_file, "line": int(m["line"]), "op": str(m.get("op") or "mutate"), "before": str(m.get("before") or ""), "after": str(m.get("after") or "")})
+                elif outc == "A":
+                    a_cnt += 1
+                else:
+                    c_cnt += 1
+            else:
+                if outc == "A":
+                    del_ak += 1
+                elif outc == "C":
+                    c_cnt += 1
+    finally:
+        sut_path.write_text(orig_src, encoding="utf-8")
+
+    label, reason, stats = classify_sac(
+        s=s_cnt, a=a_cnt, c=c_cnt, invalid=invalid,
+        valid_behavioral=vb_valid, ret_valid=ret_valid, ret_survived=ret_surv,
+        del_assert_kills=del_ak, surviving_diffs=surviving_diffs,
+        rec=rec, test_selector=test_sel,
+    )
+    return {"label": label, "reason": reason, "stats": stats}
+
+
+def _verify_ts(rec: dict[str, Any], work: Path, timeout_sec: int) -> dict[str, Any] | str:
+    import vitest_mutator as vm
+
+    if not (work / "node_modules/.bin/stryker").exists():
+        return "missing_tool:stryker"
+    sut_file = str(rec.get("sut_file_path") or "")
+    if not sut_file or not (work / sut_file).is_file():
+        return "unresolved_sut"
+    span = rec.get("sut_line_span")
+    with tempfile.TemporaryDirectory(prefix="stryker_") as tmp:
+        tmp_p = Path(tmp)
+        report_p = tmp_p / "report.json"
+        cfg_p = tmp_p / "stryker.config.json"
+        cfg = vm.build_stryker_config(str(report_p), concurrency=1)
+        cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+        argv = vm.build_stryker_cmd(str(cfg_p), sut_file, span, concurrency=1)
+        sp = vm._run_stryker(argv, work, tmp_p, sandbox_docker=False, timeout_sec=timeout_sec)
+        if sp.returncode != 0 or not report_p.is_file():
+            return "stryker_failed"
+        rep = json.loads(report_p.read_text(encoding="utf-8"))
+    sel = str(rec.get("test_selector") or rec.get("test_id") or "")
+    rows = vm.parse_stryker_report(rep, str(rec.get("repo_id") or ""), {sel: rec})
+    for row in rows:
+        if row.get("test_selector") == sel or row.get("record", {}).get("test_id") == rec.get("test_id"):
+            return {"label": row.get("label"), "reason": row.get("verdict_reason") or "", "stats": row.get("stats") or {}}
+    return "test_not_in_stryker_report"
+
+
+def _load_scores(path: Path | None) -> dict[tuple[str, str], tuple[float, str]]:
+    out: dict[tuple[str, str], tuple[float, str]] = {}
+    if not path or not path.is_file():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        d = json.loads(line)
+        fp = str(d.get("file_path") or "")
+        tid = str(d.get("test_id") or d.get("test_selector") or "")
+        prob = float(d.get("defect_probability") or 0.0)
+        tier = str(d.get("tier") or "")
+        if fp and tid:
+            out[(fp, tid)] = (prob, tier)
+    return out
+
+
+def _rank_key(rec: dict[str, Any], scores: dict[tuple[str, str], tuple[float, str]]) -> tuple[int, float]:
+    fp = str(rec.get("file_path") or "")
+    tid = str(rec.get("test_id") or "")
+    if rec.get("defect_probability") is not None:
+        return (2 if rec.get("tier") == "audit" else 1, float(rec["defect_probability"]))
+    sc = scores.get((fp, tid)) or scores.get((fp, str(rec.get("test_selector") or "")))
+    if sc is not None:
+        return (2 if sc[1] == "audit" else 1, sc[0])
+    return (0, float(taint_suspicion_score(rec)))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Stage 3 targeted micro-mutation prover")
+    ap.add_argument("--root", required=True)
+    ap.add_argument("--records", default=None, help="JSONL records file (defaults to stdin)")
+    ap.add_argument("--scores", default=None, help="Optional pre-scored JSONL")
+    ap.add_argument("--top-k", type=int, default=10)
+    ap.add_argument("--timeout", type=int, default=60)
+    ap.add_argument("--max-mutants", type=int, default=5)
+    args = ap.parse_args()
+
+    t0 = time.monotonic()
+    root = Path(args.root).resolve()
+    raw_lines = Path(args.records).read_text(encoding="utf-8").splitlines() if args.records else sys.stdin.read().splitlines()
+    records = [json.loads(l) for l in raw_lines if l.strip()]
+    scores = _load_scores(Path(args.scores) if args.scores else None)
+
+    ranked = sorted(records, key=lambda r: _rank_key(r, scores), reverse=True)
+    selected: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for r in ranked:
+        if not r.get("sut_file_path"):
+            skipped.append({"file_path": str(r.get("file_path") or ""), "test_id": str(r.get("test_id") or ""), "reason": "unresolved_sut"})
+            continue
+        if len(selected) < args.top_k:
+            selected.append(r)
+
+    verified: list[dict[str, Any]] = []
+    tmp_root: Path | None = None
+
+    def _cleanup(*_a: Any) -> None:
+        if tmp_root and tmp_root.exists():
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        raise SystemExit(130)
+
+    old_int = signal.signal(signal.SIGINT, _cleanup)
+    old_term = signal.signal(signal.SIGTERM, _cleanup)
+    try:
+        if selected:
+            tmp_root = _copy_isolated(root)
+            work = tmp_root / "repo"
+            for r in selected:
+                lang = str(r.get("language") or "").lower()
+                fp = str(r.get("file_path") or "")
+                tid = str(r.get("test_id") or "")
+                ts_start = time.monotonic()
+                try:
+                    if lang == "python":
+                        res = _verify_python(r, root, work, args.timeout, args.max_mutants)
+                    elif lang == "rust":
+                        res = _verify_rust(r, work, args.timeout, args.max_mutants)
+                    elif lang in ("csharp", "c#"):
+                        res = _verify_csharp(r, work, args.timeout, args.max_mutants)
+                    elif lang in ("typescript", "ts", "tsx", "javascript"):
+                        res = _verify_ts(r, work, args.timeout)
+                    else:
+                        res = f"unsupported_lang:{lang}"
+                except Exception as exc:
+                    _log(f"{fp}::{tid} failed: {exc}")
+                    res = f"error:{type(exc).__name__}"
+                dt = round(time.monotonic() - ts_start, 3)
+                if isinstance(res, str):
+                    skipped.append({"file_path": fp, "test_id": tid, "reason": res})
+                    continue
+                stats = res.get("stats") or {}
+                diffs = _normalize_diffs(stats.get("surviving_diffs") or [], work)
+                span = r.get("span") or [1, 1]
+                verified.append({
+                    "file_path": fp,
+                    "test_id": tid,
+                    "test_selector": str(r.get("test_selector") or tid),
+                    "language": lang,
+                    "line": int(span[0]) if span else 1,
+                    "verdict": _map_verdict(res.get("label")),
+                    "verdict_reason": str(res.get("reason") or ""),
+                    "sac_counts": {
+                        "S": int(stats.get("S") or 0),
+                        "A": int(stats.get("A") or 0),
+                        "C": int(stats.get("C") or 0),
+                        "vb_valid": int(stats.get("vb_valid") or 0),
+                        "ret_valid": int(stats.get("ret_valid") or 0),
+                        "del_assert_kills": int(stats.get("del_assert_kills") or 0),
+                        "assert_kill_rate": stats.get("assert_kill_rate"),
+                        "invalid": int(stats.get("invalid") or 0),
+                    },
+                    "surviving_diffs": diffs,
+                    "elapsed_s": dt,
+                })
+    finally:
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+        if tmp_root and tmp_root.exists():
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    print(json.dumps({
+        "verified": verified,
+        "skipped": skipped,
+        "elapsed_s": round(time.monotonic() - t0, 3),
+    }))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

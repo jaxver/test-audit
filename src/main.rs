@@ -8,6 +8,7 @@ use test_audit::discover::discover;
 use test_audit::dump;
 use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding};
 use test_audit::rules::*;
+use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyResponse};
 use rayon::prelude::*;
 
 #[derive(Default)]
@@ -23,6 +24,11 @@ struct Args {
     repo_id: Option<String>,
     model_endpoint: Option<String>,
     model_threshold: f64,
+    verify: bool,
+    verify_top_k: usize,
+    verify_timeout: u64,
+    verify_max_mutants: usize,
+    verify_scores: Option<PathBuf>,
 }
 
 fn usage_error(msg: &str) -> ! {
@@ -33,7 +39,15 @@ fn usage_error(msg: &str) -> ! {
 
 fn parse_args() -> Args {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = Args { root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), baseline: ".test-audit-baseline.json".into(), model_threshold: 0.0, ..Default::default() };
+    let mut args = Args {
+        root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        baseline: ".test-audit-baseline.json".into(),
+        model_threshold: 0.0,
+        verify_top_k: 10,
+        verify_timeout: 60,
+        verify_max_mutants: 5,
+        ..Default::default()
+    };
     let mut i = 0;
     while i < raw.len() {
         let a = &raw[i];
@@ -79,6 +93,27 @@ fn parse_args() -> Args {
             args.model_threshold = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --model-threshold"));
         } else if let Some(v) = a.strip_prefix("--model-threshold=") {
             args.model_threshold = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --model-threshold"));
+        } else if a == "--verify" {
+            args.verify = true;
+        } else if a == "--verify-top-k" {
+            let v = take_val("--verify-top-k");
+            args.verify_top_k = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-top-k"));
+        } else if let Some(v) = a.strip_prefix("--verify-top-k=") {
+            args.verify_top_k = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-top-k"));
+        } else if a == "--verify-timeout" {
+            let v = take_val("--verify-timeout");
+            args.verify_timeout = v.parse::<u64>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-timeout"));
+        } else if let Some(v) = a.strip_prefix("--verify-timeout=") {
+            args.verify_timeout = v.parse::<u64>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-timeout"));
+        } else if a == "--verify-max-mutants" {
+            let v = take_val("--verify-max-mutants");
+            args.verify_max_mutants = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-max-mutants"));
+        } else if let Some(v) = a.strip_prefix("--verify-max-mutants=") {
+            args.verify_max_mutants = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-max-mutants"));
+        } else if a == "--verify-scores" {
+            args.verify_scores = Some(PathBuf::from(take_val("--verify-scores")));
+        } else if let Some(v) = a.strip_prefix("--verify-scores=") {
+            args.verify_scores = Some(PathBuf::from(v));
         } else if a.starts_with('-') {
             usage_error(&format!("unrecognized arguments: {}", a));
         } else {
@@ -98,6 +133,16 @@ struct JsonFinding {
     hint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verdict: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verdict_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sac_counts: Option<SacCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surviving_diffs: Option<Vec<SurvivingDiff>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_s: Option<f64>,
 }
 
 fn normalize_lexical(p: &Path) -> PathBuf {
@@ -267,7 +312,14 @@ struct Failure {
     line: Option<usize>,
 }
 
-fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_items_applies: bool, model_endpoint: Option<&str>) -> Result<i32, ToolError> {
+fn check_mode(
+    root: &Path,
+    paths: Option<&[String]>,
+    baseline_path: &Path,
+    zero_items_applies: bool,
+    model_endpoint: Option<&str>,
+    verify_cfg: Option<&VerifyConfig>,
+) -> Result<i32, ToolError> {
     let scoped = paths.is_some();
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p) && root.join(p).is_file()).cloned().collect()
@@ -315,8 +367,12 @@ fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_
         }];
     }
     let mut audit: Vec<ModelFinding> = Vec::new();
+    let mut verify_resp: Option<VerifyResponse> = None;
+    let mut model_records: Option<Vec<dump::DumpRecord>> = None;
+    let mut model_results: Vec<ModelFinding> = Vec::new();
     if let Some(url) = model_endpoint {
-        for f in model_findings_for(root, &candidates, url)? {
+        let (recs, mfs) = model_findings_for(root, &candidates, url)?;
+        for f in &mfs {
             match f.tier.as_str() {
                 "block" => failures.push(Failure {
                     path: f.file_path.clone(),
@@ -324,10 +380,32 @@ fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_
                     remedy: "inspect the named test".into(),
                     line: None,
                 }),
-                "audit" => audit.push(f),
+                "audit" => audit.push(f.clone()),
                 _ => {}
             }
         }
+        model_records = Some(recs);
+        model_results = mfs;
+    }
+    if let Some(vcfg) = verify_cfg {
+        let recs = match model_records {
+            Some(r) => r,
+            None => eligible_records_for(root, &candidates)?,
+        };
+        let resp = run_verify(root, &recs, &model_results, vcfg)?;
+        for v in &resp.verified {
+            if v.verdict == "verified_defect" {
+                let sac_str = v.sac_counts.as_ref().map(|s| format!("S={}, A={}, C={}, ", s.s, s.a, s.c)).unwrap_or_default();
+                let diffs = format_surviving_diffs(&v.surviving_diffs);
+                failures.push(Failure {
+                    path: v.file_path.clone(),
+                    message: format!("verified-defect: {} {} ({}{:.2}s){}", v.test_id, v.verdict_reason, sac_str, v.elapsed_s, diffs),
+                    remedy: hint_for("verified-defect").to_string(),
+                    line: if v.line > 0 { Some(v.line) } else { None },
+                });
+            }
+        }
+        verify_resp = Some(resp);
     }
     for f in &failures {
         let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
@@ -339,13 +417,29 @@ fn check_mode(root: &Path, paths: Option<&[String]>, baseline_path: &Path, zero_
     if model_endpoint.is_some() {
         println!("{}: {} model audit warning(s)", CHECK, audit.len());
     }
+    if let Some(resp) = &verify_resp {
+        println!("{}", summary_line(resp));
+    }
     println!("{}: scanned {} tests in {} files, violations {}", CHECK, tests, scanned, failures.len());
     Ok(if failures.is_empty() { 0 } else { 1 })
 }
 
-fn json_findings(found: &[Finding]) -> String {
-    let rows: Vec<JsonFinding> = found.iter().map(|f| JsonFinding {
-        path: f.path.clone(), test: f.test.clone(), line: f.line, rule: f.rule.clone(), hint: f.hint.clone(), category: f.category.clone(),
+fn json_findings(found: &[Finding], verify_by_key: &HashMap<(String, String), test_audit::verify::VerifyItem>) -> String {
+    let rows: Vec<JsonFinding> = found.iter().map(|f| {
+        let v = if f.rule == "verified-defect" { verify_by_key.get(&(f.path.clone(), f.test.clone())) } else { None };
+        JsonFinding {
+            path: f.path.clone(),
+            test: f.test.clone(),
+            line: f.line,
+            rule: f.rule.clone(),
+            hint: f.hint.clone(),
+            category: f.category.clone(),
+            verdict: v.map(|x| x.verdict.clone()),
+            verdict_reason: v.map(|x| x.verdict_reason.clone()),
+            sac_counts: v.and_then(|x| x.sac_counts.clone()),
+            surviving_diffs: v.map(|x| x.surviving_diffs.clone()),
+            elapsed_s: v.map(|x| x.elapsed_s),
+        }
     }).collect();
     let mut out = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b" "));
@@ -366,15 +460,39 @@ fn py_counts_json(by_rule: &BTreeMap<String, usize>) -> String {
     s
 }
 
-fn report_mode_with_findings(candidates_len: usize, tests: usize, found: &[Finding], as_json: bool) -> i32 {
+fn report_mode_with_findings(
+    candidates_len: usize,
+    tests: usize,
+    found: &[Finding],
+    as_json: bool,
+    verify_resp: Option<&VerifyResponse>,
+) -> i32 {
+    let mut verify_by_key: HashMap<(String, String), test_audit::verify::VerifyItem> = HashMap::new();
+    if let Some(resp) = verify_resp {
+        for v in &resp.verified {
+            verify_by_key.insert((v.file_path.clone(), v.test_id.clone()), v.clone());
+        }
+    }
     if as_json {
-        println!("{}", json_findings(found));
+        println!("{}", json_findings(found, &verify_by_key));
         return 0;
     }
     let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
     for f in found {
+        if f.rule == "verified-defect" {
+            if let Some(v) = verify_by_key.get(&(f.path.clone(), f.test.clone())) {
+                let sac_str = v.sac_counts.as_ref().map(|s| format!("S={}, A={}, C={}, ", s.s, s.a, s.c)).unwrap_or_default();
+                let diffs = format_surviving_diffs(&v.surviving_diffs);
+                println!("{}:{} {} [{}] {} ({}{:.2}s){}", f.path, f.line, f.test, f.rule, v.verdict_reason, sac_str, v.elapsed_s, diffs);
+                *by_rule.entry(f.rule.clone()).or_insert(0) += 1;
+                continue;
+            }
+        }
         println!("{}:{} {} [{}] {}", f.path, f.line, f.test, f.rule, f.hint);
         *by_rule.entry(f.rule.clone()).or_insert(0) += 1;
+    }
+    if let Some(resp) = verify_resp {
+        println!("{}", summary_line(resp));
     }
     println!("{}: scanned {} tests in {} files, {} findings {}", CHECK, tests, candidates_len, found.len(), py_counts_json(&by_rule));
     0
@@ -387,7 +505,7 @@ fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool) -> Result<i
         discover(root)?
     };
     let (found, tests) = scan_paths(root, &candidates)?;
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json))
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None))
 }
 
 fn run() -> i32 {
@@ -434,18 +552,52 @@ fn run() -> i32 {
     if args.model_endpoint.is_some() && args.dump_pairs {
         usage_error("--model-endpoint cannot be combined with --dump-pairs");
     }
+    if args.verify && (args.update_baseline || args.dump_pairs) {
+        usage_error("--verify cannot be combined with --update-baseline or --dump-pairs");
+    }
+    if args.verify_top_k == 0 {
+        usage_error("--verify-top-k must be >= 1");
+    }
+    if args.verify_timeout == 0 {
+        usage_error("--verify-timeout must be >= 1");
+    }
+    if args.verify_max_mutants == 0 {
+        usage_error("--verify-max-mutants must be >= 1");
+    }
+    if let Some(sp) = &args.verify_scores {
+        if !sp.is_file() {
+            usage_error(&format!("--verify-scores file not found: {}", sp.display()));
+        }
+    }
+    let verify_cfg = if args.verify {
+        Some(VerifyConfig {
+            top_k: args.verify_top_k,
+            timeout_sec: args.verify_timeout,
+            max_mutants: args.verify_max_mutants,
+            scores_path: args.verify_scores.clone(),
+        })
+    } else {
+        None
+    };
     let result: Result<i32, ToolError> = if args.dump_pairs {
         dump_mode(&root, args.repo_id.as_deref(), expanded.as_deref())
     } else if args.update_baseline {
         update_baseline(&root, args.allow_new, &baseline_path)
     } else if !args.check {
-        if args.model_endpoint.is_some() {
-            run_report_with_model(&root, expanded.as_deref(), args.json, args.model_endpoint.as_deref().unwrap(), args.model_threshold)
+        if args.model_endpoint.is_some() || verify_cfg.is_some() {
+            run_report_with_model(
+                &root,
+                expanded.as_deref(),
+                args.json,
+                args.model_endpoint.as_deref(),
+                args.model_threshold,
+                verify_cfg.as_ref(),
+            )
         } else {
             report_mode(&root, expanded.as_deref(), args.json)
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg, args.model_endpoint.as_deref())
+        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg, args.model_endpoint.as_deref(), verify_cfg.as_ref())
     };
     match result {
         Ok(code) => code,
@@ -474,35 +626,49 @@ fn dump_mode(root: &Path, repo_id: Option<&str>, files: Option<&[String]>) -> Re
     Ok(0)
 }
 
-fn model_findings_for(root: &Path, candidates: &[String], url: &str) -> Result<Vec<ModelFinding>, ToolError> {
+fn eligible_records_for(root: &Path, candidates: &[String]) -> Result<Vec<dump::DumpRecord>, ToolError> {
     let rid = default_repo_id(root);
     let records = dump::build_records(root, &rid)?;
     let candidate_set: std::collections::HashSet<&str> = candidates.iter().map(|s| s.as_str()).collect();
-    let eligible: Vec<dump::DumpRecord> = records.into_iter().filter(|r| {
+    Ok(records.into_iter().filter(|r| {
         candidate_set.contains(r.file_path.as_str()) && r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule))
-    }).collect();
-    evaluate_model_endpoint(url, &eligible)
+    }).collect())
 }
 
-fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, url: &str, threshold: f64) -> Result<i32, ToolError> {
+fn model_findings_for(root: &Path, candidates: &[String], url: &str) -> Result<(Vec<dump::DumpRecord>, Vec<ModelFinding>), ToolError> {
+    let eligible = eligible_records_for(root, candidates)?;
+    let findings = evaluate_model_endpoint(url, &eligible)?;
+    Ok((eligible, findings))
+}
+
+fn run_report_with_model(
+    root: &Path,
+    paths: Option<&[String]>,
+    as_json: bool,
+    url: Option<&str>,
+    threshold: f64,
+    verify_cfg: Option<&VerifyConfig>,
+) -> Result<i32, ToolError> {
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p)).cloned().collect()
     } else {
         discover(root)?
     };
     let (mut found, tests) = scan_paths(root, &candidates)?;
-    let results = model_findings_for(root, &candidates, url)?;
-    let records = dump::build_records(root, &default_repo_id(root))?;
+    let (records, results) = match url {
+        Some(u) => model_findings_for(root, &candidates, u)?,
+        None => (eligible_records_for(root, &candidates)?, Vec::new()),
+    };
     let mut span_by_test: HashMap<(String, String), usize> = HashMap::new();
     for r in &records {
         span_by_test.insert((r.file_path.clone(), r.test_id.clone()), r.span[0]);
     }
-    for r in results {
+    for r in &results {
         if r.tier != "ok" && r.defect_probability >= threshold {
             let line = *span_by_test.get(&(r.file_path.clone(), r.test_id.clone())).unwrap_or(&1);
             found.push(Finding {
-                path: r.file_path,
-                test: r.test_id,
+                path: r.file_path.clone(),
+                test: r.test_id.clone(),
                 line,
                 rule: "model-defect".into(),
                 hint: hint_for("model-defect").to_string(),
@@ -510,7 +676,35 @@ fn run_report_with_model(root: &Path, paths: Option<&[String]>, as_json: bool, u
             });
         }
     }
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json))
+    let verify_resp = match verify_cfg {
+        Some(vcfg) => {
+            let resp = run_verify(root, &records, &results, vcfg)?;
+            for v in &resp.verified {
+                if v.verdict != "verified_defect" {
+                    continue;
+                }
+                let line = if v.line > 0 { v.line } else { *span_by_test.get(&(v.file_path.clone(), v.test_id.clone())).unwrap_or(&1) };
+                if let Some(existing) = found.iter_mut().find(|f| f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id) {
+                    existing.rule = "verified-defect".into();
+                    existing.hint = hint_for("verified-defect").to_string();
+                    existing.category = Some("verified-defect".into());
+                    existing.line = line;
+                } else {
+                    found.push(Finding {
+                        path: v.file_path.clone(),
+                        test: v.test_id.clone(),
+                        line,
+                        rule: "verified-defect".into(),
+                        hint: hint_for("verified-defect").to_string(),
+                        category: Some("verified-defect".into()),
+                    });
+                }
+            }
+            Some(resp)
+        }
+        None => None,
+    };
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, verify_resp.as_ref()))
 }
 
 fn main() -> ExitCode {
