@@ -175,10 +175,11 @@ def align_mut_char_span(
             cs, ce = int(col_span[0]), int(col_span[1])
         except (TypeError, ValueError):
             cs, ce = -1, -1
+        cs0, ce0 = cs - 1, ce - 1
         line_text = lines[rel].rstrip("\r\n")
-        if 0 <= cs < ce <= len(line_text):
+        if 0 <= cs0 < ce0 <= len(line_text):
             base = offsets[rel]
-            return [base + cs, base + ce]
+            return [base + cs0, base + ce0]
 
     if rel is not None and 0 <= rel < len(lines):
         line = lines[rel]

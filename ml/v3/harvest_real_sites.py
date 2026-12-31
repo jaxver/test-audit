@@ -222,13 +222,49 @@ def _resolve_py_venv(work_root: Path, py_venv: str | None) -> Path:
         )
     if not _has_deps(py):
         raise RuntimeError("python harvest venv lacks pytest/coverage")
+    (venv / ".ready").write_text("ok\n", encoding="utf-8")
     return venv
 
 
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("repo deadline exceeded")
+
+
+def _remaining_timeout(deadline: float | None, cap: int) -> int:
+    if deadline is None:
+        return int(cap)
+    remaining = int(deadline - time.monotonic())
+    if remaining <= 0:
+        raise TimeoutError("repo deadline exceeded")
+    return max(1, min(int(cap), remaining))
+
+
 def _ensure_node_deps(repo_dir: Path, timeout_s: int = 300) -> None:
-    """Install node deps (and Stryker vitest runner) for a fresh TS clone, or raise."""
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "CI": "1"}
+    """Install node deps (and Stryker vitest runner) with the repo's own package manager."""
+    import vitest_mutator
+
     repo_dir = Path(repo_dir)
+    ok, reason = vitest_mutator.detect_vitest_repo(repo_dir)
+    if not ok:
+        raise RuntimeError(f"not a vitest repo: {reason}")
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "CI": "1"}
+    if (repo_dir / "pnpm-lock.yaml").is_file():
+        pm = "pnpm"
+        install_cmd = ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
+        add_cmd = ["pnpm", "add", "-D", "--ignore-scripts",
+                   "@stryker-mutator/core", "@stryker-mutator/vitest-runner"]
+    elif (repo_dir / "yarn.lock").is_file():
+        pm = "yarn"
+        install_cmd = ["yarn", "install", "--ignore-scripts"]
+        add_cmd = ["yarn", "add", "-D", "--ignore-scripts",
+                   "@stryker-mutator/core", "@stryker-mutator/vitest-runner"]
+    else:
+        pm = "npm"
+        install_cmd = (["npm", "ci", "--ignore-scripts"] if (repo_dir / "package-lock.json").is_file()
+                       else ["npm", "install", "--ignore-scripts"])
+        add_cmd = ["npm", "install", "--no-save", "--ignore-scripts",
+                   "@stryker-mutator/core", "@stryker-mutator/vitest-runner"]
 
     def _stryker_ok() -> bool:
         nm = repo_dir / "node_modules" / "@stryker-mutator"
@@ -242,28 +278,55 @@ def _ensure_node_deps(repo_dir: Path, timeout_s: int = 300) -> None:
             print(f"[harvest] command failed {cmd[0]}: {exc}", file=sys.stderr)
             return False
         if proc.returncode != 0:
-            print(f"[harvest] install failed ({' '.join(cmd[:2])}): {(proc.stderr or proc.stdout)[-200:]}",
+            print(f"[harvest] install failed ({pm}): {(proc.stderr or proc.stdout)[-200:]}",
                   file=sys.stderr)
             return False
         return True
 
-    if _stryker_ok():
-        return
     if not (repo_dir / "node_modules").is_dir():
-        if (repo_dir / "pnpm-lock.yaml").is_file():
-            cmd = ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
-        elif (repo_dir / "yarn.lock").is_file():
-            cmd = ["yarn", "install", "--ignore-scripts"]
-        elif (repo_dir / "package-lock.json").is_file():
-            cmd = ["npm", "ci", "--ignore-scripts"]
-        else:
-            cmd = ["npm", "install", "--ignore-scripts"]
-        _run(cmd, timeout_s)
+        if not _run(install_cmd, timeout_s):
+            raise RuntimeError(f"{pm} install failed")
     if not _stryker_ok():
-        _run(["npm", "install", "--no-save", "--ignore-scripts",
-              "@stryker-mutator/core", "@stryker-mutator/vitest-runner"], timeout_s)
+        if not _run(add_cmd, timeout_s):
+            raise RuntimeError(f"{pm} add stryker failed")
     if not _stryker_ok():
         raise RuntimeError("node deps missing @stryker-mutator/core or vitest-runner")
+    if not (repo_dir / "node_modules" / "vitest").exists():
+        raise RuntimeError("node deps missing vitest")
+
+
+_DEADLINE_TLS = threading.local()
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_PATCH_LOCK = threading.Lock()
+_PATCH_DEPTH = 0
+
+
+def _capped_subprocess_run(*args: Any, **kwargs: Any) -> Any:
+    """Cap subprocess timeouts by the current thread's repo deadline."""
+    deadline = getattr(_DEADLINE_TLS, "deadline", None)
+    if deadline is not None:
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(args[0] if args else kwargs.get("args"), 0)
+        timeout = kwargs.get("timeout")
+        kwargs["timeout"] = remaining if timeout is None else min(float(timeout), remaining)
+    return _ORIG_SUBPROCESS_RUN(*args, **kwargs)
+
+
+def _install_deadline_patch() -> None:
+    global _PATCH_DEPTH
+    with _PATCH_LOCK:
+        if _PATCH_DEPTH == 0:
+            subprocess.run = _capped_subprocess_run  # type: ignore[assignment]
+        _PATCH_DEPTH += 1
+
+
+def _uninstall_deadline_patch() -> None:
+    global _PATCH_DEPTH
+    with _PATCH_LOCK:
+        _PATCH_DEPTH = max(0, _PATCH_DEPTH - 1)
+        if _PATCH_DEPTH == 0:
+            subprocess.run = _ORIG_SUBPROCESS_RUN  # type: ignore[assignment]
 
 
 def _read_mutator_rows(mut_out: Path, skipped_out: Path) -> list[dict[str, Any]]:
@@ -293,6 +356,7 @@ def _run_upstream(
     deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Run the language mutator on the given mixed rows and return emitted mutator rows."""
+    _check_deadline(deadline)
     recs = [r["record"] for r in rows if isinstance(r.get("record"), dict)]
     if not recs:
         return []
@@ -304,9 +368,7 @@ def _run_upstream(
         for rec in recs:
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            per_timeout = timeout_s
-            if deadline is not None:
-                per_timeout = max(1, min(timeout_s, int(deadline - time.monotonic())))
+            per_timeout = _remaining_timeout(deadline, timeout_s)
             summary = py_mutator.run_case(
                 rec,
                 scratch=work_root,
@@ -336,7 +398,8 @@ def _run_upstream(
         if language == "typescript":
             import vitest_mutator
 
-            _ensure_node_deps(repo_dir, timeout_s=max(timeout_s, 300))
+            _ensure_node_deps(repo_dir, timeout_s=_remaining_timeout(deadline, max(timeout_s, 300)))
+            _check_deadline(deadline)
             vitest_mutator.run_repo(
                 repo_dir,
                 repo_id,
@@ -350,6 +413,7 @@ def _run_upstream(
         elif language == "rust":
             import rust_mutator
 
+            _check_deadline(deadline)
             rust_mutator.run_repo(
                 repo_dir,
                 repo_id,
@@ -363,13 +427,14 @@ def _run_upstream(
         elif language == "csharp":
             import csharp_mutator
 
+            _check_deadline(deadline)
             csharp_mutator.run_repo(
                 repo_dir,
                 repo_id,
                 stub,
                 mut_out,
                 limit=limit,
-                timeout_sec=timeout_s,
+                timeout_sec=_remaining_timeout(deadline, timeout_s),
                 skip_holdout_check=True,
                 skip_aidev_holdout_check=True,
                 skipped_out=skipped_out,
@@ -451,6 +516,15 @@ def harvest_repos(
     skipped_low_disk = 0
     clone = clone_fn or clone_repo
 
+    # Resolve the shared Python venv once up front so concurrent workers never race.
+    resolved_py_venv: str | None = py_venv
+    py_venv_error: str | None = None
+    if lang == "python" and repos:
+        try:
+            resolved_py_venv = str(_resolve_py_venv(work_root_p, py_venv))
+        except Exception as exc:  # noqa: BLE001
+            py_venv_error = str(exc)
+
     def _free_gib() -> float:
         base = work_root_p.parent if work_root_p.parent.exists() else work_root_p
         return shutil.disk_usage(base).free / (1024 ** 3)
@@ -472,8 +546,18 @@ def harvest_repos(
                 )
             stop.set()
             return
+        if py_venv_error is not None:
+            with lock:
+                errors.append(f"{repo_id}: {py_venv_error}")
+                repos_done += 1
+                if done_p is not None:
+                    with done_p.open("a", encoding="utf-8") as dfh:
+                        dfh.write(repo_id + "\n")
+                        dfh.flush()
+            return
         clone_dir = Path(tempfile.mkdtemp(prefix="repo_", dir=work_root_p))
         deadline = time.monotonic() + max(1, int(repo_timeout_s))
+        _DEADLINE_TLS.deadline = deadline
         try:
             repo_dir = clone(repo_id, clone_dir, repo_timeout_s)
             if mutator_fn is not None:
@@ -481,7 +565,7 @@ def harvest_repos(
             else:
                 harvested = _harvest_one(
                     lang, repo_id, rows, repo_dir, work_root=work_root_p,
-                    timeout_s=per_test_timeout_s, py_venv=py_venv, deadline=deadline,
+                    timeout_s=per_test_timeout_s, py_venv=resolved_py_venv, deadline=deadline,
                 )
             with lock:
                 with out_p.open("a", encoding="utf-8") as fh:
@@ -502,11 +586,16 @@ def harvest_repos(
                         dfh.flush()
         finally:
             shutil.rmtree(clone_dir, ignore_errors=True)
+            _DEADLINE_TLS.deadline = None
             with lock:
                 repos_done += 1
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-        list(pool.map(_handle, repos))
+    _install_deadline_patch()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            list(pool.map(_handle, repos))
+    finally:
+        _uninstall_deadline_patch()
     return {
         "repos_total": len(repos),
         "repos_done": repos_done,

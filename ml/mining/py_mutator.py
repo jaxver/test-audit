@@ -452,6 +452,15 @@ pathlib.Path("/out/results.json").write_text(
 """
 
 
+def venv_is_ready(venv: Path, venv_override: Path | None, in_image: bool) -> bool:
+    """Explicit venv_override only needs bin/python; cached v3_root venvs need .ready."""
+    if in_image:
+        return True
+    if venv_override is not None:
+        return (venv / "bin/python").is_file()
+    return (venv / ".ready").is_file()
+
+
 def run_batch_mutants(
     repo: str,
     file_path: str,
@@ -782,7 +791,7 @@ def run_case(
     selector = rec["test_selector"]
     venv = venv_override if venv_override is not None else (v3_root / "ml/mut/venv" / repo)
     in_image = _is_image_python(venv, use_image_python)
-    if not in_image and not (venv / ".ready").is_file():
+    if not venv_is_ready(venv, venv_override, in_image):
         return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "venv not ready"}
 
     work = work_dir_override if work_dir_override is not None else ensure_work_copy(repo, v3_root, scratch, worker_id=worker_id)
