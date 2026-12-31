@@ -3,6 +3,7 @@
 mod csharp;
 mod python;
 mod rust;
+pub mod rollup;
 mod taint;
 mod typescript;
 
@@ -248,6 +249,101 @@ pub(super) fn cap_callees(
         out.push(c);
     }
     out
+}
+
+/// Stateful receiver co-invocation: find `recv.query` uses paired with a `recv.action(` call to resolved SUT.
+pub(super) fn observer_queries(
+    test_code: &str,
+    resolved_sut: &[SutEntry],
+    callees: &[SutEntry],
+    assert_line_markers: &[&str],
+) -> Vec<String> {
+    use regex::Regex;
+    let short = |symbol: &str| {
+        symbol.rsplit('.').next().unwrap_or(symbol).rsplit("::").next().unwrap_or(symbol).to_string()
+    };
+    let action_names: Vec<String> = resolved_sut.iter().map(|e| short(&e.symbol)).collect();
+    let known: HashSet<String> = callees
+        .iter()
+        .flat_map(|e| [e.symbol.clone(), short(&e.symbol)])
+        .collect();
+    let mut receivers: HashSet<String> = HashSet::new();
+    for entry in resolved_sut {
+        let act = short(&entry.symbol);
+        if act.is_empty() { continue; }
+        let pat = Regex::new(&format!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*{}\s*\(", regex::escape(&act))).unwrap();
+        for c in pat.captures_iter(test_code) {
+            receivers.insert(c[1].to_string());
+        }
+    }
+    if receivers.is_empty() { return Vec::new(); }
+    let is_assertive_line = |line: &str| assert_line_markers.iter().any(|m| line.contains(m));
+    let mut non_assert_actions: HashSet<(String, String)> = HashSet::new();
+    for line in test_code.lines() {
+        if is_assertive_line(line) { continue; }
+        for r in &receivers {
+            for name in &action_names {
+                let pat = Regex::new(&format!(r"\b{}\s*\.\s*{}\s*\(", regex::escape(r), regex::escape(name))).unwrap();
+                if pat.is_match(line) {
+                    non_assert_actions.insert((r.clone(), name.clone()));
+                }
+            }
+        }
+    }
+    let action_receivers: HashSet<String> = non_assert_actions.iter().map(|(r, _)| r.clone()).collect();
+    if action_receivers.is_empty() { return Vec::new(); }
+    const SKIP: &[&str] = &["toBe","toEqual","toStrictEqual","toContain","toMatch","toBeTruthy","toBeFalsy","toBeDefined","toBeUndefined","toBeNull","toThrow","toHaveBeenCalled","toHaveBeenCalledWith","Should","ShouldBe","ShouldNotBe","ShouldContain","ShouldThrow","ShouldNotThrow","is_none","is_some","is_ok","is_err","unwrap","expect","unwrap_err","expect_err","clone","to_string","toString","GetHashCode","Equals"];
+    let mut priority: Vec<String> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for line in test_code.lines() {
+        let assertive = is_assertive_line(line);
+        for r in &action_receivers {
+            let pat = Regex::new(&format!(r"\b{}\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", regex::escape(r))).unwrap();
+            for c in pat.captures_iter(line) {
+                let q = c[1].to_string();
+                if q == *r
+                    || non_assert_actions.contains(&(r.clone(), q.clone()))
+                    || SKIP.contains(&q.as_str())
+                    || known.contains(&q)
+                {
+                    continue;
+                }
+                let dst = if assertive { &mut priority } else { &mut other };
+                if !dst.contains(&q) { dst.push(q); }
+            }
+        }
+    }
+    for q in other {
+        if !priority.contains(&q) { priority.push(q); }
+    }
+    priority
+}
+
+/// Move receiver-observer methods already resolved as SUT into callees so the
+/// full state contract is visible without duplicating primary action entries.
+pub(super) fn take_resolved_observers(
+    resolved_sut: &mut Vec<SutEntry>,
+    queries: &[String],
+) -> Vec<SutEntry> {
+    let mut moved = Vec::new();
+    resolved_sut.retain(|e| {
+        let short = e
+            .symbol
+            .rsplit('.')
+            .next()
+            .unwrap_or(&e.symbol)
+            .rsplit("::")
+            .next()
+            .unwrap_or(&e.symbol);
+        let is_member = e.symbol.contains('.') || e.symbol.contains("::");
+        if is_member && queries.iter().any(|q| q == short) {
+            moved.push(e.clone());
+            false
+        } else {
+            true
+        }
+    });
+    moved
 }
 
 pub(super) fn extract_callee_tokens(code: &str) -> Vec<String> {
@@ -932,5 +1028,221 @@ mod tests {
         assert_eq!(rs_rec.static_signals.assertions, 3, "unwrap/unwrap_err excluded: {:?}", rs_rec.static_signals);
         assert!(rs_rec.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", rs_rec.taint_signals);
         assert!(rs_rec.taint_signals.sut_ret_smoke_assert_count >= 1, "{:?}", rs_rec.taint_signals);
+    }
+
+    #[test]
+    fn stateful_receiver_coinvocation_csharp_add_get_count() {
+        let root = temp_repo("cs-coinvoke");
+        write_file(
+            &root,
+            "App/Store.cs",
+            "namespace App;
+public class Store
+{
+    private int count;
+    public void Add(int x) { count += x; }
+    public int Get() => count;
+    public int Count => count;
+}
+",
+        );
+        write_file(
+            &root,
+            "App.Tests/StoreTests.cs",
+            "using Xunit;
+using App;
+namespace App.Tests;
+public class StoreTests
+{
+    [Fact]
+    public void StatefulAddObserver()
+    {
+        var store = new Store();
+        store.Add(1);
+        Assert.Equal(1, store.Get());
+        Assert.Equal(1, store.Count);
+    }
+}
+",
+        );
+        let records = build_records(&root, "cs-coinvoke").unwrap();
+        let rec = records
+            .iter()
+            .find(|r| r.test_id == "StoreTests::StatefulAddObserver")
+            .expect("cs stateful record");
+        assert!(rec.resolved_sut.iter().any(|s| s.symbol == "Store.Add"), "{:?}", rec.resolved_sut);
+        assert!(
+            rec.resolved_sut_callees.iter().any(|c| c.path == "App/Store.cs" && c.symbol == "Store.Get"),
+            "observer Get() must be bundled as callee: callees={:?} sut={:?}",
+            rec.resolved_sut_callees,
+            rec.resolved_sut
+        );
+        assert!(
+            rec.taint_signals.sut_stateful_observer_assert_count >= 1,
+            "{:?}",
+            rec.taint_signals
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stateful_receiver_coinvocation_rust_push_len_get() {
+        let root = temp_repo("rs-coinvoke");
+        write_file(
+            &root,
+            "src/buffer.rs",
+            "pub struct Buffer { items: Vec<i32> }
+impl Buffer {
+    pub fn new() -> Self { Self { items: Vec::new() } }
+    pub fn push_item(&mut self, x: i32) { self.items.push(x); }
+    pub fn len(&self) -> usize { self.items.len() }
+    pub fn get(&self, i: usize) -> Option<i32> { self.items.get(i).copied() }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stateful_push_observer() {
+        let mut buf = Buffer::new();
+        buf.push_item(1);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.get(0), Some(1));
+    }
+}
+",
+        );
+        let records = build_records(&root, "rs-coinvoke").unwrap();
+        let rec = records
+            .iter()
+            .find(|r| r.test_id == "tests::stateful_push_observer")
+            .expect("rs stateful record");
+        assert!(rec.resolved_sut.iter().any(|s| s.symbol == "Buffer.push_item"), "{:?}", rec.resolved_sut);
+        assert!(
+            rec.resolved_sut_callees.iter().any(|c| c.symbol == "Buffer.len"),
+            "observer len() must be bundled as callee: callees={:?} sut={:?}",
+            rec.resolved_sut_callees,
+            rec.resolved_sut
+        );
+        assert!(
+            rec.resolved_sut_callees.iter().any(|c| c.symbol == "Buffer.get"),
+            "observer get() must be bundled as callee: {:?}",
+            rec.resolved_sut_callees
+        );
+        assert!(
+            rec.taint_signals.sut_stateful_observer_assert_count >= 1,
+            "{:?}",
+            rec.taint_signals
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wildcard_mock_verify_signals_across_csharp_ts_python() {
+        // C# It.IsAny
+        let cs = temp_repo("wild-cs");
+        write_file(
+            &cs,
+            "App/IClock.cs",
+            "namespace App;
+public interface IClock { int Now(); string Say(string s); }
+",
+        );
+        write_file(
+            &cs,
+            "App.Tests/ClockTests.cs",
+            "using Moq;
+using Xunit;
+using App;
+namespace App.Tests;
+public class ClockTests
+{
+    [Fact]
+    public void WildcardVerify()
+    {
+        var mock = new Mock<IClock>();
+        mock.Setup(x => x.Now()).Returns(1);
+        mock.Verify(x => x.Say(It.IsAny<string>()), Times.Once);
+    }
+}
+",
+        );
+        let cs_recs = build_records(&cs, "wild-cs").unwrap();
+        let cs_rec = cs_recs
+            .iter()
+            .find(|r| r.test_id == "ClockTests::WildcardVerify")
+            .expect("cs wildcard record");
+        assert_eq!(cs_rec.taint_signals.wildcard_mock_verify_count, 1, "{:?}", cs_rec.taint_signals);
+        let _ = fs::remove_dir_all(&cs);
+
+        // TypeScript expect.anything / expect.any
+        let ts = temp_repo("wild-ts");
+        write_file(
+            &ts,
+            "src/store.ts",
+            "export class Store {
+  items: number[] = [];
+  add(x: number) { this.items.push(x); }
+}
+",
+        );
+        write_file(
+            &ts,
+            "src/__tests__/store.test.ts",
+            "import { describe, it, expect, vi } from 'vitest';
+import { Store } from '../store';
+describe('store', () => {
+  it('wildcard verify', () => {
+    const spy = vi.fn();
+    spy('x');
+    expect(spy).toHaveBeenCalledWith(expect.anything());
+    expect(spy).toHaveBeenCalledWith(expect.any(String));
+  });
+});
+",
+        );
+        let ts_recs = build_records(&ts, "wild-ts").unwrap();
+        let ts_rec = ts_recs
+            .iter()
+            .find(|r| r.test_id.contains("wildcard verify"))
+            .expect("ts wildcard record");
+        assert_eq!(ts_rec.taint_signals.wildcard_mock_verify_count, 2, "{:?}", ts_rec.taint_signals);
+        let _ = fs::remove_dir_all(&ts);
+
+        // Python ANY positive and COMPANY negative
+        let py = temp_repo("wild-py");
+        write_file(
+            &py,
+            "pkg/client.py",
+            "class Client:
+    def send(self, name: str) -> int:
+        return len(name)
+",
+        );
+        write_file(
+            &py,
+            "tests/test_client.py",
+            "from pkg.client import Client
+
+def test_wildcard_any(mock_client):
+    mock_client.send.return_value = 1
+    mock_client.send.assert_called_with(ANY)
+    assert mock_client.send('x') == 1
+
+def test_company_not_wildcard(mock_client):
+    mock_client.send.assert_called_with('COMPANY')
+",
+        );
+        let py_recs = build_records(&py, "wild-py").unwrap();
+        let py_any = py_recs
+            .iter()
+            .find(|r| r.test_id.contains("test_wildcard_any"))
+            .expect("py wildcard record");
+        assert_eq!(py_any.taint_signals.wildcard_mock_verify_count, 1, "{:?}", py_any.taint_signals);
+        let py_neg = py_recs
+            .iter()
+            .find(|r| r.test_id.contains("test_company_not_wildcard"))
+            .expect("py negative record");
+        assert_eq!(py_neg.taint_signals.wildcard_mock_verify_count, 0, "COMPANY must not trigger ANY: {:?}", py_neg.taint_signals);
+        let _ = fs::remove_dir_all(&py);
     }
 }

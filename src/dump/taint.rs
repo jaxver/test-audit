@@ -22,6 +22,10 @@ pub struct TaintSignals {
     pub sut_return_arity_vs_asserted: f64,
     pub sut_branch_count: usize,
     pub test_distinct_sut_calls: usize,
+    #[serde(default)]
+    pub wildcard_mock_verify_count: usize,
+    #[serde(default)]
+    pub sut_stateful_observer_assert_count: usize,
 }
 
 const IGNORED_IDENTIFIERS: &[&str] = &[
@@ -625,6 +629,82 @@ fn sut_symbol_names(resolved_sut: &[SutEntry], callees: &[SutEntry]) -> (HashSet
     (call_names, full_names)
 }
 
+fn wildcard_verify_hits(language: &str, stmt: &str) -> usize {
+    const MARKERS: &[&str] = &[
+        "Verify(",
+        "Received(",
+        "toHaveBeenCalledWith(",
+        "toHaveBeenNthCalledWith(",
+        "toHaveBeenLastCalledWith(",
+        "assert_called_with(",
+        "assert_called_once_with(",
+        "assert_any_call(",
+    ];
+    let mut count = 0usize;
+    for marker in MARKERS {
+        let Some(arg) = extract_call_arg(stmt, marker) else { continue };
+        let hit = match language {
+            "csharp" => {
+                arg.contains("It.IsAny<")
+                    || arg.contains("It.IsAnyType")
+                    || arg.contains("Arg.Any<")
+                    || arg.contains("Arg.Is<")
+            }
+            "typescript" => arg.contains("expect.anything(") || arg.contains("expect.any("),
+            "python" => {
+                arg.contains("mock.ANY")
+                    || arg.contains("unittest.mock.ANY")
+                    || contains_ident(&arg, "ANY")
+            }
+            _ => false,
+        };
+        if hit {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn receiver_before_call(expr: &str, fn_short: &str) -> Option<String> {
+    let pat = format!("{fn_short}(");
+    let pos = expr.find(&pat)?;
+    let bytes = expr.as_bytes();
+    let mut j = pos;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 || bytes[j - 1] != b'.' {
+        return None;
+    }
+    j -= 1;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    let end = j;
+    while j > 0 && is_ident_char(bytes[j - 1]) {
+        j -= 1;
+    }
+    let recv = &expr[j..end];
+    if recv.is_empty() || matches!(recv, "self" | "this" | "cls") {
+        None
+    } else {
+        Some(recv.to_string())
+    }
+}
+
+fn contains_member_access(stmt: &str, var: &str) -> bool {
+    let dot = format!("{var}.");
+    let mut pos = 0usize;
+    while let Some(rel) = stmt[pos..].find(&dot) {
+        let after = pos + rel + dot.len();
+        if stmt.as_bytes().get(after).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
 fn expr_calls_sut(expr: &str, sut_names: &HashSet<String>) -> Option<String> {
     for name in sut_names {
         let short = name
@@ -811,6 +891,8 @@ pub(super) fn compute_taint_signals(
     let mut sut_ret_smoke_assert_count = 0usize;
     let mut total_asserts = 0usize;
     let mut asserted_fields: HashSet<String> = HashSet::new();
+    let mut wildcard_mock_verify_count = 0usize;
+    let mut sut_stateful_observer_assert_count = 0usize;
 
     let all_stmts: Vec<String> = inlined_helpers
         .iter()
@@ -891,6 +973,9 @@ pub(super) fn compute_taint_signals(
                     for arg_id in extract_call_arg_idents(&rhs, &sut_fn) {
                         *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
                     }
+                    if let Some(recv) = receiver_before_call(&rhs, &sut_fn) {
+                        *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+                    }
                 } else {
                     for id in extract_identifiers(&rhs) {
                         if let Some(&f) = env.get(&id) {
@@ -920,12 +1005,22 @@ pub(super) fn compute_taint_signals(
                 for arg_id in extract_call_arg_idents(stmt, &sut_fn) {
                     *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
                 }
+                if let Some(recv) = receiver_before_call(stmt, &sut_fn) {
+                    *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+                }
             }
             continue;
         }
 
         // 5. Assertion classification
         total_asserts += 1;
+        wildcard_mock_verify_count += wildcard_verify_hits(language, stmt);
+        if env.iter().any(|(v, &f)| (f & TAINT_SUT_MUTATED_ARG) != 0 && contains_member_access(stmt, v))
+            && !is_smoke_assertion(stmt)
+            && !is_mock_verify_stmt(stmt)
+        {
+            sut_stateful_observer_assert_count += 1;
+        }
         let mut taint = 0u8;
         let mut inline_sut_call = false;
         if let Some(sut_fn) = expr_calls_sut(stmt, &sut_names) {
@@ -934,6 +1029,9 @@ pub(super) fn compute_taint_signals(
             distinct_sut_calls.insert(format!("{sut_fn}:{}", stmt.len()));
             for arg_id in extract_call_arg_idents(stmt, &sut_fn) {
                 *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
+            }
+            if let Some(recv) = receiver_before_call(stmt, &sut_fn) {
+                *env.entry(recv).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
             }
         }
         for id in extract_identifiers(stmt) {
@@ -1009,6 +1107,8 @@ pub(super) fn compute_taint_signals(
         sut_return_arity_vs_asserted,
         sut_branch_count,
         test_distinct_sut_calls: distinct_sut_calls.len(),
+        wildcard_mock_verify_count,
+        sut_stateful_observer_assert_count,
     }
 }
 

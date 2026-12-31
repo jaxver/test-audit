@@ -2,8 +2,9 @@
 
 use super::{
     cap_callees, collect_node_ranges, extract_callee_tokens, is_thin_wrapper, module_fields,
-    named_noncomment, node_text, slice_without, sut_fields, taint::compute_taint_signals,
-    walk_tree_nodes, DumpRecord, StaticSignals, SutEntry,
+    named_noncomment, node_text, observer_queries, slice_without, sut_fields,
+    taint::compute_taint_signals, take_resolved_observers, walk_tree_nodes, DumpRecord,
+    StaticSignals, SutEntry,
 };
 use super::python::is_non_production_cs;
 use crate::rules::ToolError;
@@ -688,6 +689,8 @@ fn finish_cs_type_body(
                             index.decls[decl_id].properties.entry(pn.clone()).or_insert_with(|| dec.clone());
                         }
                     }
+                    let pcode = strip_cs_comments(src, child.start_byte(), child.end_byte(), comment_ranges);
+                    index.add_symbol(path, format!("{}.{}", display, pn), pcode, cs_line_span(child));
                     let value = child.child_by_field_name("value");
                     let inferred = cs_initializer_new_type(value, src);
                     let e = class_env.entry(pn).or_default();
@@ -965,7 +968,7 @@ pub(super) fn collect_records(
     cs_tests.retain(|t| crate::csharp::is_csharp_test_file(&t.file_path));
     let cs_test_files: HashSet<String> = cs_tests.iter().map(|t| t.file_path.clone()).collect();
     for raw in &cs_tests {
-        let (resolved_sut, sut_counts) = resolve_cs_test(raw, &cs_index, &cs_test_files);
+        let (mut resolved_sut, sut_counts) = resolve_cs_test(raw, &cs_index, &cs_test_files);
         let mut raw_callees: Vec<SutEntry> = Vec::new();
         for entry in &resolved_sut {
             if !is_thin_wrapper(&entry.code) {
@@ -987,6 +990,35 @@ pub(super) fn collect_records(
                                 line_span: sym.line_span,
                             });
                         }
+                    }
+                }
+            }
+        }
+        let queries = observer_queries(&raw.normalized, &resolved_sut, &raw_callees, &["Assert.", "Should(", "Verify("]);
+        raw_callees.extend(take_resolved_observers(&mut resolved_sut, &queries));
+        for q in queries {
+            for entry in &resolved_sut {
+                let Some(cls) = entry.symbol.split_once('.').map(|(c, _)| c) else { continue };
+                for sym in &cs_index.symbols {
+                    if sym.path == entry.path && sym.symbol == format!("{cls}.{q}") {
+                        raw_callees.push(SutEntry {
+                            path: sym.path.clone(),
+                            symbol: sym.symbol.clone(),
+                            code: sym.code.clone(),
+                            line_span: sym.line_span,
+                        });
+                    }
+                }
+                let Some(cls) = entry.symbol.split_once('.').map(|(c, _)| c) else { continue };
+                for mid in cs_index.methods_for_type(cls, &raw.namespace, &raw.usings, &q) {
+                    let sym = &cs_index.symbols[mid];
+                    if sym.path == entry.path || !cs_test_files.contains(&sym.path) {
+                        raw_callees.push(SutEntry {
+                            path: sym.path.clone(),
+                            symbol: sym.symbol.clone(),
+                            code: sym.code.clone(),
+                            line_span: sym.line_span,
+                        });
                     }
                 }
             }

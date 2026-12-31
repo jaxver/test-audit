@@ -2,8 +2,8 @@
 
 use super::{
     cap_callees, collect_node_ranges, extract_callee_tokens, is_thin_wrapper, module_fields,
-    named_noncomment, slice_without, sut_fields, taint::compute_taint_signals, DumpRecord,
-    StaticSignals, SutEntry,
+    named_noncomment, observer_queries, slice_without, sut_fields, taint::compute_taint_signals,
+    take_resolved_observers, DumpRecord, StaticSignals, SutEntry,
 };
 use crate::pyast::*;
 use crate::pyparse::{ast_from_tree, parse_python_tree};
@@ -1043,7 +1043,7 @@ pub(super) fn collect_records(
             }
             let scopes = helper_collector.call_scopes(&sf, &fn_node, owner.as_ref());
             let resolved_ids = py_call_analysis(root, &scopes, &py_index);
-            let (resolved_sut, sut_counts) = build_sut_entries(&py_index, &resolved_ids);
+            let (mut resolved_sut, sut_counts) = build_sut_entries(&py_index, &resolved_ids);
             let mut raw_callees: Vec<SutEntry> = Vec::new();
             for entry in &resolved_sut {
                 if !is_thin_wrapper(&entry.code) {
@@ -1066,6 +1066,29 @@ pub(super) fn collect_records(
                         if let Some(target) = ms.imports.get(&tok) {
                             hit_id = py_index.resolve_dotted(root, &entry.path, target).into_iter().next();
                         }
+                    }
+                    if let Some(cid) = hit_id {
+                        let sym = &py_index.symbols[cid];
+                        if !sym.is_class && !is_non_production_py(&sym.path) {
+                            raw_callees.push(SutEntry {
+                                path: sym.path.clone(),
+                                symbol: sym.symbol.clone(),
+                                code: sym.code.clone(),
+                                line_span: sym.line_span,
+                            });
+                        }
+                    }
+                }
+            }
+            let queries = observer_queries(&normalized, &resolved_sut, &raw_callees, &["assert"]);
+            raw_callees.extend(take_resolved_observers(&mut resolved_sut, &queries));
+            for q in queries {
+                for entry in &resolved_sut {
+                    let owner_cls = entry.symbol.split_once('.').map(|(c, _)| c);
+                    let Some(ms) = py_index.modules.get(&entry.path) else { continue };
+                    let mut hit_id = owner_cls.and_then(|cls| ms.classes.get(cls)).and_then(|c| c.methods.get(&q).copied());
+                    if hit_id.is_none() {
+                        hit_id = ms.top.get(&q).copied();
                     }
                     if let Some(cid) = hit_id {
                         let sym = &py_index.symbols[cid];
