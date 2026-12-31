@@ -59,7 +59,10 @@ def _weaken_python(code):
                         if lhs is None:
                             lhs = code[_offset(starts, test.left.lineno, test.left.col_offset):
                                        _offset(starts, test.left.end_lineno, test.left.end_col_offset)]
-                        replacement = f"assert ({lhs.strip()}) is not None"
+                        if isinstance(test.left, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)) and "\n" not in lhs.strip():
+                            replacement = f"assert {lhs.strip()} is not None"
+                        else:
+                            replacement = f"assert ({lhs.strip()}) is not None"
                         op_name = "weaken_assert"
             else:
                 continue
@@ -226,28 +229,211 @@ def _find_calls(code, patterns):
     return found
 
 
-def _weaken_csharp(code):
+import re
+
+
+def _consume_trailing_semi(code, end):
+    j = end
+    while j < len(code) and code[j] in (" ", "\t"):
+        j += 1
+    if j < len(code) and code[j] == ";":
+        return j + 1, True
+    return end, False
+
+
+def _is_cs_literal(expr):
+    e = expr.strip()
+    if not e:
+        return False
+    if e in ("true", "false", "null", "default", "string.Empty", "Guid.Empty"):
+        return True
+    if re.match(r'^default\s*\(.*\)$', e):
+        return True
+    if re.match(r'^-?(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)[fFdDmMlLuU]*$', e):
+        return True
+    if (e.startswith('"') and e.endswith('"')) or (e.startswith('@"') and e.endswith('"')) or (
+        e.startswith('$"') and e.endswith('"')
+    ) or (e.startswith("'") and e.endswith("'")):
+        return True
+    if re.match(r'^[A-Z][A-Za-z0-9_]*\.[A-Z][A-Za-z0-9_]*$', e):
+        return True
+    return False
+
+
+_CS_VALUE_HINT_RE = re.compile(
+    r'(?:\.Count\b|\.Length\b|\.Value\b|\.ValidFrom\b|\.ValidTo\b|\.Total[A-Z]\w*\b'
+    r'|\.HasValue\b|\.Has[A-Z]\w*\b|\.Is[A-Z]\w*\b|\.CompareTo\s*\(|\.GetHashCode\s*\('
+    r'|\.IndexOf\s*\(|\.LastIndexOf\s*\(|\.Any\s*\(|\.All\s*\(|\.Contains\s*\('
+    r'|\.StartsWith\s*\(|\.EndsWith\s*\(|\.Equals\s*\(|\.Sum\s*\(|\.Min\s*\(|\.Max\s*\(|\.Average\s*\('
+    r'|\bMath\.|\bDateTime\b|\bTimeSpan\b|\bGuid\b|\bTimeOnly\b|\bDateOnly\b|\bEnum\.'
+    r'|\bsizeof\s*\(|\bParse\s*\('
+    r'|<\s*(?:int|long|double|float|decimal|bool|char|byte|short|uint|ulong|sbyte|ushort|Guid|DateTime|TimeSpan|DateOnly|TimeOnly)\s*>)'
+)
+
+
+def _is_cs_numeric_bool_or_enum_literal(expr):
+    e = expr.strip()
+    if not e:
+        return False
+    if e in ("true", "false", "default", "Guid.Empty"):
+        return True
+    if re.match(r'^-?(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)[fFdDmMlLuU]*$', e):
+        return True
+    if e.startswith("'") and e.endswith("'"):
+        return True
+    if re.match(r'^[A-Z][A-Za-z0-9_]*\.[A-Z][A-Za-z0-9_]*$', e):
+        return True
+    if re.match(r'^(?:default|new\s+(?:DateTime|TimeSpan|Guid|DateOnly|TimeOnly))\b', e):
+        return True
+    return False
+
+
+def _is_cs_value_type_expr(actual, other_arg=""):
+    if _is_cs_numeric_bool_or_enum_literal(actual) or _is_cs_numeric_bool_or_enum_literal(other_arg):
+        return True
+    if _CS_VALUE_HINT_RE.search(actual):
+        return True
+    return False
+
+
+def _unwrap_nunit_constraint(constraint):
+    c = constraint.strip()
+    for pfx in (
+        "Is.EqualTo(", "Is.Not.EqualTo(", "Is.SameAs(", "Is.GreaterThan(", "Is.LessThan(",
+        "Is.GreaterThanOrEqualTo(", "Is.LessThanOrEqualTo(", "Does.Contain(",
+    ):
+        idx = c.find(pfx)
+        if idx >= 0:
+            open_idx = idx + len(pfx) - 1
+            end = _scan_balanced(c, open_idx)
+            if end is not None:
+                return c[open_idx + 1:end - 1].strip(), pfx.rstrip("(")
+    if "Has.Count" in c:
+        return "", "Has.Count"
+    return "", ""
+
+
+def _standalone_recv_start(code, dot_idx):
+    ls = code.rfind("\n", 0, dot_idx) + 1
+    prefix = code[ls:dot_idx]
+    stripped = prefix.strip()
+    if not stripped:
+        return None
+    for bad in (";", "{", "}", "return ", "var ", "Assert.", "if (", "if(", "while ", "for ", "foreach ", "yield ", "=>"):
+        if bad in stripped:
+            return None
+    if re.search(r'(?<![=!<>])=(?![=>])', stripped):
+        return None
+    lead_ws = len(prefix) - len(prefix.lstrip())
+    return ls + lead_ws, stripped
+
+
+def _apply_nonoverlapping_replacements(code, replacements):
+    replacements.sort(key=lambda r: (r[0], -(r[1] - r[0])))
+    chosen = []
+    last_end = -1
+    for start, end, after, ed in replacements:
+        if start < last_end:
+            continue
+        chosen.append((start, end, after, ed))
+        last_end = end
+    chosen.sort(key=lambda r: r[0], reverse=True)
+    out = code
     edits = []
+    for start, end, after, ed in chosen:
+        out = out[:start] + after + out[end:]
+        edits.append(ed)
+    edits.reverse()
+    return out, edits
+
+
+_CS_FLUENT_VALUE_METHODS = {
+    "HaveCount", "BeTrue", "BeFalse", "BeGreaterThan", "BeLessThan",
+    "BeGreaterThanOrEqualTo", "BeLessThanOrEqualTo", "BeApproximately",
+}
+_CS_FLUENT_METHODS = (
+    "BeGreaterThanOrEqualTo", "BeLessThanOrEqualTo", "BeEquivalentTo", "BeApproximately",
+    "BeGreaterThan", "BeLessThan", "ContainSingle", "OnlyContain", "NotBeEmpty",
+    "HaveCount", "StartWith", "EndWith", "BeTrue", "BeFalse", "NotBe", "Equal",
+    "Contain", "Match", "Be",
+)
+_CS_SHOULDLY_METHODS = (
+    "ShouldBeEquivalentTo", "ShouldHaveSingleItem", "ShouldBeGreaterThan", "ShouldBeLessThan",
+    "ShouldBeTrue", "ShouldBeFalse", "ShouldStartWith", "ShouldEndWith", "ShouldContain",
+    "ShouldNotBe", "ShouldBe",
+)
+
+
+def _cs_rewrite_assert(code, start, end, actual, other_arg, op_name, force_value=False):
+    rep_end, has_semi = _consume_trailing_semi(code, end)
+    semi = ";" if has_semi else ""
+    if force_value or _is_cs_value_type_expr(actual, other_arg):
+        after = f"_ = {actual}{semi}"
+    else:
+        after = f"Assert.NotNull({actual}){semi}"
+    return (start, rep_end, after, {
+        "line": code[:start].count("\n") + 1,
+        "op": op_name,
+        "before": code[start:rep_end],
+        "after": after,
+    })
+
+
+def _weaken_csharp(code):
     replacements = []
-    for start, open_idx, end, pat in _find_calls(code, ["Assert.Equal(", "Assert.AreEqual(", "Assert.StrictEqual("]):
-        inner = code[open_idx + 1:end - 1]
-        args = _split_top_args(inner)
+    for start, open_idx, end, pat in _find_calls(
+        code,
+        ["Assert.Equal(", "Assert.AreEqual(", "Assert.StrictEqual(", "Assert.NotEqual(",
+         "Assert.AreNotEqual(", "Assert.Same(", "Assert.AreSame(", "CollectionAssert.AreEqual(",
+         "CollectionAssert.AreEquivalent("],
+    ):
+        args = _split_top_args(code[open_idx + 1:end - 1])
         if len(args) < 2:
             continue
-        after = f"Assert.NotNull({args[1]})"
-        replacements.append((start, end, after, {"line": code[:start].count("\n") + 1,
-                                                 "op": "cs_assert_equal_to_notnull",
-                                                 "before": code[start:end], "after": after}))
-    for start, open_idx, end, pat in _find_calls(code, ["Assert.That("]):
-        inner = code[open_idx + 1:end - 1]
-        args = _split_top_args(inner)
-        if len(args) < 2 or "Is.EqualTo" not in args[1]:
+        expected, actual = args[0], args[1]
+        replacements.append(_cs_rewrite_assert(code, start, end, actual, expected, "cs_assert_equal_weak"))
+
+    for start, open_idx, end, pat in _find_calls(
+        code, ["Assert.True(", "Assert.False(", "Assert.IsTrue(", "Assert.IsFalse("]
+    ):
+        args = _split_top_args(code[open_idx + 1:end - 1])
+        if not args:
             continue
-        after = f"Assert.NotNull({args[0]})"
-        replacements.append((start, end, after, {"line": code[:start].count("\n") + 1,
-                                                 "op": "cs_assert_that_to_notnull",
-                                                 "before": code[start:end], "after": after}))
-    should_methods = ("Be", "Equal", "BeEquivalentTo", "Contain")
+        replacements.append(_cs_rewrite_assert(code, start, end, args[0], "true", "cs_assert_bool_weak", force_value=True))
+
+    for start, open_idx, end, pat in _find_calls(
+        code,
+        ["Assert.Contains(", "Assert.Single(", "Assert.Empty(", "Assert.NotEmpty(",
+         "CollectionAssert.Contains(", "StringAssert.Contains(", "StringAssert.StartsWith(",
+         "StringAssert.EndsWith(", "StringAssert.Matches("],
+    ):
+        args = _split_top_args(code[open_idx + 1:end - 1])
+        if not args:
+            continue
+        if pat.startswith("StringAssert.") or pat.startswith("CollectionAssert."):
+            actual = args[0]
+        elif pat == "Assert.Contains(" and len(args) >= 2:
+            actual = args[1]
+        else:
+            actual = args[0]
+        replacements.append(_cs_rewrite_assert(code, start, end, actual, "", "cs_assert_coll_str_weak"))
+
+    for start, open_idx, end, pat in _find_calls(code, ["Assert.That("]):
+        args = _split_top_args(code[open_idx + 1:end - 1])
+        if len(args) < 2:
+            continue
+        other, kind = _unwrap_nunit_constraint(args[1])
+        if not kind:
+            continue
+        actual = args[0]
+        expected = other
+        if other and (
+            _is_cs_literal(actual) or actual.strip().lower().startswith("expected")
+        ) and not _is_cs_literal(other):
+            actual, expected = other, args[0]
+        force_val = kind == "Has.Count" or kind in ("Is.GreaterThan", "Is.LessThan", "Is.GreaterThanOrEqualTo", "Is.LessThanOrEqualTo")
+        replacements.append(_cs_rewrite_assert(code, start, end, actual, expected, "cs_assert_that_weak", force_value=force_val))
+
     i = 0
     while i < len(code):
         idx = code.find(".Should()", i)
@@ -257,7 +443,7 @@ def _weaken_csharp(code):
         while j < len(code) and code[j].isspace():
             j += 1
         matched = None
-        for m in should_methods:
+        for m in _CS_FLUENT_METHODS:
             if code.startswith("." + m + "(", j):
                 matched = m
                 break
@@ -269,18 +455,60 @@ def _weaken_csharp(code):
         if end is None:
             i = j
             continue
-        after = ".Should().NotBeNull()"
-        replacements.append((idx, end, after, {"line": code[:idx].count("\n") + 1,
-                                               "op": f"cs_should_{matched}_to_notnull",
-                                               "before": code[idx:end], "after": after}))
+        args = _split_top_args(code[open_idx + 1:end - 1])
+        other_arg = args[0] if args else ""
+        stmt_info = _standalone_recv_start(code, idx)
+        recv = stmt_info[1] if stmt_info else ""
+        is_val = matched in _CS_FLUENT_VALUE_METHODS or _is_cs_value_type_expr(recv, other_arg)
+        if is_val and stmt_info is not None:
+            rep_end, has_semi = _consume_trailing_semi(code, end)
+            semi = ";" if has_semi else ""
+            after = f"_ = {recv}.Should(){semi}"
+            replacements.append((stmt_info[0], rep_end, after, {
+                "line": code[:stmt_info[0]].count("\n") + 1,
+                "op": f"cs_should_{matched}_to_discard",
+                "before": code[stmt_info[0]:rep_end], "after": after,
+            }))
+        elif not is_val:
+            after = ".Should().NotBeNull()"
+            replacements.append((idx, end, after, {
+                "line": code[:idx].count("\n") + 1,
+                "op": f"cs_should_{matched}_to_notnull",
+                "before": code[idx:end], "after": after,
+            }))
         i = end
-    replacements.sort(key=lambda r: r[0], reverse=True)
-    out = code
-    for start, end, after, ed in replacements:
-        out = out[:start] + after + out[end:]
-        edits.append(ed)
-    edits.reverse()
-    return out, edits
+
+    i = 0
+    while i < len(code):
+        dot = code.find(".Should", i)
+        if dot < 0:
+            break
+        matched = None
+        for m in _CS_SHOULDLY_METHODS:
+            if code.startswith("." + m + "(", dot):
+                matched = m
+                break
+        if matched is None:
+            i = dot + 7
+            continue
+        open_idx = dot + 1 + len(matched)
+        end = _scan_balanced(code, open_idx)
+        if end is None:
+            i = dot + 7
+            continue
+        stmt_info = _standalone_recv_start(code, dot)
+        if stmt_info is not None:
+            rep_end, has_semi = _consume_trailing_semi(code, end)
+            semi = ";" if has_semi else ""
+            after = f"_ = {stmt_info[1]}{semi}"
+            replacements.append((stmt_info[0], rep_end, after, {
+                "line": code[:stmt_info[0]].count("\n") + 1,
+                "op": f"cs_shouldly_{matched}_to_discard",
+                "before": code[stmt_info[0]:rep_end], "after": after,
+            }))
+        i = end
+
+    return _apply_nonoverlapping_replacements(code, replacements)
 
 
 def _find_rust_macros(code, names):
@@ -303,6 +531,34 @@ def _find_rust_macros(code, names):
     return found
 
 
+def _is_rust_literal(expr):
+    e = expr.strip()
+    if not e:
+        return False
+    if e in ("true", "false", "None", "()", "[]", "&[]"):
+        return True
+    if re.match(r'^-?(?:0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)(?:[iu](?:8|16|32|64|128|size)|f(?:32|64))?$', e):
+        return True
+    if re.match(r'^(?:b?r#*"[\s\S]*"#*|b?"(?:\\.|[^"\\])*"|b?\'(?:\\.|[^\'\\])\')$', e):
+        return True
+    for wrap in ("Some(", "Ok(", "Err("):
+        if e.startswith(wrap) and e.endswith(")"):
+            return _is_rust_literal(e[len(wrap):-1])
+    return False
+
+
+def _pick_rust_actual(lhs, rhs):
+    lhs_lit = _is_rust_literal(lhs)
+    rhs_lit = _is_rust_literal(rhs)
+    if lhs_lit and not rhs_lit:
+        return rhs
+    if rhs_lit and not lhs_lit:
+        return lhs
+    if lhs.strip().lower().startswith("expected") and not rhs.strip().lower().startswith("expected"):
+        return rhs
+    return lhs
+
+
 def _weaken_rust(code):
     replacements = []
     for start, open_idx, end, name in _find_rust_macros(code, ["assert_eq", "assert_ne"]):
@@ -310,19 +566,16 @@ def _weaken_rust(code):
         args = _split_top_args(inner)
         if len(args) < 2:
             continue
-        lhs, rhs = args[0], args[1]
-        after = f"let _ = (&({lhs}), &({rhs})); assert!(true);"
-        replacements.append((start, end, after, {"line": code[:start].count("\n") + 1,
-                                                 "op": f"rs_{name}_to_true",
-                                                 "before": code[start:end], "after": after}))
-    replacements.sort(key=lambda r: r[0], reverse=True)
-    out = code
-    edits = []
-    for start, end, after, ed in replacements:
-        out = out[:start] + after + out[end:]
-        edits.append(ed)
-    edits.reverse()
-    return out, edits
+        actual = _pick_rust_actual(args[0], args[1])
+        rep_end, has_semi = _consume_trailing_semi(code, end)
+        after = f"let _ = {actual};" if has_semi else f"{{ let _ = {actual}; }}"
+        replacements.append((start, rep_end, after, {
+            "line": code[:start].count("\n") + 1,
+            "op": f"rs_{name}_to_let_discard",
+            "before": code[start:rep_end],
+            "after": after,
+        }))
+    return _apply_nonoverlapping_replacements(code, replacements)
 
 
 def weaken_test_code(code, language):
@@ -376,10 +629,14 @@ def generate_contrastive_twins(pool_path, out_path, reextract_bin=None, limit=0)
             y = int(row.get("y", 1 if row.get("label") == "DEFECT" else 0) or 0)
             sac = row.get("sac_counts") or row.get("stats") or {}
             a_count = int(sac.get("A", 0) or 0)
-            if y != 0 or a_count < 2:
+            s_count = int(sac.get("S", 0) or 0)
+            sut_ret_val = int((rec.get("taint_signals") or {}).get("sut_ret_value_assert_count", 0) or 0)
+            lang = row.get("language") or rec.get("language") or ""
+            lang_low = (lang or "").lower()
+            is_cs_relaxed = lang_low in ("csharp", "c#", "cs") and s_count == 0 and a_count >= 1 and sut_ret_val >= 1
+            if y != 0 or not (a_count >= 2 or is_cs_relaxed):
                 continue
             eligible_ok += 1
-            lang = row.get("language") or rec.get("language") or ""
             code = rec.get("test_code_normalized") or ""
             weakened, edits = weaken_test_code(code, lang)
             if not edits or weakened == code:

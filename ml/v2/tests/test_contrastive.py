@@ -32,7 +32,7 @@ class TestWeakenPython(unittest.TestCase):
         self.assertIn("self.assertIsNotNone(compute(a, b))", out)
         self.assertIn("assert (foo(", out)
         self.assertIn(") is not None", out)
-        self.assertIn("assert (other) is not None", out)
+        self.assertIn("assert other is not None", out)
         self.assertIn("assert ok is not None", out)
         self.assertNotIn("==", out)
         self.assertNotIn("!=", out)
@@ -52,7 +52,7 @@ class TestWeakenPython(unittest.TestCase):
         out, edits = cp.weaken_test_code(src, "python")
         ast.parse(out)
         self.assertEqual(len(edits), 2)
-        self.assertIn("assert (item) is not None", out)
+        self.assertIn("assert item is not None", out)
 
 
 class TestWeakenTS(unittest.TestCase):
@@ -76,40 +76,60 @@ class TestWeakenTS(unittest.TestCase):
 
 
 class TestWeakenCSharp(unittest.TestCase):
-    def test_xunit_nunit_fluent(self):
+    def test_xunit_nunit_fluent_shouldly_and_value_types(self):
         code = (
             "Assert.Equal(Expected(a, b), Actual(c, d));\n"
             "Assert.AreEqual(1, Compute(2, 3));\n"
+            "Assert.AreEqual(\"Repository\", doc.OperationName);\n"
+            "Assert.IsTrue(flag);\n"
+            "StringAssert.Contains(output, \"ok\");\n"
             "Assert.That(result, Is.EqualTo(42));\n"
+            "Assert.That(expectedEnergy, Is.EqualTo(Math.Round(energy, 2)));\n"
             "result.Should().Be(42);\n"
+            "items.Should().HaveCount(3);\n"
             "collection.Should().BeEquivalentTo(new[] { 1, 2 });\n"
+            "name.ShouldBe(\"alice\");\n"
             "sut.Should().NotBeNull();\n"
         )
         out, edits = cp.weaken_test_code(code, "csharp")
         self.assertIn("Assert.NotNull(Actual(c, d));", out)
-        self.assertIn("Assert.NotNull(Compute(2, 3));", out)
-        self.assertIn("Assert.NotNull(result);", out)
-        self.assertIn("result.Should().NotBeNull();", out)
+        self.assertIn("_ = Compute(2, 3);", out)
+        self.assertIn("Assert.NotNull(doc.OperationName);", out)
+        self.assertIn("_ = flag;", out)
+        self.assertIn("Assert.NotNull(output);", out)
+        self.assertIn("_ = result;", out)
+        self.assertIn("_ = Math.Round(energy, 2);", out)
+        self.assertIn("_ = result.Should();", out)
+        self.assertIn("_ = items.Should();", out)
         self.assertIn("collection.Should().NotBeNull();", out)
+        self.assertIn("_ = name;", out)
         self.assertIn("sut.Should().NotBeNull();", out)
-        self.assertEqual(len(edits), 5)
+        self.assertNotIn(";;", out)
         self.assertNotIn("Assert.Equal", out)
         self.assertNotIn("Assert.That", out)
         self.assertNotIn("BeEquivalentTo", out)
+        self.assertNotIn("ShouldBe(", out)
+        self.assertNotIn("Assert.NotNull(expectedEnergy)", out)
+        self.assertEqual(len(edits), 11)
 
 
 class TestWeakenRust(unittest.TestCase):
-    def test_nested_macros_tuples_msg_args(self):
+    def test_nested_macros_tuples_msg_args_and_match_arm(self):
         code = (
-            'assert_eq!(compute(a, (b, c)), foo!(bar(1, 2)));\n'
+            'assert_eq!(0, compute(a, (b, c)));\n'
             'assert_ne!(x, y, "msg {} {}", a, b);\n'
+            'match r { Ok(v) => assert_eq!(v, 1), Err(_) => panic!() }\n'
             'assert!(ok);\n'
         )
         out, edits = cp.weaken_test_code(code, "rust")
-        self.assertIn("let _ = (&(compute(a, (b, c))), &(foo!(bar(1, 2)))); assert!(true);", out)
-        self.assertIn("let _ = (&(x), &(y)); assert!(true);", out)
+        self.assertIn("let _ = compute(a, (b, c));", out)
+        self.assertIn("let _ = x;", out)
+        self.assertIn("Ok(v) => { let _ = v; }", out)
         self.assertIn("assert!(ok);", out)
-        self.assertEqual(len(edits), 2)
+        self.assertNotIn(";;", out)
+        self.assertNotIn("assert!(true)", out)
+        self.assertNotIn("(&(", out)
+        self.assertEqual(len(edits), 3)
         self.assertNotIn("assert_eq!", out)
         self.assertNotIn("assert_ne!", out)
 
@@ -171,6 +191,36 @@ class TestGenerateTwins(unittest.TestCase):
             self.assertTrue(t["weakening_edits"])
             self.assertEqual(summary["before_mean_ret_value"], 2.0)
             self.assertEqual(summary["after_mean_ret_value"], 2.0)
+
+    def test_relaxed_csharp_eligibility_only(self):
+        rows = [
+            {
+                "id": "cs_s0_a1", "label": "OK", "language": "csharp", "repo_id": "r1",
+                "sac_counts": {"S": 0, "A": 1},
+                "record": {"repo_id": "r1", "language": "csharp", "test_code_normalized": "Assert.Equal(\"a\", sut.Name);",
+                           "taint_signals": {"sut_ret_value_assert_count": 1}},
+            },
+            {
+                "id": "cs_s1_a1", "label": "OK", "language": "csharp", "repo_id": "r1",
+                "sac_counts": {"S": 1, "A": 1},
+                "record": {"repo_id": "r1", "language": "csharp", "test_code_normalized": "Assert.Equal(\"a\", sut.Name);",
+                           "taint_signals": {"sut_ret_value_assert_count": 1}},
+            },
+            {
+                "id": "py_s0_a1", "label": "OK", "language": "python", "repo_id": "r1",
+                "sac_counts": {"S": 0, "A": 1},
+                "record": {"repo_id": "r1", "language": "python", "test_code_normalized": "assert sut() == 1",
+                           "taint_signals": {"sut_ret_value_assert_count": 1}},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            pool = Path(d) / "pool.jsonl"
+            out = Path(d) / "twins.jsonl"
+            pool.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+            summary = cp.generate_contrastive_twins(pool, out)
+            twins = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
+            self.assertEqual(summary["twins_emitted"], 1)
+            self.assertEqual([t["parent_id"] for t in twins], ["cs_s0_a1"])
 
 
 class TestSelectTwins(unittest.TestCase):
@@ -343,6 +393,82 @@ class TestContrastivePairSampler(unittest.TestCase):
     def test_invalid_batch_size(self):
         with self.assertRaises(ValueError):
             cl.ContrastivePairSampler([], [], 0)
+
+
+class TestStratifiedTwinPairBatcherAndLossIsolation(unittest.TestCase):
+    def test_round_robin_language_balance(self):
+        train_rows = [
+            {"id": "ts1", "language": "typescript", "repo_id": "r1", "y": 0},
+            {"id": "ts2", "language": "typescript", "repo_id": "r1", "y": 0},
+            {"id": "ts3", "language": "typescript", "repo_id": "r1", "y": 0},
+            {"id": "cs1", "language": "csharp", "repo_id": "r2", "y": 0},
+        ]
+        twins = [
+            {"id": "ts1::weak_twin", "parent_id": "ts1", "language": "typescript", "repo_id": "r1", "y": 1},
+            {"id": "ts2::weak_twin", "parent_id": "ts2", "language": "typescript", "repo_id": "r1", "y": 1},
+            {"id": "ts3::weak_twin", "parent_id": "ts3", "language": "typescript", "repo_id": "r1", "y": 1},
+            {"id": "cs1::weak_twin", "parent_id": "cs1", "language": "csharp", "repo_id": "r2", "y": 1},
+        ]
+        batcher = cl.StratifiedTwinPairBatcher(train_rows, twins, seed=0, pairs_per_batch=1)
+        batcher.set_epoch(0)
+        langs = []
+        for _ in range(4):
+            s_rows, w_rows = batcher.next_pairs()
+            self.assertEqual(len(s_rows), 1)
+            self.assertEqual(w_rows[0]["parent_id"], s_rows[0]["id"])
+            langs.append(w_rows[0]["language"])
+        self.assertEqual(langs.count("csharp"), 2)
+        self.assertEqual(langs.count("typescript"), 2)
+
+    def test_train_steps_dual_loss_excludes_twins_and_extra_parents(self):
+        import numpy as np
+        import train_cross_student as tcs
+
+        class _FakeTok:
+            pad_token_id = 0
+
+        class _TinyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = nn.Embedding(16, 4)
+                self.head = nn.Linear(4, 1)
+
+            def forward(self, input_ids, attention_mask=None, token_type_ids=None):
+                return self.head(self.emb(input_ids).mean(dim=1)).squeeze(-1)
+
+        rows = [
+            {"id": f"r{i}", "language": "csharp" if i == 0 else "typescript", "repo_id": f"repo{i}",
+             "y": int(i % 2), "assert_kill_rate": 0.9 if i % 2 == 0 else 0.1, "record": {}}
+            for i in range(4)
+        ]
+        twins = [
+            {"id": "r0::weak_twin", "parent_id": "r0", "language": "csharp", "repo_id": "repo0",
+             "y": 1, "assert_kill_rate": 0.0, "record": {}},
+        ]
+        enc = [{"input_ids": np.array([1, 2, 3, 4], dtype=np.int32), "attention_mask": np.array([1, 1, 1, 1], dtype=np.int32)} for _ in rows]
+        tw_enc = [{"input_ids": np.array([1, 2, 3, 5], dtype=np.int32), "attention_mask": np.array([1, 1, 1, 1], dtype=np.int32)}]
+        seen_dual_y = []
+        orig_dual = tcs.dual_loss
+
+        def _spy(logits, y, kill_rate=None, **kw):
+            seen_dual_y.append(y.detach().tolist())
+            return orig_dual(logits, y, kill_rate, **kw)
+
+        tcs.dual_loss = _spy
+        try:
+            model = _TinyModel()
+            losses = tcs.train_steps(
+                model, _FakeTok(), rows, torch.device("cpu"), steps=2, batch=4, lr=1e-2,
+                seed=0, log_every=0, encoded=enc, fold_twins=twins, twin_encoded=tw_enc,
+                margin_weight=0.2, pairs_per_batch=1,
+            )
+        finally:
+            tcs.dual_loss = orig_dual
+        self.assertEqual(len(losses), 2)
+        # Exactly the 4 real rows (2 pos, 2 neg) per step; zero synthetic twins or extra resampled parents.
+        for ys in seen_dual_y:
+            self.assertEqual(len(ys), 4)
+            self.assertEqual(sum(ys), 2.0)
 
 
 if __name__ == "__main__":

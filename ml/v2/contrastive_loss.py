@@ -174,3 +174,67 @@ class ContrastivePairSampler:
                 "strong_rows": [rows[p[0]] for p in pairs],
                 "weak_rows": [rows[p[1]] for p in pairs],
             }
+
+
+class StratifiedTwinPairBatcher:
+    """Language-balanced auxiliary (strong_parent, weak_twin) pair queue kept outside dual_loss."""
+
+    def __init__(self, train_rows, fold_twins, seed=0, pairs_per_batch=1):
+        self.seed = int(seed)
+        self.pairs_per_batch = max(0, int(pairs_per_batch))
+        self._rows_by_id = {}
+        for r in train_rows:
+            rid = r.get("id")
+            if rid is not None and rid not in self._rows_by_id:
+                self._rows_by_id[rid] = r
+        self._by_lang = {}
+        for t in fold_twins:
+            pid = t.get("parent_id")
+            if pid not in self._rows_by_id:
+                continue
+            lang = str(t.get("language") or (t.get("record") or {}).get("language") or "unknown").lower()
+            self._by_lang.setdefault(lang, []).append(t)
+        for lang in self._by_lang:
+            self._by_lang[lang].sort(key=lambda t: (str(t.get("parent_id")), str(t.get("id"))))
+        self._langs = sorted(self._by_lang)
+        self._cursors = {lang: 0 for lang in self._langs}
+        self._lang_cursor = 0
+        self._order = {lang: list(self._by_lang[lang]) for lang in self._langs}
+        self.epoch = 0
+
+    @property
+    def total_pairs(self):
+        return sum(len(v) for v in self._by_lang.values())
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+        rng = random.Random(self.seed * 1000003 + self.epoch)
+        self._langs = sorted(self._by_lang)
+        rng.shuffle(self._langs)
+        self._lang_cursor = 0
+        self._order = {}
+        self._cursors = {}
+        for lang in self._langs:
+            items = list(self._by_lang[lang])
+            rng.shuffle(items)
+            self._order[lang] = items
+            self._cursors[lang] = 0
+
+    def next_pairs(self, k=None):
+        if k is None:
+            k = self.pairs_per_batch
+        k = int(k)
+        if k <= 0 or not self._langs:
+            return [], []
+        strong_rows = []
+        weak_rows = []
+        for _ in range(k):
+            lang = self._langs[self._lang_cursor % len(self._langs)]
+            self._lang_cursor += 1
+            items = self._order[lang]
+            idx = self._cursors[lang] % len(items)
+            self._cursors[lang] += 1
+            t = items[idx]
+            strong_rows.append(self._rows_by_id[t["parent_id"]])
+            weak_rows.append(t)
+        return strong_rows, weak_rows
