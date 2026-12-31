@@ -31,11 +31,19 @@ if str(SCRIPT_DIR) not in sys.path:
 from holdout_guard import HoldoutGuard  # noqa: E402
 from rust_schemata import (  # noqa: E402
     SchemataOutcome,
+    build_cargo_no_run_cmd,
+    build_kill_matrix,
+    build_rust_binary_test_cmd,
     build_rust_env,
+    classify_benign_rust_mutant,
     crate_package_name,
     detect_crate_root,
+    filter_mutants_by_reachability,
+    load_reached_site_ids,
     panic_in_test_span,
     run_schemata_for_test,
+    run_schemata_matrix_for_tests,
+    serialize_kill_matrix,
 )
 from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score  # noqa: E402
 
@@ -503,7 +511,7 @@ def parse_outcomes(
             if sp_start.get("line") == sp_end.get("line") and sp_start.get("column") is not None and sp_end.get("column") is not None:
                 loc_extra["col_span"] = [sp_start["column"], sp_end["column"]]
         if not is_del:
-            all_outcomes.append({
+            entry_out = {
                 "file": mfile,
                 "line": line,
                 "op": genre,
@@ -511,7 +519,11 @@ def parse_outcomes(
                 "after": repl[:500],
                 "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if kill_kind == "A" else "CRASH_KILL"),
                 **loc_extra,
-            })
+            }
+            benign_tag = classify_benign_rust_mutant(entry_out)
+            if benign_tag is not None:
+                entry_out["benign_tag"] = benign_tag
+            all_outcomes.append(entry_out)
         if is_ret:
             ret_valid += 1
             if not killed:
@@ -625,7 +637,7 @@ def parse_schemata_outcomes(
             if sp_start.get("line") == sp_end.get("line") and sp_start.get("column") is not None and sp_end.get("column") is not None:
                 loc_extra["col_span"] = [sp_start["column"], sp_end["column"]]
         if not is_del:
-            all_outcomes.append({
+            entry_out = {
                 "file": mfile,
                 "line": line,
                 "op": genre,
@@ -633,7 +645,11 @@ def parse_schemata_outcomes(
                 "after": repl[:500],
                 "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if item.kill_kind == "A" else "CRASH_KILL"),
                 **loc_extra,
-            })
+            }
+            benign_tag = classify_benign_rust_mutant(entry_out)
+            if benign_tag is not None:
+                entry_out["benign_tag"] = benign_tag
+            all_outcomes.append(entry_out)
         if is_ret:
             ret_valid += 1
             if not killed:
