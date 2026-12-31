@@ -26,6 +26,8 @@ def load_trees(ubj_path):
             "split_indices": [int(x) for x in tr["split_indices"]],
             "split_conditions": [float(x) for x in tr["split_conditions"]],
             "default_left": [int(x) for x in tr["default_left"]],
+            "base_weights": [float(x) for x in tr["base_weights"]],
+            "sum_hessian": [float(x) for x in tr["sum_hessian"]],
         })
     return base_score, trees
 
