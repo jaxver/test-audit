@@ -101,6 +101,7 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     rc_check = calibrate.random_control_check(y, oof_p, climb_rows, tol=0.015)
     if not rc_check["pass"]:
         raise AssertionError(f"random_control calibration check failed: {rc_check}")
+    rc_by_lang = calibrate.random_control_by_language(y, oof_p, climb_rows, tol=0.015)
     tail_check = calibrate.reliability_tail(y, oof_p, threshold=0.70)
     thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y, "fold": fold, "sample_weight": w_climb})
     thresholds.update({
@@ -114,6 +115,7 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "random_control_check": rc_check,
         "random_control_mean_p": rc_check["mean_p"],
         "random_control_gap": rc_check["gap"],
+        "pi_random_control_by_language": rc_by_lang,
         "tail_gt_070": tail_check,
         "sample_weighted_platt": True,
         "language_balance_weight": bool(lang_balance_weight),
@@ -164,6 +166,7 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "random_control_check": thresholds.get("random_control_check"),
         "random_control_mean_p": thresholds.get("random_control_mean_p"),
         "random_control_gap": thresholds.get("random_control_gap"),
+        "pi_random_control_by_language": thresholds.get("pi_random_control_by_language"),
         "tail_gt_070": thresholds.get("tail_gt_070"),
         "tau_block": thresholds.get("tau_block"),
         "tau_audit": thresholds.get("tau_audit"),

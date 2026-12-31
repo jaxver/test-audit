@@ -91,6 +91,24 @@ def random_control_check(y, p, rows, tol=0.015):
             "tolerance": tol, "pass": bool(abs(gap) <= tol)}
 
 
+def random_control_by_language(y, p, rows, tol=0.015):
+    y = np.asarray(y, int)
+    p = np.asarray(p, float)
+    out = {}
+    for lang in ("python", "csharp", "typescript", "rust"):
+        mask = np.array([r.get("language") == lang and r.get("slice") == "random_control" for r in rows], bool)
+        if not mask.any():
+            out[lang] = {"n": 0, "pos": 0, "mean_y": None, "mean_p": None, "gap": None,
+                         "tolerance": tol, "pass": False}
+            continue
+        mean_y = float(y[mask].mean())
+        mean_p = float(p[mask].mean())
+        gap = mean_p - mean_y
+        out[lang] = {"n": int(mask.sum()), "pos": int(y[mask].sum()), "mean_y": mean_y,
+                     "mean_p": mean_p, "gap": gap, "tolerance": tol, "pass": bool(abs(gap) <= tol)}
+    return out
+
+
 def reliability_tail(y, p, threshold=0.70, n_bins=5):
     y = np.asarray(y, int)
     p = np.asarray(p, float)

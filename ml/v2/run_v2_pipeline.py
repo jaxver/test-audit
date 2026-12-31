@@ -249,6 +249,9 @@ def write_bundle(run_dir, meta):
         "prior_shift_applied": thresholds.get("prior_shift_applied", False),
         "prior_shift_reason": thresholds.get("prior_shift_reason"),
         "random_control_check": thresholds.get("random_control_check"),
+        "random_control_mean_p": thresholds.get("random_control_mean_p"),
+        "random_control_gap": thresholds.get("random_control_gap"),
+        "pi_random_control_by_language": thresholds.get("pi_random_control_by_language"),
         "tail_gt_070": thresholds.get("tail_gt_070"),
         "tau_block": thresholds.get("tau_block"), "tau_audit": thresholds.get("tau_audit"),
         "tier": thresholds.get("tier"),
@@ -262,7 +265,7 @@ def write_bundle(run_dir, meta):
         "tau_block_n_eff": thresholds.get("tau_block_n_eff"),
         "tau_audit_weighted_precision": thresholds.get("tau_audit_weighted_precision"),
         "tau_audit_weighted_wilson_lcb": thresholds.get("tau_audit_weighted_wilson_lcb"),
-        "wilson_only": True, "fitted_on": "climb_cv OOF propensity-weighted Platt + random_control prior shift"}
+        "wilson_only": True, "fitted_on": "climb_cv OOF propensity-weighted Platt without extra prior shift"}
     (out / "calibration.json").write_text(json.dumps(calibration, indent=1))
     (run_dir / "thresholds.json").write_text(json.dumps(thresholds, indent=1))
     return thresholds, calibration

@@ -71,7 +71,7 @@ def main():
             "calibration": {k: meta.get("calibration_diagnostics", {}).get(k) for k in
                             ("pi_mined", "pi_mined_weighted", "pi_random_control",
                              "prior_shift_bayes_intercept", "prior_shift_applied",
-                             "random_control_mean_p", "random_control_gap", "tail_gt_070",
+                             "random_control_mean_p", "random_control_gap", "pi_random_control_by_language", "tail_gt_070",
                              "weighted_precision", "weighted_wilson_lcb", "n_eff",
                              "tau_block", "tau_audit", "tier", "active_threshold")},
         }
