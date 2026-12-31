@@ -2,6 +2,7 @@
 """Unit tests for ml/v3/extract_site_pool.py."""
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -671,11 +672,13 @@ class TestHarvestRealSites(unittest.TestCase):
                 } for r in rows]
 
             repos = [{"repo_id": "repo_a", "rows": [self._row("a1", "repo_a")]}]
-            summary = hrs.harvest_repos(
-                repos, "python",
-                out_path=out_path, done_file=done_file, work_root=work_root,
-                clone_fn=clone_fn, mutator_fn=mutator_fn, workers=1,
-            )
+            from unittest import mock
+            with mock.patch.object(hrs, "_resolve_py_venv", return_value=work_root / "venv"):
+                summary = hrs.harvest_repos(
+                    repos, "python",
+                    out_path=out_path, done_file=done_file, work_root=work_root,
+                    clone_fn=clone_fn, mutator_fn=mutator_fn, workers=1,
+                )
             self.assertEqual(summary["rows_emitted"], 1)
             lines = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(len(lines), 1)
@@ -686,11 +689,12 @@ class TestHarvestRealSites(unittest.TestCase):
 
             # low disk guard stops cleanly without error
             out_path2 = tmp_path / "harvested2.jsonl"
-            summary2 = hrs.harvest_repos(
-                repos, "python",
-                out_path=out_path2, done_file=tmp_path / "done2.txt", work_root=work_root,
-                min_free_gib=1e9, clone_fn=clone_fn, mutator_fn=mutator_fn, workers=1,
-            )
+            with mock.patch.object(hrs, "_resolve_py_venv", return_value=work_root / "venv"):
+                summary2 = hrs.harvest_repos(
+                    repos, "python",
+                    out_path=out_path2, done_file=tmp_path / "done2.txt", work_root=work_root,
+                    min_free_gib=1e9, clone_fn=clone_fn, mutator_fn=mutator_fn, workers=1,
+                )
             self.assertTrue(summary2["stopped_low_disk"])
             self.assertEqual(summary2["rows_emitted"], 0)
             self.assertFalse(out_path2.exists())
@@ -782,16 +786,17 @@ class TestBehavioralOutcomesAndSpanPrecision(unittest.TestCase):
 
     def test_align_col_span_and_identical_for_both_classes(self):
         code = "export function ok(x: number) {\n  if (a > 0 && b < 5) {\n    return x;\n  }\n  return 0;\n}\n"
-        span = esp.align_mut_char_span(code, [40, 45], 41, before="", after="", col_span=[6, 11])
+        span = esp.align_mut_char_span(code, [40, 45], 41, before="", after="", col_span=[7, 12])
         self.assertIsNotNone(span)
         line_base = code.index("\n", 0) + 1
         self.assertEqual(span, [line_base + 6, line_base + 11])
+        self.assertEqual(code[span[0]:span[1]], "a > 0")
         self.assertTrue(0 < span[0] < span[1] <= len(code))
         outcomes = [
             {"file": "./src/ok.ts", "line": 41, "op": "BooleanOperator", "before": "", "after": "false",
-             "verdict": "SURVIVED", "col_span": [6, 11]},
+             "verdict": "SURVIVED", "col_span": [7, 12]},
             {"file": "src/ok.ts", "line": 41, "op": "BooleanOperator", "before": "", "after": "true",
-             "verdict": "ASSERT_KILL", "col_span": [15, 20]},
+             "verdict": "ASSERT_KILL", "col_span": [16, 21]},
         ]
         rec = {"repo_id": "r", "language": "typescript", "test_id": "t", "test_selector": "tests::t",
                "sut_file_path": "src/ok.ts", "sut_line_span": [40, 45],
@@ -926,10 +931,12 @@ class TestHarvestFollowups(unittest.TestCase):
             tmp_path = Path(tmp)
             repos = [{"repo_id": "repo_a", "rows": [self._row("a1", "repo_a")]},
                      {"repo_id": "repo_b", "rows": [self._row("b1", "repo_b")]}]
-            summary = hrs.harvest_repos(
-                repos, "python", out_path=tmp_path / "o.jsonl", done_file=tmp_path / "d.txt",
-                work_root=tmp_path / "w", min_free_gib=1e9, workers=1,
-            )
+            from unittest import mock
+            with mock.patch.object(hrs, "_resolve_py_venv", return_value=tmp_path / "venv"):
+                summary = hrs.harvest_repos(
+                    repos, "python", out_path=tmp_path / "o.jsonl", done_file=tmp_path / "d.txt",
+                    work_root=tmp_path / "w", min_free_gib=1e9, workers=1,
+                )
             self.assertEqual(summary["repos_done"], 0)
             self.assertEqual(summary["skipped_low_disk"], 2)
             self.assertTrue(summary["stopped_low_disk"])
@@ -937,15 +944,172 @@ class TestHarvestFollowups(unittest.TestCase):
             def bad_clone(repo_id, dest_dir, timeout_s):
                 raise RuntimeError("clone boom")
 
-            summary2 = hrs.harvest_repos(
-                repos[:1], "python", out_path=tmp_path / "o2.jsonl", done_file=tmp_path / "d2.txt",
-                work_root=tmp_path / "w", min_free_gib=0.0, workers=1, clone_fn=bad_clone,
-            )
+            with mock.patch.object(hrs, "_resolve_py_venv", return_value=tmp_path / "venv"):
+                summary2 = hrs.harvest_repos(
+                    repos[:1], "python", out_path=tmp_path / "o2.jsonl", done_file=tmp_path / "d2.txt",
+                    work_root=tmp_path / "w", min_free_gib=0.0, workers=1, clone_fn=bad_clone,
+                )
             self.assertEqual(summary2["repos_done"], 1)
             self.assertEqual(summary2["rows_emitted"], 0)
             self.assertTrue(summary2["errors"])
             self.assertEqual((tmp_path / "d2.txt").read_text(encoding="utf-8").strip(), "repo_a")
             self.assertEqual(list((tmp_path / "w").iterdir()), [])
+
+
+class TestFinalBlockerFixes(unittest.TestCase):
+    def test_py_venv_ready_helper(self):
+        import py_mutator
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp)
+            self.assertFalse(py_mutator.venv_is_ready(venv, None, False))
+            (venv / "bin").mkdir()
+            (venv / "bin" / "python").write_text("", encoding="utf-8")
+            self.assertTrue(py_mutator.venv_is_ready(venv, venv, False))
+            self.assertFalse(py_mutator.venv_is_ready(venv, None, False))
+            (venv / ".ready").write_text("ok\n", encoding="utf-8")
+            self.assertTrue(py_mutator.venv_is_ready(venv, None, False))
+            self.assertTrue(py_mutator.venv_is_ready(venv, None, True))
+
+    def test_resolve_py_venv_writes_ready_marker(self):
+        import harvest_real_sites as hrs
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            venv = work_root / "py_harvest_venv"
+            (venv / "bin").mkdir(parents=True)
+            py = venv / "bin" / "python"
+            py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            py.chmod(0o755)
+            got = hrs._resolve_py_venv(work_root, None)
+            self.assertEqual(got, venv)
+            self.assertTrue((venv / ".ready").is_file())
+            # explicit py_venv does not require .ready
+            other = work_root / "other_venv"
+            (other / "bin").mkdir(parents=True)
+            opy = other / "bin" / "python"
+            opy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            opy.chmod(0o755)
+            self.assertEqual(hrs._resolve_py_venv(work_root, str(other)), other)
+
+    def test_harvest_repos_resolves_py_venv_once_across_workers(self):
+        from unittest import mock
+
+        import harvest_real_sites as hrs
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            calls = {"n": 0}
+
+            def fake_resolve(work_root, py_venv):
+                calls["n"] += 1
+                return tmp_path / "venv"
+
+            def fake_clone(repo_id, dest_dir, timeout_s):
+                repo_dir = Path(dest_dir) / "repo"
+                repo_dir.mkdir(parents=True, exist_ok=True)
+                return repo_dir
+
+            def fake_mut(repo_id, rows, repo_dir, wr, timeout_s):
+                return []
+
+            repos = [
+                {"repo_id": "repo_a", "rows": [{"id": "a1", "record": {"test_selector": "t::a1"}}]},
+                {"repo_id": "repo_b", "rows": [{"id": "b1", "record": {"test_selector": "t::b1"}}]},
+            ]
+            with mock.patch.object(hrs, "_resolve_py_venv", side_effect=fake_resolve):
+                summary = hrs.harvest_repos(
+                    repos, "python", out_path=tmp_path / "o.jsonl", work_root=tmp_path / "w",
+                    workers=2, clone_fn=fake_clone, mutator_fn=fake_mut,
+                )
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(summary["repos_done"], 2)
+
+    def test_ensure_node_deps_pm_and_failures(self):
+        from unittest import mock
+
+        import harvest_real_sites as hrs
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "package.json").write_text(json.dumps({"devDependencies": {"vitest": "^1"}}), encoding="utf-8")
+            # non-vitest repo fails before any install call
+            bad = Path(tmp) / "bad"
+            bad.mkdir()
+            (bad / "package.json").write_text(json.dumps({"devDependencies": {}}), encoding="utf-8")
+            with mock.patch.object(hrs.subprocess, "run") as run:
+                with self.assertRaises(RuntimeError):
+                    hrs._ensure_node_deps(bad, timeout_s=10)
+                run.assert_not_called()
+
+            # pnpm repo: install failure aborts without add
+            (repo / "pnpm-lock.yaml").write_text("", encoding="utf-8")
+            cmds: list[list[str]] = []
+
+            def fail_install(cmd, **kwargs):
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+            with mock.patch.object(hrs.subprocess, "run", side_effect=fail_install):
+                with self.assertRaises(RuntimeError):
+                    hrs._ensure_node_deps(repo, timeout_s=10)
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0][:2], ["pnpm", "install"])
+
+            # pnpm repo: uses pnpm add for stryker and requires node_modules/vitest
+            cmds.clear()
+
+            def ok_install(cmd, **kwargs):
+                cmds.append(list(cmd))
+                nm = repo / "node_modules"
+                if "add" in cmd:
+                    for pkg in ("@stryker-mutator/core", "@stryker-mutator/vitest-runner", "vitest"):
+                        (nm / pkg).mkdir(parents=True, exist_ok=True)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(hrs.subprocess, "run", side_effect=ok_install):
+                hrs._ensure_node_deps(repo, timeout_s=10)
+            self.assertEqual(cmds[0][:2], ["pnpm", "install"])
+            self.assertEqual(cmds[1][:2], ["pnpm", "add"])
+            self.assertEqual(cmds[1][0], "pnpm")
+            self.assertTrue((repo / "node_modules" / "vitest").is_dir())
+
+    def test_deadline_caps_subprocess_and_checks_expiry(self):
+        from unittest import mock
+
+        import harvest_real_sites as hrs
+        past = __import__("time").monotonic() - 5
+        hrs._DEADLINE_TLS.deadline = past
+        try:
+            with self.assertRaises(TimeoutError):
+                hrs._check_deadline(past)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                hrs._capped_subprocess_run(["echo", "hi"], timeout=10)
+        finally:
+            hrs._DEADLINE_TLS.deadline = None
+        self.assertEqual(hrs._remaining_timeout(None, 30), 30)
+        with self.assertRaises(TimeoutError):
+            hrs._remaining_timeout(past, 30)
+        future = __import__("time").monotonic() + 100
+        horizon = __import__("time").monotonic() + 5
+        hrs._DEADLINE_TLS.deadline = horizon
+        calls: list[dict] = []
+
+        def fake_orig(*args, **kwargs):
+            calls.append(kwargs)
+            return "ok"
+
+        try:
+            with mock.patch.object(hrs, "_ORIG_SUBPROCESS_RUN", side_effect=fake_orig):
+                hrs._capped_subprocess_run(["echo"], timeout=100)
+                hrs._capped_subprocess_run(["echo"])
+        finally:
+            hrs._DEADLINE_TLS.deadline = None
+        self.assertLessEqual(calls[0]["timeout"], 5)
+        self.assertGreater(calls[0]["timeout"], 0)
+        self.assertLessEqual(calls[1]["timeout"], 5)
+        self.assertGreater(future, past)
+        # expired deadline skips upstream work before launching anything
+        with self.assertRaises(TimeoutError):
+            hrs._run_upstream("python", "r", [{"record": {"test_selector": "t"}}], Path("."),
+                              work_root=Path("."), timeout_s=10, deadline=past)
 
 
 if __name__ == "__main__":
