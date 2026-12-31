@@ -967,11 +967,15 @@ fn subtree_has_assert_or_fail(language: &str, node: tree_sitter::Node<'_>, src: 
         return true;
     }
     let t = ntext(node, src);
+    let compact = compact_ws(&t);
     if t.contains("pytest.fail")
         || t.contains("self.fail")
         || t.contains("Assert.Fail")
         || t.contains("panic!")
         || t.contains("unreachable!")
+        || t.contains("todo!")
+        || t.contains("unimplemented!")
+        || compact.contains("assert!(false")
         || t.contains("throw new")
     {
         return true;
@@ -983,6 +987,166 @@ fn subtree_has_assert_or_fail(language: &str, node: tree_sitter::Node<'_>, src: 
         }
     }
     false
+}
+
+fn parse_int_literal(node: tree_sitter::Node<'_>, src: &str) -> Option<i128> {
+    let raw = ntext(node, src).replace('_', "");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<i128>().ok()
+}
+
+fn is_nonempty_literal_loop(language: &str, loop_node: tree_sitter::Node<'_>, src: &str) -> bool {
+    match language {
+        "rust" if loop_node.kind() == "for_expression" => {
+            let Some(mut val) = loop_node.child_by_field_name("value") else {
+                return false;
+            };
+            loop {
+                match val.kind() {
+                    "reference_expression" | "parenthesized_expression" => {
+                        if let Some(inner) = val.child_by_field_name("value").or_else(|| val.named_child(0)) {
+                            val = inner;
+                            continue;
+                        }
+                        return false;
+                    }
+                    "call_expression" => {
+                        let Some(func) = val.child_by_field_name("function") else {
+                            break;
+                        };
+                        if func.kind() == "field_expression" {
+                            let method = func.child_by_field_name("field").map(|f| ntext(f, src)).unwrap_or_default();
+                            if matches!(method.as_str(), "iter" | "into_iter") {
+                                if let Some(recv) = func.child_by_field_name("value") {
+                                    val = recv;
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            match val.kind() {
+                "array_expression" => val.named_child_count() >= 1,
+                "macro_invocation" => {
+                    let is_vec = val
+                        .child_by_field_name("macro")
+                        .map(|m| ntext(m, src) == "vec")
+                        .unwrap_or(false);
+                    if !is_vec {
+                        return false;
+                    }
+                    let mut cur = val.walk();
+                    let ok = val
+                        .children(&mut cur)
+                        .find(|c| c.kind() == "token_tree")
+                        .is_some_and(|tt| ntext(tt, src).trim().len() > 2);
+                    ok
+                }
+                "range_expression" => {
+                    let txt = ntext(val, src);
+                    let inclusive = txt.contains("..=");
+                    let (Some(a), Some(b)) = (val.named_child(0), val.named_child(1)) else {
+                        return false;
+                    };
+                    let (Some(start), Some(end)) = (parse_int_literal(a, src), parse_int_literal(b, src)) else {
+                        return false;
+                    };
+                    if inclusive { start <= end } else { start < end }
+                }
+                _ => false,
+            }
+        }
+        "python" if loop_node.kind() == "for_statement" => {
+            let Some(right) = loop_node.child_by_field_name("right") else {
+                return false;
+            };
+            match right.kind() {
+                "list" | "tuple" | "set" => right.named_child_count() >= 1,
+                "call" => {
+                    let is_range = right
+                        .child_by_field_name("function")
+                        .map(|f| ntext(f, src) == "range")
+                        .unwrap_or(false);
+                    if !is_range {
+                        return false;
+                    }
+                    let Some(args) = right.child_by_field_name("arguments") else {
+                        return false;
+                    };
+                    let nargs = args.named_child_count();
+                    if nargs == 1 {
+                        args.named_child(0)
+                            .and_then(|n| parse_int_literal(n, src))
+                            .is_some_and(|end| end > 0)
+                    } else if nargs == 2 {
+                        match (
+                            args.named_child(0).and_then(|n| parse_int_literal(n, src)),
+                            args.named_child(1).and_then(|n| parse_int_literal(n, src)),
+                        ) {
+                            (Some(start), Some(end)) => start < end,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        "typescript" if loop_node.kind() == "for_in_statement" => {
+            let Some(right) = loop_node.child_by_field_name("right") else {
+                return false;
+            };
+            right.kind() == "array" && right.named_child_count() >= 1
+        }
+        "csharp" if loop_node.kind() == "foreach_statement" => {
+            let Some(right) = loop_node.child_by_field_name("right") else {
+                return false;
+            };
+            match right.kind() {
+                "array_creation_expression" | "implicit_array_creation_expression" => {
+                    let mut cur = right.walk();
+                    let ok = right
+                        .children(&mut cur)
+                        .find(|c| c.kind() == "initializer_expression")
+                        .is_some_and(|init| init.named_child_count() >= 1);
+                    ok
+                }
+                "collection_expression" => right.named_child_count() >= 1,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn rust_if_branch_exhaustive(node: tree_sitter::Node<'_>, src: &str) -> bool {
+    if node.kind() == "if_expression" {
+        if let (Some(c), Some(al)) = (
+            node.child_by_field_name("consequence"),
+            node.child_by_field_name("alternative"),
+        ) {
+            return subtree_has_assert_or_fail("rust", c, src)
+                && rust_if_branch_exhaustive(al, src);
+        }
+        return false;
+    }
+    if node.kind() == "else_clause" {
+        if let Some(child) = node.named_child(0) {
+            if child.kind() == "if_expression" {
+                return rust_if_branch_exhaustive(child, src);
+            }
+            return subtree_has_assert_or_fail("rust", child, src);
+        }
+        return false;
+    }
+    subtree_has_assert_or_fail("rust", node, src)
 }
 
 fn is_guarded_assertion(
@@ -1000,8 +1164,13 @@ fn is_guarded_assertion(
         let kind = a.kind();
         if is_guarded_kind(language, kind) {
             let mut exempt = false;
+            if is_nonempty_literal_loop(language, a, src) {
+                exempt = true;
+            }
             if matches!(kind, "if_statement" | "if_expression") {
-                if let (Some(c), Some(al)) = (
+                if language == "rust" {
+                    exempt = rust_if_branch_exhaustive(a, src);
+                } else if let (Some(c), Some(al)) = (
                     a.child_by_field_name("consequence"),
                     a.child_by_field_name("alternative"),
                 ) {
@@ -1016,16 +1185,32 @@ fn is_guarded_assertion(
                 let mut p = a.parent();
                 while let Some(m) = p {
                     if m.kind() == "match_expression" {
-                        let t = ntext(m, src);
-                        if t.contains("panic!") || t.contains("unreachable!") {
-                            exempt = true;
+                        let block = m.child_by_field_name("body").or_else(|| {
+                            let mut c = m.walk();
+                            let found = m.children(&mut c).find(|ch| ch.kind() == "match_block");
+                            found
+                        });
+                        if let Some(mb) = block {
+                            let mut c = mb.walk();
+                            let arms: Vec<_> = mb
+                                .named_children(&mut c)
+                                .filter(|ch| ch.kind() == "match_arm")
+                                .collect();
+                            if arms.len() >= 2
+                                && arms.iter().all(|arm| {
+                                    let arm_val = arm.child_by_field_name("value").unwrap_or(*arm);
+                                    subtree_has_assert_or_fail(language, arm_val, src)
+                                })
+                            {
+                                exempt = true;
+                            }
                         }
                         break;
                     }
                     p = m.parent();
                 }
             }
-            if code_has_fail_guard {
+            if language != "rust" && code_has_fail_guard {
                 exempt = true;
             }
             if !exempt {
@@ -1151,6 +1336,54 @@ fn is_broad_csharp_throws(node: tree_sitter::Node<'_>, src: &str) -> bool {
     false
 }
 
+fn rust_assert_has_logical_or(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+            let mut j = i;
+            while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            if j > 0 {
+                let prev = bytes[j - 1];
+                if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b')' | b']') {
+                    let mut start = j;
+                    while start > 0 && is_ident_char(bytes[start - 1]) {
+                        start -= 1;
+                    }
+                    let word = &t[start..j];
+                    if word != "move" {
+                        return true;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_boolean_implication_assertion(language: &str, node: tree_sitter::Node<'_>, src: &str) -> bool {
     if !is_phantom_assert_node(language, node, src) {
         return false;
@@ -1160,7 +1393,7 @@ fn is_boolean_implication_assertion(language: &str, node: tree_sitter::Node<'_>,
         "python" => node.kind() == "assert_statement" && t.contains(" or "),
         "csharp" => t.starts_with("Assert.True(") && t.contains("||"),
         "typescript" => t.starts_with("expect(") && t.contains("||") && t.contains(".toBe(true)"),
-        "rust" => t.starts_with("assert!(") && t.contains("||"),
+        "rust" => t.starts_with("assert!(") && rust_assert_has_logical_or(&t),
         _ => false,
     }
 }
@@ -1345,22 +1578,48 @@ fn count_top_level_args(args: &str) -> usize {
     count
 }
 
-fn delegated_helper_call_args(stmt: &str) -> Vec<String> {
+fn is_delegated_helper_name(name: &str) -> bool {
+    if matches!(
+        name,
+        "expect" | "assert" | "expectTypeOf" | "assertType" | "assert_eq" | "assert_ne" | "assert_matches"
+    ) || name.starts_with("assert_called")
+    {
+        return false;
+    }
+    if name.starts_with("Assert")
+        || name.starts_with("Verify")
+        || name.starts_with("Check")
+        || name.starts_with("Expect")
+        || name.starts_with("Ensure")
+        || name.starts_with("assert_")
+        || name.starts_with("check_")
+        || name.starts_with("verify_")
+        || name.starts_with("expect_")
+        || name.starts_with("ensure_")
+    {
+        return true;
+    }
+    for pfx in ["assert", "expect", "verify", "check", "ensure"] {
+        if let Some(rest) = name.strip_prefix(pfx) {
+            if rest.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn delegated_helper_call_args(stmt: &str, sut_names: &HashSet<String>) -> Vec<String> {
+    let sut_short_names: HashSet<&str> = sut_names
+        .iter()
+        .map(|n| n.rsplit('.').next().unwrap_or(n).rsplit("::").next().unwrap_or(n))
+        .collect();
     let mut out = Vec::new();
     let bytes = stmt.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'(' {
             if let Some((start, name)) = find_ident_before_paren(stmt, i) {
-                let prefix_ok = name.starts_with("Assert")
-                    || name.starts_with("Verify")
-                    || name.starts_with("Check")
-                    || name.starts_with("Expect")
-                    || name.starts_with("Ensure")
-                    || name.starts_with("assert_")
-                    || name.starts_with("check_")
-                    || name.starts_with("verify_")
-                    || name.starts_with("expect_");
                 let receiver = {
                     if start > 0 && bytes[start - 1] == b'.' {
                         let mut r = start - 1;
@@ -1377,8 +1636,8 @@ fn delegated_helper_call_args(stmt: &str) -> Vec<String> {
                     Some("Assert") | Some("StringAssert") | Some("CollectionAssert") | Some("expect") | Some("pytest")
                 );
                 let is_mock_verify = name == "Verify" && receiver.is_some();
-                let is_mock_assert_called = name.starts_with("assert_called");
-                if prefix_ok && !framework_receiver && !is_mock_verify && !is_mock_assert_called {
+                let is_sut_call = sut_names.contains(name) || sut_short_names.contains(name);
+                if is_delegated_helper_name(name) && !framework_receiver && !is_mock_verify && !is_sut_call {
                     out.push(extract_balanced_args(stmt, i));
                 }
             }
@@ -1583,16 +1842,18 @@ pub(super) fn compute_taint_signals(
         }
         read_mock_verify_count += count_read_mock_verifies(language, stmt);
         let mut delegated_matched = false;
-        for args in delegated_helper_call_args(stmt) {
-            let tainted = expr_calls_sut(&args, &sut_names).is_some()
-                || extract_identifiers(&args)
-                    .iter()
-                    .any(|id| env.get(id).is_some_and(|f| (f & TAINT_SUT_RET) != 0));
-            if tainted || count_top_level_args(&args) >= 2 {
-                delegated_helper_assert_count += 1;
-                delegated_matched = true;
-                if tainted {
-                    sut_ret_value_assert_count += 1;
+        if !is_assertion_stmt(language, stmt) && split_assignment(stmt).is_none() {
+            for args in delegated_helper_call_args(stmt, &sut_names) {
+                let tainted = expr_calls_sut(&args, &sut_names).is_some()
+                    || extract_identifiers(&args)
+                        .iter()
+                        .any(|id| env.get(id).is_some_and(|f| (f & TAINT_SUT_RET) != 0));
+                if tainted || count_top_level_args(&args) >= 2 {
+                    delegated_helper_assert_count += 1;
+                    delegated_matched = true;
+                    if tainted {
+                        sut_ret_value_assert_count += 1;
+                    }
                 }
             }
         }
