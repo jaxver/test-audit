@@ -1111,5 +1111,40 @@ class TestKeepRealE1RegimeMetrics(unittest.TestCase):
             self.assertEqual(set(metrics["cross_regime"]), {"mixed", "all_kill", "all_survive"})
 
 
+class TestBlendedSiteRankerBundle(unittest.TestCase):
+    def test_frozen_bundle_schema_blend_and_unseen_op_fallback(self):
+        bundle_path = Path(__file__).resolve().parents[3] / "models" / "v3_site_ranker_bundle.json"
+        self.assertTrue(bundle_path.is_file(), f"missing frozen bundle: {bundle_path}")
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        self.assertEqual(bundle["schema_version"], 3)
+        self.assertEqual(bundle["kind"], "site_gbdt_native")
+        self.assertEqual(bundle["blend_gbdt_weight"], 0.25)
+        self.assertEqual(bundle["blend_op_weight"], 0.75)
+        self.assertIn("op_survival_priors", bundle)
+        self.assertIn("global_op_prior", bundle)
+        self.assertEqual(len(bundle["feature_names"]), 53)
+
+        rec = {
+            "language": "python",
+            "resolved_sut": [{"code": "def f(x):\n    if x >= 10:\n        return x\n    return 0\n"}],
+            "sut_line_span": [1, 4],
+            "test_code_normalized": "def test_f():\n    assert f(10) == 10\n",
+            "taint_signals": {},
+        }
+        cands = [
+            {"op": "boolean-flip", "line": 2, "before": "and", "after": "or"},
+            {"op": "return-constant", "line": 3, "before": "x", "after": "None"},
+            {"op": "completely-unseen-op", "line": 4, "before": "0", "after": "1"},
+        ]
+        blended = g.rank_candidate_sites_gbdt(bundle, rec, cands)
+        self.assertEqual(len(blended), 3)
+        no_prior_bundle = {k: v for k, v in bundle.items() if k != "op_survival_priors"}
+        raw_probs = g.rank_candidate_sites_gbdt(no_prior_bundle, rec, cands)
+        for p_b, p_r, cand in zip(blended, raw_probs, cands):
+            prior = bundle["op_survival_priors"].get(cand["op"], bundle["global_op_prior"])
+            expected = 0.25 * p_r + 0.75 * prior
+            self.assertAlmostEqual(p_b, expected, places=12)
+
+
 if __name__ == "__main__":
     unittest.main()

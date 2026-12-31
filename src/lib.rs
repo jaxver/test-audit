@@ -8,6 +8,7 @@ pub mod dump;
 pub mod model;
 pub mod verify;
 pub mod native_xgb;
+pub mod site_ranker;
 pub mod referee;
 pub mod rollup;
 pub mod verify_cache;

@@ -1119,24 +1119,52 @@ def _candidate_site(cand: Any, rec: dict[str, Any]) -> dict[str, Any]:
     return site
 
 
+def _lookup_op_prior(bundle: dict[str, Any], op: Any) -> float | None:
+    priors = bundle.get("op_survival_priors")
+    if not isinstance(priors, dict):
+        return None
+    fallback = float(bundle.get("global_op_prior", 0.5))
+    key = str(op or "")
+    if key in priors:
+        return float(priors[key])
+    low = key.lower()
+    if low in priors:
+        return float(priors[low])
+    for pk, pv in priors.items():
+        if str(pk).lower() == low:
+            return float(pv)
+    return fallback
+
+
 def rank_candidate_sites_gbdt(
     bundle: dict[str, Any], rec: dict[str, Any], candidates: list[Any]
 ) -> list[float]:
-    """Return survival probabilities aligned with candidates (sigmoid of mean margin)."""
+    """Return blended survival scores aligned with candidates (0.25*GBDT + 0.75*op_prior when priors present)."""
     if not candidates:
         return []
     rec = rec or {}
     sut_code = _sut_code_of(rec)
     names = list(bundle.get("feature_names") or SITE_GBDT_FEATURE_NAMES)
     rows = []
+    ops: list[str] = []
     for cand in candidates:
         site = _candidate_site(cand, rec)
+        ops.append(str(site.get("op") or ""))
         feats = extract_site_features(site, rec, sut_code)
         rows.append([feats.get(name, 0.0) for name in names])
     X = np.asarray(rows, dtype=np.float32)
     margins = score_compact_bundle(bundle, X)
     clipped = np.clip(np.asarray(margins, dtype=np.float64), -50.0, 50.0)
     probs = 1.0 / (1.0 + np.exp(-clipped))
+    if isinstance(bundle.get("op_survival_priors"), dict):
+        w_gbdt = float(bundle.get("blend_gbdt_weight", 0.25))
+        w_op = float(bundle.get("blend_op_weight", 0.75))
+        out: list[float] = []
+        for p, op in zip(probs, ops):
+            prior = _lookup_op_prior(bundle, op)
+            assert prior is not None
+            out.append(float(w_gbdt * float(p) + w_op * prior))
+        return out
     return [float(p) for p in probs]
 
 
@@ -2047,12 +2075,136 @@ def train(args: argparse.Namespace) -> int:
     return 0
 
 
+def fit_full_site_ranker_bundle(
+    site_pool_path: str | Path,
+    pool_path: str | Path,
+    out_path: str | Path,
+    *,
+    blend_gbdt_weight: float = 0.25,
+    blend_op_weight: float = 0.75,
+    op_prior_smoothing: float = 5.0,
+    max_depth: int = 4,
+    n_estimators: int = 250,
+    learning_rate: float = 0.05,
+    seed: int = 0,
+    canary_frac: float = 0.2,
+) -> dict[str, Any]:
+    """Fit full-pool rank:pairwise GBDT + empirical-Bayes op_survival_priors bundle."""
+    import xgboost as xgb
+
+    hillclimb.block_holdout(site_pool_path)
+    rows = hillclimb.load_pool(pool_path)
+    by_id = {str(r["id"]): r for r in rows}
+    climb_mask, canary_mask = hillclimb.partition(
+        rows, canary_frac=canary_frac, seed=seed
+    )
+    climb_repos = {rows[i]["repo_id"] for i in range(len(rows)) if bool(climb_mask[i])}
+    canary_repos = {rows[i]["repo_id"] for i in range(len(rows)) if bool(canary_mask[i])}
+    assert not (climb_repos & canary_repos), "repo leak between climb_cv and canary_dev"
+
+    site_rows = _load_jsonl(site_pool_path)
+    site_repos = {str(s.get("repo_id") or "") for s in site_rows}
+    assert not (site_repos & canary_repos), "site pool leaks canary repos"
+    assert site_repos <= climb_repos, "site pool repos outside climb_cv"
+
+    dataset: list[dict[str, Any]] = []
+    op_total: Counter[str] = Counter()
+    op_pos: Counter[str] = Counter()
+    distinct_rows: set[str] = set()
+    for site in site_rows:
+        verdict = str(site.get("verdict") or "").strip().upper()
+        if verdict not in ("SURVIVED", "KILLED"):
+            continue
+        row_id = str(site.get("row_id") or "")
+        pool_row = by_id.get(row_id)
+        if pool_row is None:
+            continue
+        rec = pool_row.get("record") or {}
+        language = str(site.get("language") or pool_row.get("language") or rec.get("language") or "")
+        sut_code = _sut_code_of(rec)
+        feats = extract_site_features(site, rec, sut_code)
+        x = np.asarray([feats[name] for name in SITE_GBDT_FEATURE_NAMES], dtype=np.float32)
+        op = str(site.get("op") or "")
+        y = 1 if verdict == "SURVIVED" else 0
+        op_total[op] += 1
+        op_pos[op] += y
+        distinct_rows.add(row_id)
+        dataset.append({"row_id": row_id, "language": language, "op": op, "y": y, "x": x})
+    assert dataset, "no site rows available for full bundle fit"
+
+    lang_counts = Counter(r["language"] for r in dataset)
+    raw_lw = {lang: 1.0 / math.sqrt(max(1, c)) for lang, c in lang_counts.items()}
+    mean_raw = float(np.mean([raw_lw[r["language"]] for r in dataset]))
+    lang_weight = {lang: (v / mean_raw if mean_raw > 0 else v) for lang, v in raw_lw.items()}
+
+    order = sorted(range(len(dataset)), key=lambda i: dataset[i]["row_id"])
+    X_sorted = np.asarray([dataset[i]["x"] for i in order], dtype=np.float32)
+    y_sorted = np.asarray([dataset[i]["y"] for i in order], dtype=np.float64)
+    w_sorted = np.asarray([lang_weight[dataset[i]["language"]] for i in order], dtype=np.float64)
+    rids = [dataset[i]["row_id"] for i in order]
+    group_sizes: list[int] = []
+    group_weights: list[float] = []
+    i = 0
+    while i < len(rids):
+        j = i + 1
+        while j < len(rids) and rids[j] == rids[i]:
+            j += 1
+        group_sizes.append(j - i)
+        group_weights.append(float(np.mean(w_sorted[i:j])))
+        i = j
+
+    dtr = xgb.DMatrix(X_sorted, label=y_sorted, nthread=1)
+    dtr.set_group(group_sizes)
+    dtr.set_weight(np.asarray(group_weights, dtype=np.float32))
+    params = {
+        "objective": "rank:pairwise",
+        "max_depth": int(max_depth),
+        "eta": float(learning_rate),
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "min_child_weight": 5,
+        "seed": int(seed),
+        "nthread": 1,
+        "verbosity": 0,
+    }
+    bst = xgb.train(params, dtr, num_boost_round=int(n_estimators))
+    bundle = export_compact_bundle(
+        [bst],
+        feature_names=SITE_GBDT_FEATURE_NAMES,
+        objective="rank:pairwise",
+    )
+    total_count = sum(op_total.values())
+    total_pos = sum(op_pos.values())
+    global_prior = float(total_pos / max(1, total_count))
+    smoothing = float(op_prior_smoothing)
+    priors = {
+        op: round(float((op_pos[op] + smoothing * global_prior) / (op_total[op] + smoothing)), 8)
+        for op in sorted(op_total)
+    }
+    bundle["op_survival_priors"] = priors
+    bundle["global_op_prior"] = round(global_prior, 8)
+    bundle["op_prior_smoothing"] = smoothing
+    bundle["blend_gbdt_weight"] = float(blend_gbdt_weight)
+    bundle["blend_op_weight"] = float(blend_op_weight)
+    bundle["trained_on_sites"] = int(len(dataset))
+    bundle["trained_on_rows"] = int(len(distinct_rows))
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(bundle, separators=(",", ":")) + "\n", encoding="utf-8")
+    return bundle
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=("train",), default="train")
     ap.add_argument("--site-pool", required=True)
     ap.add_argument("--pool", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--fit-full-bundle", default=None, help="Export full-pool blended Stage-3 JSON bundle")
+    ap.add_argument("--blend-gbdt-weight", type=float, default=0.25)
+    ap.add_argument("--blend-op-weight", type=float, default=0.75)
+    ap.add_argument("--op-prior-smoothing", type=float, default=5.0)
     ap.add_argument(
         "--objective", choices=("binary", "rank_pairwise", "both"), default="both"
     )
@@ -2071,6 +2223,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.fit_full_bundle:
+        bundle = fit_full_site_ranker_bundle(
+            args.site_pool,
+            args.pool,
+            args.fit_full_bundle,
+            blend_gbdt_weight=args.blend_gbdt_weight,
+            blend_op_weight=args.blend_op_weight,
+            op_prior_smoothing=args.op_prior_smoothing,
+            max_depth=min(int(args.max_depth), 4) if args.max_depth == 5 else int(args.max_depth),
+            n_estimators=int(args.n_estimators),
+            learning_rate=float(args.learning_rate),
+            seed=int(args.seed),
+            canary_frac=float(args.canary_frac),
+        )
+        size_kb = Path(args.fit_full_bundle).stat().st_size / 1024.0
+        print(
+            f"wrote {args.fit_full_bundle} ({size_kb:.1f} KiB) "
+            f"sites={bundle['trained_on_sites']} rows={bundle['trained_on_rows']} "
+            f"ops={len(bundle['op_survival_priors'])} global={bundle['global_op_prior']:.4f}",
+            flush=True,
+        )
+        return 0
+    if not args.out:
+        raise SystemExit("--out is required unless --fit-full-bundle is set")
     return train(args)
 
 

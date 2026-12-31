@@ -13,7 +13,7 @@ pub use taint::TaintSignals;
 use crate::discover::discover_all_files;
 use crate::rules::ToolError;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use tree_sitter::Node;
@@ -294,7 +294,7 @@ pub(super) fn observer_queries(
         .iter()
         .flat_map(|e| [e.symbol.clone(), short(&e.symbol)])
         .collect();
-    let mut receivers: HashSet<String> = HashSet::new();
+    let mut receivers: BTreeSet<String> = BTreeSet::new();
     for entry in resolved_sut {
         let act = short(&entry.symbol);
         if act.is_empty() { continue; }
@@ -305,7 +305,7 @@ pub(super) fn observer_queries(
     }
     if receivers.is_empty() { return Vec::new(); }
     let is_assertive_line = |line: &str| assert_line_markers.iter().any(|m| line.contains(m));
-    let mut non_assert_actions: HashSet<(String, String)> = HashSet::new();
+    let mut non_assert_actions: BTreeSet<(String, String)> = BTreeSet::new();
     for line in test_code.lines() {
         if is_assertive_line(line) { continue; }
         for r in &receivers {
@@ -317,7 +317,7 @@ pub(super) fn observer_queries(
             }
         }
     }
-    let action_receivers: HashSet<String> = non_assert_actions.iter().map(|(r, _)| r.clone()).collect();
+    let action_receivers: BTreeSet<String> = non_assert_actions.iter().map(|(r, _)| r.clone()).collect();
     if action_receivers.is_empty() { return Vec::new(); }
     const SKIP: &[&str] = &["toBe","toEqual","toStrictEqual","toContain","toMatch","toBeTruthy","toBeFalsy","toBeDefined","toBeUndefined","toBeNull","toThrow","toHaveBeenCalled","toHaveBeenCalledWith","Should","ShouldBe","ShouldNotBe","ShouldContain","ShouldThrow","ShouldNotThrow","is_none","is_some","is_ok","is_err","unwrap","expect","unwrap_err","expect_err","clone","to_string","toString","GetHashCode","Equals"];
     let mut priority: Vec<String> = Vec::new();

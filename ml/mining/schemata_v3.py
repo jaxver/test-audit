@@ -840,6 +840,38 @@ def score_test_kill_affinity(
     return float(score) if math.isfinite(score) else 0.0
 
 
+def score_sites_with_bundle(
+    bundle_or_path: Mapping[str, Any] | str | os.PathLike[str],
+    rec: Mapping[str, Any],
+    sites: Sequence[MutantSite],
+) -> dict[str, float]:
+    """Score MutantSite entries using a frozen site_gbdt_native JSON bundle."""
+    if not sites:
+        return {}
+    if isinstance(bundle_or_path, Mapping):
+        bundle = dict(bundle_or_path)
+    else:
+        import json as _json
+
+        bundle = _json.loads(Path(bundle_or_path).read_text(encoding="utf-8"))
+    repo_root = str(Path(__file__).resolve().parent.parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from ml.v3.site_gbdt import rank_candidate_sites_gbdt
+
+    cands = [
+        {
+            "op": site.op,
+            "line": site.line,
+            "before": site.before or "",
+            "after": site.after or "",
+        }
+        for site in sites
+    ]
+    probs = rank_candidate_sites_gbdt(bundle, dict(rec or {}), cands)
+    return {site.site_id: float(p) for site, p in zip(sites, probs)}
+
+
 def schedule_dual_axis_probes(
     sites: Sequence[MutantSite],
     reach_map: Mapping[str, Sequence[str]],
@@ -848,6 +880,7 @@ def schedule_dual_axis_probes(
     probe_fn: Callable[[str, MutantSite], str] | None = None,
     stop_on_first_assert_kill: bool = True,
     mode: str | None = None,
+    site_bundle: Mapping[str, Any] | str | os.PathLike[str] | None = None,
 ) -> tuple[FaultMatrix, dict[str, Any]]:
     """Schedule probes outer by survival (XMT tie-break), inner by SAPIENT affinity."""
     if not callable(probe_fn):
@@ -862,7 +895,13 @@ def schedule_dual_axis_probes(
         "full_attribution": None,
     }[mode]
     matrix = FaultMatrix(sites)
-    scores = site_survival_scores or {}
+    if site_survival_scores is None and site_bundle is not None and test_records:
+        first_rec = next(iter(test_records.values()), {})
+        scores: Mapping[str, float] = score_sites_with_bundle(
+            site_bundle, first_rec, list(matrix.sites.values())
+        )
+    else:
+        scores = site_survival_scores or {}
 
     if isinstance(reach_map, Mapping):
         for raw_reach in reach_map.values():

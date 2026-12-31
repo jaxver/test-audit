@@ -89,6 +89,17 @@ def ta_ret(
     return expr_val if active_slot != site_id else const_val
 
 
+def ta_neg(
+    site_id: Any,
+    value: Any,
+    infected_set: set[Any],
+    active_slot: Any = -1,
+) -> Any:
+    """Evaluate a condition once, mark infected (bool(v) != not bool(v)), invert when active."""
+    infected_set.add(site_id)
+    return (not bool(value)) if active_slot == site_id else value
+
+
 def _digest_value(val: Any, depth: int, seen: set[int]) -> str:
     if depth > 8:
         raise ValueError("depth")
@@ -320,6 +331,7 @@ def _inject_globals(active_slot: Any, infected: set[Any], reached: set[Any]) -> 
         "_ripr_operator": operator,
         "_ta_cmp": ta_cmp,
         "_ta_ret": ta_ret,
+        "_ta_neg": ta_neg,
         "_ripr_bool_and": bool_and,
         "_ripr_bool_or": bool_or,
     }
@@ -449,6 +461,25 @@ def _instrument_for_site(
             ],
         )
         target.value = _mark_reached(site_id, replacement)
+    elif op == "negate-condition":
+        targets = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.If, ast.While, ast.IfExp)):
+                if want_line is None or getattr(node, "lineno", None) == want_line:
+                    targets.append(node)
+        if not targets:
+            return None, None, None
+        target = targets[0]
+        replacement = _call_name(
+            "_ta_neg",
+            [
+                ast.Constant(value=site_id),
+                target.test,
+                ast.Name(id="_ripr_infected", ctx=ast.Load()),
+                ast.Name(id="_ripr_active", ctx=ast.Load()),
+            ],
+        )
+        target.test = _mark_reached(site_id, replacement)
     else:
         return None, None, None
 

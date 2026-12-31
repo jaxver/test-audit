@@ -619,5 +619,118 @@ class OutsideMethodCSharpTests(unittest.TestCase):
         self.assertEqual(span_entries, [])
 
 
+class NegateConditionRiprTests(unittest.TestCase):
+    def test_clamp_upper_and_controlled_nine_cases(self):
+        cases = [
+            (
+                "discount_calc",
+                "def apply_discount(price, pct):\n    if price >= 100:\n        return price - pct\n    return price\n",
+                {"line": 2, "op": "relational-flip", "before": ">=", "after": ">"},
+                lambda mod: mod.apply_discount(100, 15),
+                "unrevealed_oracle",
+            ),
+            (
+                "tax_amount",
+                "def total_with_tax(amount, rate):\n    return amount + amount * rate\n",
+                {"line": 2, "op": "return-constant", "before": "amount + amount * rate", "after": "None"},
+                lambda mod: mod.total_with_tax(50, 0.1),
+                "unrevealed_oracle",
+            ),
+            (
+                "clamp_upper",
+                "def clamp(x, hi):\n    if x > hi:\n        return hi\n    return x\n",
+                {"line": 2, "op": "negate-condition", "before": "x > hi", "after": "not (x > hi)"},
+                lambda mod: mod.clamp(10, 5),
+                "unrevealed_oracle",
+            ),
+            (
+                "boundary_non_infected",
+                "def tier(score):\n    if score >= 90:\n        return 'A'\n    return 'B'\n",
+                {"line": 2, "op": "relational-flip", "before": ">=", "after": ">"},
+                lambda mod: mod.tier(50),
+                "non_infected",
+            ),
+            (
+                "bool_non_infected",
+                "def gate(a, b):\n    if a and b:\n        return 1\n    return 0\n",
+                {"line": 2, "op": "boolean-flip", "before": "and", "after": "or"},
+                lambda mod: mod.gate(True, True),
+                "non_infected",
+            ),
+            (
+                "neg_non_infected",
+                "def sign(x):\n    if x >= 0:\n        return 'pos'\n    return 'neg'\n",
+                {"line": 2, "op": "relational-flip", "before": ">=", "after": ">"},
+                lambda mod: mod.sign(10),
+                "non_infected",
+            ),
+            (
+                "dead_local_flag",
+                "def compute(x):\n    flag = x >= 0\n    return x * 2\n",
+                {"line": 2, "op": "relational-flip", "before": ">=", "after": ">"},
+                lambda mod: mod.compute(0),
+                "non_propagated",
+            ),
+            (
+                "max_clamped_branch",
+                "def bounded(x):\n    y = 10\n    if x >= 10:\n        y = x\n    return y\n",
+                {"line": 3, "op": "relational-flip", "before": ">=", "after": ">"},
+                lambda mod: mod.bounded(10),
+                "non_propagated",
+            ),
+            (
+                "overwritten_temp",
+                "def normalize(a):\n    tmp = a >= 5\n    tmp = True\n    return 1 if tmp else 0\n",
+                {"line": 2, "op": "relational-flip", "before": ">=", "after": ">"},
+                lambda mod: mod.normalize(5),
+                "non_propagated",
+            ),
+        ]
+        for name, src, site, factory, expected in cases:
+            with self.subTest(case=name):
+                res = rs.probe_python_ripr(src, factory, site)
+                self.assertEqual(res["ripr_stage"], expected, msg=f"{name}: {res}")
+
+    def test_elif_ifexp_and_short_circuit_safety(self):
+        elif_src = (
+            "def f(x):\n"
+            "    if x < 0:\n"
+            "        return -1\n"
+            "    elif x == 0:\n"
+            "        return 0\n"
+            "    return 1\n"
+        )
+        res_elif = rs.probe_python_ripr(
+            elif_src,
+            lambda mod: mod.f(0),
+            {"line": 4, "op": "negate-condition"},
+        )
+        self.assertEqual(res_elif["ripr_stage"], "unrevealed_oracle")
+        self.assertTrue(res_elif["infected"])
+
+        ifexp_src = "def pick(x):\n    return 10 if x > 0 else 20\n"
+        res_ifexp = rs.probe_python_ripr(
+            ifexp_src,
+            lambda mod: mod.pick(5),
+            {"line": 2, "op": "negate-condition"},
+        )
+        self.assertEqual(res_ifexp["ripr_stage"], "unrevealed_oracle")
+        self.assertTrue(res_ifexp["infected"])
+
+        sc_src = (
+            "def safe_val(x):\n"
+            "    if x is not None and x.val > 0:\n"
+            "        return 1\n"
+            "    return 0\n"
+        )
+        res_sc = rs.probe_python_ripr(
+            sc_src,
+            lambda mod: mod.safe_val(None),
+            {"line": 2, "op": "negate-condition"},
+        )
+        self.assertEqual(res_sc["ripr_stage"], "unrevealed_oracle")
+        self.assertTrue(res_sc["infected"])
+
+
 if __name__ == "__main__":
     unittest.main()

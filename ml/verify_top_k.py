@@ -114,7 +114,7 @@ def order_mutants_with_site_model(
     site_scorer: Any = None,
     lang: str = "python",
 ) -> tuple[list[Any], str]:
-    """Order candidates with an optional site_head scorer, else fall back to XMT."""
+    """Order candidates with an optional site_head / site_gbdt_native scorer, else fall back to XMT."""
     if site_scorer is not None:
         try:
             try:
@@ -128,10 +128,22 @@ def order_mutants_with_site_model(
                     key=lambda i: (scores[i], -_xmt_tier(cands[i])),
                     reverse=True,
                 )
-                return [cands[i] for i in order], "site_head"
+                source = str(getattr(site_scorer, "order_source", "site_head") or "site_head")
+                return [cands[i] for i in order], source
         except Exception:
             pass
     return order_mutants_xmt(cands, lang=lang), "xmt_heuristic"
+
+
+def _default_site_bundle_path() -> str | None:
+    env_override = os.environ.get("TEST_AUDIT_SITE_BUNDLE")
+    if env_override is not None:
+        val = env_override.strip()
+        if val.lower() in ("", "none", "off", "0", "false"):
+            return None
+        return val if Path(val).is_file() else None
+    candidate = Path(__file__).resolve().parent.parent / "models" / "v3_site_ranker_bundle.json"
+    return str(candidate) if candidate.is_file() else None
 
 
 def _load_site_scorer(path: str | None) -> Any:
@@ -148,6 +160,17 @@ def _load_site_scorer(path: str | None) -> Any:
             import torch  # type: ignore
 
             data = torch.load(str(p), map_location="cpu", weights_only=False)
+        if isinstance(data, dict) and data.get("kind") == "site_gbdt_native":
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from ml.v3.site_gbdt import rank_candidate_sites_gbdt
+
+            def gbdt_scorer(cands: list[Any], rec: dict[str, Any]) -> list[float]:
+                return rank_candidate_sites_gbdt(data, rec, cands)
+
+            gbdt_scorer.order_source = "site_gbdt_native"  # type: ignore[attr-defined]
+            return gbdt_scorer
         if isinstance(data, dict) and isinstance(data.get("scores"), dict):
             data = data["scores"]
         if not isinstance(data, dict):
@@ -806,7 +829,8 @@ def main() -> int:
     ap.add_argument("--matrix-mode", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--base-ref", default=None, help="Optional git base ref for downstream differential context")
     args = ap.parse_args()
-    site_scorer = _load_site_scorer(args.site_model)
+    site_model_path = args.site_model if args.site_model else _default_site_bundle_path()
+    site_scorer = _load_site_scorer(site_model_path)
 
     t0 = time.monotonic()
     root = Path(args.root).resolve()
