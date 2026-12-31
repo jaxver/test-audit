@@ -68,20 +68,51 @@ fn extract_identifiers(expr: &str) -> Vec<String> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
+    let in_format_macro = expr.contains("format!(");
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' || b == b'\'' {
             let q = b;
             i += 1;
+            let s_start = i;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
                     i += 2;
                     continue;
                 }
                 if bytes[i] == q {
-                    i += 1;
                     break;
                 }
+                i += 1;
+            }
+            if in_format_macro && q == b'"' && i <= bytes.len() {
+                // Capture `{ident}` / `{ident:...}` placeholders inside format! strings
+                let lit = &expr[s_start..i];
+                let lb = lit.as_bytes();
+                let mut j = 0usize;
+                while j < lb.len() {
+                    if lb[j] == b'{' {
+                        if j + 1 < lb.len() && lb[j + 1] == b'{' {
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        if j < lb.len() && (lb[j].is_ascii_alphabetic() || lb[j] == b'_') {
+                            let id_s = j;
+                            j += 1;
+                            while j < lb.len() && is_ident_char(lb[j]) {
+                                j += 1;
+                            }
+                            if j < lb.len() && matches!(lb[j], b'}' | b':') {
+                                out.push(lit[id_s..j].to_string());
+                            }
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            if i < bytes.len() {
                 i += 1;
             }
             continue;
@@ -253,7 +284,8 @@ fn join_logical_statements(src: &str) -> Vec<String> {
     let mut stmts = Vec::new();
     let mut buf = String::new();
     let mut depth = 0i32;
-    for line in src.lines() {
+    let raw_lines: Vec<&str> = src.lines().collect();
+    for (idx, line) in raw_lines.iter().enumerate() {
         let t = line.trim();
         if t.is_empty() {
             continue;
@@ -295,7 +327,15 @@ fn join_logical_statements(src: &str) -> Vec<String> {
             }
             prev = b;
         }
-        if depth <= 0 {
+        // Keep buffering multi-line `x =\n  sut().chain();` assignments and fluent `.method()` chains
+        let next_starts_dot = raw_lines[idx + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .map(|l| l.starts_with('.'))
+            .unwrap_or(false);
+        let ends_eq = t.ends_with('=') && !t.ends_with("==") && !t.ends_with("!=") && !t.ends_with("<=") && !t.ends_with(">=");
+        if depth <= 0 && !ends_eq && !next_starts_dot {
             depth = 0;
             push_logical_stmt(&mut stmts, &buf);
             buf.clear();
@@ -431,6 +471,8 @@ fn is_mock_verify_stmt(s: &str) -> bool {
 }
 
 fn is_smoke_assertion(s: &str) -> bool {
+    let matches_wildcard = s.contains("matches!(")
+        && (s.contains("Ok(_)") || s.contains("Err(_)") || s.contains("Some(_)") || s.contains("{ .. }"));
     [
         "is not None",
         "is None",
@@ -438,7 +480,10 @@ fn is_smoke_assertion(s: &str) -> bool {
         ".is_ok()",
         ".is_some()",
         ".is_none()",
-        ".is_err()",
+        ".len() > 0",
+        "!is_empty()",
+        "!.is_empty()",
+        ".is::<",
         ".not.toThrow(",
         ".toThrow(",
         ".toBeDefined(",
@@ -449,6 +494,14 @@ fn is_smoke_assertion(s: &str) -> bool {
         ".resolves.toBeUndefined(",
         "Assert.NotNull(",
         "Assert.Null(",
+        "Assert.IsNull(",
+        "Assert.IsNotNull(",
+        "Is.Null",
+        ".NotBeNull(",
+        ".BeOfType<",
+        ".NotThrow(",
+        ".NotThrowAsync(",
+        ".HaveCountGreaterThan(0)",
         "!= null",
         "== null",
         "!= None",
@@ -459,6 +512,7 @@ fn is_smoke_assertion(s: &str) -> bool {
     ]
     .iter()
     .any(|m| s.contains(m))
+        || matches_wildcard
         || (s.contains("len(") && s.contains(">= 0"))
 }
 
@@ -490,7 +544,18 @@ fn is_assertion_stmt(language: &str, s: &str) -> bool {
                 || s.contains("debug_assert")
                 || s.contains(".assert_hits(")
         }
-        "csharp" => s.contains("Assert.") || s.contains(".Should(") || s.contains(".ShouldBe(") || s.contains(".Verify("),
+        "csharp" => {
+            s.contains("Assert.")
+                || s.contains("StringAssert.")
+                || s.contains("CollectionAssert.")
+                || s.contains(".Should(")
+                || s.contains(".ShouldBe")
+                || s.contains(".ShouldNotBe")
+                || s.contains(".ShouldThrow")
+                || s.contains(".ShouldNotThrow")
+                || s.contains(".ShouldContain")
+                || s.contains(".Verify(")
+        }
         _ => s.starts_with("assert ") || s.contains("expect(") || s.contains("Assert."),
     }
 }
@@ -716,7 +781,18 @@ pub(super) fn compute_taint_signals(
     sut_file_path: Option<&str>,
     static_signals: &StaticSignals,
 ) -> TaintSignals {
-    let (sut_names, _full_names) = sut_symbol_names(resolved_sut, resolved_sut_callees);
+    let (mut sut_names, _full_names) = sut_symbol_names(resolved_sut, resolved_sut_callees);
+    // Pre-seed inlined helper functions whose body calls a resolved SUT symbol
+    for h in inlined_helpers {
+        if let Some(pos) = h.find("fn ") {
+            let after = &h[pos + 3..];
+            let name_end = after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(after.len());
+            let hname = &after[..name_end];
+            if hname.len() >= 2 && expr_calls_sut(h, &sut_names).is_some() {
+                sut_names.insert(hname.to_string());
+            }
+        }
+    }
     let sut_file_stem = sut_file_path
         .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
         .filter(|s| s.len() >= 3 && !matches!(*s, "__init__" | "mod" | "index" | "lib" | "main"))

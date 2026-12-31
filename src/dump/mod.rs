@@ -760,4 +760,62 @@ mod tests {
         assert_eq!(rs_r.taint_signals.mock_passthrough_assert_count, 1, "{:?}", rs_r.taint_signals);
         let _ = fs::remove_dir_all(&rs_root);
     }
+
+    #[test]
+    fn v2_1_csharp_assertions_nonprod_filter_mock_domain_and_multiline() {
+        let cs_root = temp_repo("v21-cs-fixes");
+        write_file(
+            &cs_root,
+            "App/Calc.cs",
+            "namespace App;\npublic class Calc {\n    public int Add(int x) => x + 1;\n    public string Format(int x) => x.ToString();\n}\n",
+        );
+        write_file(
+            &cs_root,
+            "App.Tests/MockClock.cs",
+            "namespace App.Tests;\npublic class MockClock { public int Now() => 1; }\n",
+        );
+        write_file(
+            &cs_root,
+            "App.Tests/CalcTests.cs",
+            "using Xunit;\nusing App;\nnamespace App.Tests;\npublic class CalcTests {\n    [Fact]\n    public void MultilineFluentAndDomainMock() {\n        var clock = new MockClock();\n        var calc = new Calc();\n        var val =\n            calc.Add(clock.Now());\n        val.Should().Be(2);\n    }\n    [Fact]\n    public void NUnitAndShouldly() {\n        var calc = new Calc();\n        var s = calc.Format(3);\n        Assert.AreEqual(\"3\", s);\n        s.ShouldBe(\"3\");\n        StringAssert.Contains(\"3\", s);\n    }\n    [Fact]\n    public void SmokeFluentAndNull() {\n        var calc = new Calc();\n        var s = calc.Format(3);\n        s.Should().NotBeNull();\n        Assert.IsNull(s);\n    }\n}\n",
+        );
+        let recs = build_records(&cs_root, "cs-v21").unwrap();
+        let ml = recs.iter().find(|r| r.test_id == "CalcTests::MultilineFluentAndDomainMock").expect("ml");
+        assert_eq!(ml.static_signals.mock_setups, 0, "MockClock domain class must not count as mock: {:?}", ml.static_signals);
+        assert!(ml.static_signals.assertions >= 1, "FluentAssertions .Should() must count: {:?}", ml.static_signals);
+        assert!(ml.resolved_sut.iter().all(|s| !s.path.contains(".Tests/")), "Tests/ fake leaked: {:?}", ml.resolved_sut);
+        assert!(ml.taint_signals.sut_ret_value_assert_count >= 1, "multiline assign lost SUT taint: {:?}", ml.taint_signals);
+
+        let nu = recs.iter().find(|r| r.test_id == "CalcTests::NUnitAndShouldly").expect("nu");
+        assert_eq!(nu.static_signals.assertions, 3, "NUnit + Shouldly + StringAssert: {:?}", nu.static_signals);
+        assert!(nu.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", nu.taint_signals);
+
+        let sm = recs.iter().find(|r| r.test_id == "CalcTests::SmokeFluentAndNull").expect("sm");
+        assert!(sm.taint_signals.sut_ret_smoke_assert_count >= 2, "{:?}", sm.taint_signals);
+        let _ = fs::remove_dir_all(&cs_root);
+    }
+
+    #[test]
+    fn v2_1_rust_multiline_format_helper_smoke_and_unwrap() {
+        let rs_root = temp_repo("v21-rs-fixes");
+        write_file(
+            &rs_root,
+            "src/lib.rs",
+            "pub fn parse_item(s: &str) -> Result<Vec<i32>, &'static str> {\n    if s.is_empty() { Err(\"empty\") } else { Ok(vec![1]) }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn run_parse(s: &str) -> Vec<i32> { parse_item(s).unwrap() }\n    #[test]\n    fn multiline_and_is_err_not_smoke() {\n        let err =\n            parse_item(\"\").unwrap_err();\n        assert!(parse_item(\"\").is_err());\n        assert_eq!(err, \"empty\");\n    }\n    #[test]\n    fn format_and_helper_taint() {\n        let _direct = parse_item(\"a\");\n        let out = run_parse(\"ok\");\n        let view = format!(\"{out:?}\");\n        assert!(view.contains(\"1\"));\n    }\n    #[test]\n    fn matches_wildcard_and_len_gt_zero_smoke() {\n        let out = parse_item(\"ok\");\n        assert!(matches!(out, Ok(_)));\n        assert!(out.unwrap().len() > 0);\n    }\n    #[test]\n    fn unwrap_only_zero_assertions() {\n        let _ = parse_item(\"ok\").unwrap();\n    }\n}\n",
+        );
+        let recs = build_records(&rs_root, "rs-v21").unwrap();
+        let ml = recs.iter().find(|r| r.test_id == "tests::multiline_and_is_err_not_smoke").expect("ml");
+        assert!(ml.taint_signals.sut_ret_value_assert_count >= 1, "multiline + is_err: {:?}", ml.taint_signals);
+        assert_eq!(ml.taint_signals.sut_ret_smoke_assert_count, 0, "is_err must not be smoke: {:?}", ml.taint_signals);
+
+        let fh = recs.iter().find(|r| r.test_id == "tests::format_and_helper_taint").expect("fh");
+        assert!(fh.taint_signals.sut_ret_value_assert_count >= 1, "format!/helper taint: {:?}", fh.taint_signals);
+
+        let sw = recs.iter().find(|r| r.test_id == "tests::matches_wildcard_and_len_gt_zero_smoke").expect("sw");
+        assert!(sw.taint_signals.sut_ret_smoke_assert_count >= 2, "matches!/len>0 smoke: {:?}", sw.taint_signals);
+
+        let uo = recs.iter().find(|r| r.test_id == "tests::unwrap_only_zero_assertions").expect("uo");
+        assert_eq!(uo.static_signals.assertions, 0, ".unwrap() must not inflate assertions: {:?}", uo.static_signals);
+        let _ = fs::remove_dir_all(&rs_root);
+    }
 }
