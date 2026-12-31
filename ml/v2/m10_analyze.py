@@ -15,6 +15,16 @@ import m8_lang_balance as mb
 
 def load_oof(pool_path, oof_path, canary_frac=0.2, seed=0):
     rows = hillclimb.load_pool(pool_path)
+    raw = [json.loads(line) for line in open(pool_path) if line.strip()]
+    if len(raw) == len(rows):
+        for row, source in zip(rows, raw):
+            sac = dict(source.get("sac_counts") or {})
+            stats = source.get("stats") or {}
+            for key in ("S", "A", "C", "vb_valid", "ret_valid", "del_assert_kills", "assert_kill_rate"):
+                if key not in sac and key in stats:
+                    sac[key] = stats[key]
+            row["sac_counts"] = sac
+            row["stats"] = stats
     climb, _ = hillclimb.partition(rows, canary_frac=canary_frac, seed=seed)
     climb_rows = [r for r, m in zip(rows, climb) if m]
     oof = json.load(open(oof_path))

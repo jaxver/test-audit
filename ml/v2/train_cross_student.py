@@ -234,6 +234,22 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
     return losses
 
 
+def load_pool_enriched(path):
+    rows = hillclimb.load_pool(path)
+    raw = [json.loads(line) for line in open(path) if line.strip()]
+    if len(raw) != len(rows):
+        raise SystemExit(f"pool row mismatch raw={len(raw)} loaded={len(rows)}")
+    for row, source in zip(rows, raw):
+        sac = dict(source.get("sac_counts") or {})
+        stats = source.get("stats") or {}
+        for key in ("S", "A", "C", "vb_valid", "ret_valid", "del_assert_kills", "assert_kill_rate"):
+            if key not in sac and key in stats:
+                sac[key] = stats[key]
+        row["sac_counts"] = sac
+        row["stats"] = stats
+    return rows
+
+
 def load_skipped(path, exclude_repos=()):
     if "holdout" in str(path).lower():
         raise SystemExit(f"refusing holdout path: {path}")
@@ -371,7 +387,7 @@ def run_training(args):
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device={device} backbone={args.backbone} pool={args.pool}", flush=True)
-    rows = hillclimb.load_pool(args.pool)
+    rows = load_pool_enriched(args.pool)
     climb, canary = hillclimb.partition(rows, canary_frac=args.canary_frac, seed=args.seed)
     climb_idx = np.where(climb)[0]
     canary_idx = np.where(canary)[0]
