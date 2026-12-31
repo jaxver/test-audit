@@ -26,6 +26,7 @@ SITE_KEYS = (
     "row_id", "repo_id", "language", "test_id", "sut_file", "sut_span",
     "mut_line", "mut_rel_line", "mut_char_span", "op", "before", "after",
     "verdict", "provenance", "sut_s_count", "sut_a_count", "sut_c_count",
+    "scrub_tag",
 )
 
 EQUIV_BUCKETS = (
@@ -36,6 +37,16 @@ EQUIV_BUCKETS = (
     "early_guard_negative_test",
     "boundary_zero_equiv",
     "likely_true_behavioral",
+)
+
+SCRUB_TAGS = ("EQUIVALENT_OR_BENIGN", "OUT_OF_SCOPE_FOCUSED_TEST", "TRUE_UNCHECKED_DEFECT")
+SCRUB_EQUIV_BUCKETS = {
+    "capacity_hint", "logging_telemetry", "idempotent_clamp",
+    "formatting_whitespace", "boundary_zero_equiv",
+}
+_NEG_TEST_RE = re.compile(
+    r"raises|ShouldThrow|toThrow|should_panic|returns_none|invalid|garbage|empty",
+    re.IGNORECASE,
 )
 
 LANG_ALIASES = {"cs": "csharp", "c#": "csharp", "ts": "typescript", "py": "python", "rs": "rust"}
@@ -254,13 +265,9 @@ def _strip_comments(code: str, language: str) -> list[str]:
     return out
 
 
-def extract_inferred_kill_sites(
-    sut_code: str,
-    language: str,
-    max_sites: int = 1,
-) -> list[dict[str, Any]]:
-    """Deterministically extract candidate behavioral kill sites from clean S==0 SUT code."""
-    if not isinstance(sut_code, str) or not sut_code or int(max_sites or 0) <= 0:
+def _enumerate_kill_candidates(sut_code: str, language: str) -> list[dict[str, Any]]:
+    """Enumerate deterministic non-comment mutation candidate sites, prioritized."""
+    if not isinstance(sut_code, str) or not sut_code:
         return []
     lang = _norm_lang(language)
     cmp_re = _CMP_RE.get(lang, _CMP_RE["typescript"])
@@ -357,9 +364,20 @@ def extract_inferred_kill_sites(
             add(4, start, end, i, "string_empty", tok, after)
 
     candidates.sort(key=lambda c: (c[0], c[1]))
+    return [site for _, _, site in candidates]
+
+
+def extract_inferred_kill_sites(
+    sut_code: str,
+    language: str,
+    max_sites: int = 1,
+) -> list[dict[str, Any]]:
+    """Deterministically extract candidate behavioral kill sites from clean SUT code."""
+    if not isinstance(sut_code, str) or not sut_code or int(max_sites or 0) <= 0:
+        return []
     selected: list[dict[str, Any]] = []
     taken: list[tuple[int, int]] = []
-    for _, _, site in candidates:
+    for site in _enumerate_kill_candidates(sut_code, language):
         if len(selected) >= max_sites:
             break
         s, e = site["mut_char_span"]
@@ -457,6 +475,108 @@ def classify_equivalence_bucket(site: dict[str, Any], sut_code: str | None = Non
     return "likely_true_behavioral"
 
 
+def _norm_code_text(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().rstrip(";").strip()
+
+
+def _diff_leaves_code_identical(site: dict[str, Any], sut_code: str | None = None) -> bool:
+    """True when the mutation text normalizes to the same code (incl. empty before diffs)."""
+    before = str(site.get("before") or "")
+    after = str(site.get("after") or "")
+    if _norm_code_text(before) == _norm_code_text(after):
+        return True
+    if not isinstance(sut_code, str) or not sut_code:
+        return False
+    lines = sut_code.splitlines()
+    rel = site.get("mut_rel_line")
+    if rel is None and site.get("mut_line") is not None and site.get("sut_span"):
+        try:
+            rel = int(site["mut_line"]) - int(site["sut_span"][0])
+        except (TypeError, ValueError, IndexError):
+            rel = None
+    if isinstance(rel, int) and 0 <= rel < len(lines):
+        window = "\n".join(lines[max(0, rel - 1):min(len(lines), rel + 2)])
+    else:
+        window = sut_code
+    n_window = _norm_code_text(window)
+    n_before, n_after = _norm_code_text(before), _norm_code_text(after)
+    if not n_before and n_after:
+        return n_after in n_window
+    if n_before and not n_after:
+        return n_before not in n_window
+    if n_before and n_after:
+        return n_before not in n_window and n_after in n_window
+    return False
+
+
+def _test_text_of(row: dict[str, Any] | None, rec: dict[str, Any] | None, site: dict[str, Any] | None = None) -> str:
+    parts: list[str] = []
+    for src in (site or {}, rec or {}, row or {}):
+        for key in ("test_id", "test_selector", "test_name", "test_code", "test_code_normalized", "test_source"):
+            val = src.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+    rec = rec or {}
+    helpers = rec.get("inlined_helpers")
+    if isinstance(helpers, list):
+        parts.extend(str(h) for h in helpers if isinstance(h, str))
+    return "\n".join(parts)
+
+
+def _early_guard_return_lines(sut_code: str | None, language: str | None) -> list[int]:
+    if not isinstance(sut_code, str) or not sut_code:
+        return []
+    clean = _strip_comments(sut_code, _norm_lang(language or ""))
+    out: list[int] = []
+    prev_nonempty: list[str] = []
+    for i, line in enumerate(clean):
+        s = line.strip()
+        if not s:
+            continue
+        if re.search(r"\breturn\b", s):
+            context = " ".join(prev_nonempty[-2:] + [s])
+            if re.search(r"\bif\b", context) or re.search(r"\bif\b", s):
+                out.append(i)
+        prev_nonempty.append(s)
+    return out
+
+
+def classify_scrub_tag(
+    site: dict[str, Any],
+    sut_code: str | None = None,
+    row: dict[str, Any] | None = None,
+) -> str:
+    """Deterministic 3-way scrub tag for a site record."""
+    if str(site.get("verdict") or "").upper() != "SURVIVED":
+        return "NA_KILLED"
+    bucket = classify_equivalence_bucket(site, sut_code)
+    if bucket in SCRUB_EQUIV_BUCKETS or _diff_leaves_code_identical(site, sut_code):
+        return "EQUIVALENT_OR_BENIGN"
+    if bucket == "early_guard_negative_test":
+        return "OUT_OF_SCOPE_FOCUSED_TEST"
+    rec = (row or {}).get("record") if isinstance((row or {}).get("record"), dict) else {}
+    test_text = _test_text_of(row, rec, site)
+    rel = site.get("mut_rel_line")
+    lang = _norm_lang(site.get("language") or rec.get("language") or (row or {}).get("language") or "")
+    guards = _early_guard_return_lines(sut_code, lang)
+    try:
+        mut_rel = int(rel) if rel is not None else None
+    except (TypeError, ValueError):
+        mut_rel = None
+    post_guard = mut_rel is not None and any(mut_rel > g for g in guards)
+    try:
+        s_is_one = int(site.get("sut_s_count")) == 1
+    except (TypeError, ValueError):
+        s_is_one = False
+    early_guard_flip = s_is_one and str(site.get("op") or "") == "return_replace" and mut_rel in guards
+    if _NEG_TEST_RE.search(test_text):
+        if post_guard or early_guard_flip:
+            return "OUT_OF_SCOPE_FOCUSED_TEST"
+    if early_guard_flip:
+        return "OUT_OF_SCOPE_FOCUSED_TEST"
+    return "TRUE_UNCHECKED_DEFECT"
+
+
 # ---------------------------------------------------------------------------
 # pool loading + site pool builder
 # ---------------------------------------------------------------------------
@@ -479,7 +599,7 @@ def load_pool_with_stats(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
     for row, src in zip(rows, raw):
         sac = dict(src.get("sac_counts") or {})
         stats = src.get("stats") or {}
-        for key in ("S", "A", "C", "vb_valid", "ret_valid", "del_assert_kills", "assert_kill_rate"):
+        for key in ("S", "A", "C", "vb_valid", "ret_valid", "ret_survived", "del_assert_kills", "assert_kill_rate"):
             if key not in sac and key in stats:
                 sac[key] = stats[key]
         row["sac_counts"] = sac
@@ -495,10 +615,10 @@ def _sac_counts(row: dict[str, Any]) -> dict[str, int]:
     sac = dict(row.get("sac_counts") or {})
     rec = row.get("record") if isinstance(row.get("record"), dict) else {}
     stats = row.get("stats") or rec.get("stats") or {}
-    for key in ("S", "A", "C", "vb_valid", "ret_valid"):
+    for key in ("S", "A", "C", "vb_valid", "ret_valid", "ret_survived"):
         if key not in sac and key in stats:
             sac[key] = stats[key]
-    return {key: int(sac.get(key) or 0) for key in ("S", "A", "C", "vb_valid", "ret_valid")}
+    return {key: int(sac.get(key) or 0) for key in ("S", "A", "C", "vb_valid", "ret_valid", "ret_survived")}
 
 
 def _sut_span_of(rec: dict[str, Any], sut_entries: list[dict[str, Any]]) -> list[int] | None:
@@ -526,11 +646,13 @@ def _site_record(
     after: str,
     verdict: str,
     provenance: str,
+    test_id_override: str | None = None,
+    sut_code: str | None = None,
 ) -> dict[str, Any]:
     rec = row.get("record") if isinstance(row.get("record"), dict) else {}
     sac = _sac_counts(row)
-    test_id = rec.get("test_id") or rec.get("test_selector") or row.get("id") or ""
-    return {
+    test_id = test_id_override or rec.get("test_id") or rec.get("test_selector") or row.get("id") or ""
+    site = {
         "row_id": str(row.get("id", "")),
         "repo_id": str(rec.get("repo_id") or row.get("repo_id") or ""),
         "language": _norm_lang(rec.get("language") or row.get("language") or ""),
@@ -549,6 +671,10 @@ def _site_record(
         "sut_a_count": sac["A"],
         "sut_c_count": sac["C"],
     }
+    site["scrub_tag"] = (
+        classify_scrub_tag(site, sut_code, row) if verdict == "SURVIVED" else "NA_KILLED"
+    )
+    return site
 
 
 def _audit_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -577,6 +703,7 @@ def _audit_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
                 "after": str(site.get("after") or "")[:160],
                 "sut_s_count": site.get("sut_s_count"),
                 "provenance": site.get("provenance"),
+                "equivalence_bucket": bucket,
             })
             if len(samples) >= 5:
                 break
@@ -588,12 +715,32 @@ def _audit_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _load_contrastive_twin_rows(src: Any) -> list[dict[str, Any]]:
+    if src in (None, "", []):
+        return []
+    if isinstance(src, (str, os.PathLike)):
+        p = Path(src)
+        if not p.exists():
+            raise FileNotFoundError(f"contrastive-twins not found: {p}")
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [dict(t) for t in src if isinstance(t, dict)]
+
+
+def _twin_parent_id(twin: dict[str, Any]) -> str:
+    pid = twin.get("parent_id")
+    if pid not in (None, ""):
+        return str(pid)
+    tid = str(twin.get("id") or "")
+    return tid.split("::", 1)[0] if "::" in tid else tid
+
+
 def build_site_pool(
     rows: list[dict[str, Any]],
     *,
     canary_rows: list[dict[str, Any]] | None = None,
     exclude_repos: Any = (),
     include_inferred_kills: bool = True,
+    contrastive_twins: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build per-mutant site records and equivalence audit from climb_cv pool rows."""
     excl = {str(x) for x in (exclude_repos or ()) if str(x)}
@@ -618,10 +765,22 @@ def build_site_pool(
         language = _norm_lang(rec.get("language") or row.get("language") or "")
 
         # Source 1: logged surviving mutants
-        diffs = list(stats.get("surviving_diffs") or [])
+        raw_diffs = list(stats.get("surviving_diffs") or [])
+        diffs = [d for d in raw_diffs if isinstance(d, dict)]
+        logged_abs_lines: set[int] = set()
+        logged_rel_lines: set[int] = set()
         for diff in diffs:
-            if not isinstance(diff, dict):
-                continue
+            line = diff.get("line")
+            try:
+                line_int = int(line) if line not in (None, "") else None
+            except (TypeError, ValueError):
+                line_int = None
+            if line_int is not None:
+                logged_abs_lines.add(line_int)
+                if sut_span:
+                    logged_rel_lines.add(line_int - sut_span[0])
+
+        for diff in diffs:
             mut_line = diff.get("line")
             try:
                 mut_line_int = int(mut_line) if mut_line not in (None, "") else None
@@ -644,6 +803,7 @@ def build_site_pool(
                 after=after,
                 verdict="SURVIVED",
                 provenance="logged_survivor",
+                sut_code=sut_code,
             )
             sites.append(site)
             audit_entries.append(site)
@@ -670,17 +830,260 @@ def build_site_pool(
                         after=str(inferred.get("after") or ""),
                         verdict="KILLED",
                         provenance="inferred_s0_kill",
+                        sut_code=sut_code,
                     )
                     sites.append(site)
                     # inferred kills are not survivor diffs for equivalence audit
 
+        def _ret_value_asserted() -> bool:
+            for src in (rec, row, stats):
+                taint = src.get("taint_signals") if isinstance(src, dict) else None
+                if isinstance(taint, dict):
+                    try:
+                        if int(taint.get("sut_ret_value_assert_count") or 0) > 0:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+                if isinstance(src, dict):
+                    try:
+                        if int(src.get("sut_ret_value_assert_count") or 0) > 0:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+            return False
+
+        # Source 3: intra-SUT mixed-row y=0 recovery
+        if include_inferred_kills and sac["S"] >= 1 and sac["A"] >= 1 and sut_code:
+            candidates = _enumerate_kill_candidates(sut_code, language)
+            mixed_taken_spans: list[tuple[int, int]] = []
+            mixed_covered_abs: set[int] = set(logged_abs_lines)
+            mixed_covered_rel: set[int] = set(logged_rel_lines)
+
+            def cand_abs_line(cand: dict[str, Any]) -> int | None:
+                rel = cand.get("mut_rel_line")
+                if rel is None:
+                    return None
+                return (sut_span[0] + int(rel)) if sut_span else int(rel)
+
+            def is_logged(cand: dict[str, Any]) -> bool:
+                a = cand_abs_line(cand)
+                r = cand.get("mut_rel_line")
+                return (a is not None and a in logged_abs_lines) or (
+                    r is not None and int(r) in logged_rel_lines
+                )
+
+            def emit_mixed(cand: dict[str, Any], provenance: str) -> None:
+                rel = cand.get("mut_rel_line")
+                mut_line = (sut_span[0] + int(rel)) if (sut_span and rel is not None) else None
+                site = _site_record(
+                    row,
+                    sut_file=sut_file_default,
+                    sut_span=sut_span,
+                    mut_line=mut_line,
+                    mut_rel_line=rel,
+                    mut_char_span=cand.get("mut_char_span"),
+                    op=str(cand.get("op") or "inferred"),
+                    before=str(cand.get("before") or ""),
+                    after=str(cand.get("after") or ""),
+                    verdict="KILLED",
+                    provenance=provenance,
+                    sut_code=sut_code,
+                )
+                sites.append(site)
+
+            if sac["C"] == 0 and len(diffs) == sac["S"]:
+                counts_match = len(candidates) == sac["S"] + sac["A"]
+                ret_asserted = _ret_value_asserted()
+                mixed_count = 0
+                for cand in candidates:
+                    if mixed_count >= sac["A"]:
+                        break
+                    if is_logged(cand):
+                        continue
+                    if not counts_match and not (ret_asserted and str(cand.get("op") or "") == "return_replace"):
+                        continue
+                    s, e = cand["mut_char_span"]
+                    if any(not (e <= ts or s >= te) for ts, te in mixed_taken_spans):
+                        continue
+                    emit_mixed(cand, "inferred_mixed_kill")
+                    mixed_taken_spans.append((s, e))
+                    a = cand_abs_line(cand)
+                    if a is not None:
+                        mixed_covered_abs.add(a)
+                    mixed_covered_rel.add(int(cand["mut_rel_line"]))
+                    mixed_count += 1
+
+            ret_gap = max(0, sac["ret_valid"] - sac["ret_survived"])
+            if ret_gap > 0:
+                ret_count = 0
+                for cand in candidates:
+                    if ret_count >= ret_gap:
+                        break
+                    if str(cand.get("op") or "") != "return_replace":
+                        continue
+                    if is_logged(cand):
+                        continue
+                    a = cand_abs_line(cand)
+                    rel = cand.get("mut_rel_line")
+                    if (a is not None and a in mixed_covered_abs) or (
+                        rel is not None and int(rel) in mixed_covered_rel
+                    ):
+                        continue
+                    s, e = cand["mut_char_span"]
+                    if any(not (e <= ts or s >= te) for ts, te in mixed_taken_spans):
+                        continue
+                    emit_mixed(cand, "inferred_mixed_kill_ret")
+                    mixed_taken_spans.append((s, e))
+                    if a is not None:
+                        mixed_covered_abs.add(a)
+                    mixed_covered_rel.add(int(cand["mut_rel_line"]))
+                    ret_count += 1
+
+    # Source 4: optional contrastive twin flips (strictly climb_cv parents only)
+    twin_rows = _load_contrastive_twin_rows(contrastive_twins)
+    if twin_rows:
+        climb_by_id = {_row_id_of(r): r for r in kept_rows if _row_id_of(r)}
+        climb_repos = {_repo_id_of(r) for r in kept_rows if _repo_id_of(r)}
+        twin_checks: list[dict[str, Any]] = []
+        for twin in twin_rows:
+            pid = _twin_parent_id(twin)
+            rid = _repo_id_of(twin)
+            twin_checks.append({"id": pid, "repo_id": rid})
+            tid = _row_id_of(twin)
+            if tid and tid != pid:
+                twin_checks.append({"id": tid, "repo_id": rid})
+        assert_zero_leakage(twin_checks, canary_rows or [], excl)
+
+        for twin in twin_rows:
+            pid = _twin_parent_id(twin)
+            rid = _repo_id_of(twin)
+            if pid not in climb_by_id or rid not in climb_repos:
+                continue
+            parent_row = climb_by_id[pid]
+            parent_rec = parent_row.get("record") if isinstance(parent_row.get("record"), dict) else {}
+            twin_rec = twin.get("record") if isinstance(twin.get("record"), dict) else {}
+            raw_sut = (
+                twin_rec.get("resolved_sut")
+                or twin.get("resolved_sut")
+                or parent_rec.get("resolved_sut")
+                or []
+            )
+            sut_entries = [s for s in raw_sut if isinstance(s, dict)]
+            if not sut_entries:
+                continue
+            sut_code = str(sut_entries[0].get("code") or "")
+            language = _norm_lang(
+                twin_rec.get("language")
+                or twin.get("language")
+                or parent_rec.get("language")
+                or parent_row.get("language")
+                or ""
+            )
+            candidates = extract_inferred_kill_sites(sut_code, language, 1)
+            if not candidates:
+                continue
+            primary = candidates[0]
+            twin_span = _sut_span_of(twin_rec, sut_entries) or _sut_span_of(parent_rec, sut_entries)
+            sut_path = str(sut_entries[0].get("path") or "")
+            twin_path = str(twin_rec.get("sut_file_path") or sut_path or parent_rec.get("sut_file_path") or "")
+            parent_path = str(parent_rec.get("sut_file_path") or sut_path or twin_path)
+            rel = primary.get("mut_rel_line")
+            mut_line = (twin_span[0] + int(rel)) if (twin_span and rel is not None) else None
+            parent_rec_tid = str(parent_rec.get("test_id") or parent_rec.get("test_selector") or "")
+            parent_test_id = str(twin.get("parent_test_id") or parent_rec_tid or pid)
+            twin_rec_tid = str(twin_rec.get("test_id") or twin_rec.get("test_selector") or "")
+            twin_top_tid = str(twin.get("test_id") or "")
+            if twin_top_tid:
+                twin_test_id = twin_top_tid
+            elif twin_rec_tid and twin_rec_tid != parent_test_id:
+                twin_test_id = twin_rec_tid
+            else:
+                twin_test_id = str(twin.get("id") or twin_rec_tid or parent_test_id)
+            common = {
+                "sut_span": twin_span,
+                "mut_line": mut_line,
+                "mut_rel_line": rel,
+                "mut_char_span": primary.get("mut_char_span"),
+                "op": str(primary.get("op") or "return_replace"),
+                "before": str(primary.get("before") or ""),
+                "after": str(primary.get("after") or ""),
+                "provenance": "contrastive_twin_flip",
+                "sut_code": sut_code,
+            }
+            sites.append(_site_record(
+                parent_row,
+                sut_file=parent_path,
+                verdict="KILLED",
+                test_id_override=parent_test_id,
+                **common,
+            ))
+            sites.append(_site_record(
+                twin,
+                sut_file=twin_path,
+                verdict="SURVIVED",
+                test_id_override=twin_test_id,
+                **common,
+            ))
+
     assert_zero_leakage(sites, canary_rows or [], excl)
+
+    # deterministic audit extras
+    scrub_overall = {tag: 0 for tag in SCRUB_TAGS}
+    scrub_by_lang: dict[str, dict[str, int]] = {}
+    for site in sites:
+        if site.get("provenance") != "logged_survivor":
+            continue
+        tag = str(site.get("scrub_tag") or "")
+        if tag not in scrub_overall:
+            tag = "TRUE_UNCHECKED_DEFECT"
+        scrub_overall[tag] += 1
+        lang = str(site.get("language") or "")
+        scrub_by_lang.setdefault(lang, {t: 0 for t in SCRUB_TAGS})[tag] += 1
+
+    row_labels: dict[tuple[str, str], set[str]] = defaultdict(set)
+    line_labels: dict[tuple[str, Any], set[str]] = defaultdict(set)
+    line_rows: dict[tuple[str, Any], set[tuple[str, str]]] = defaultdict(set)
+    row_lang: dict[tuple[str, str], str] = {}
+    line_lang: dict[tuple[str, Any], str] = {}
+    prov_lang_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for site in sites:
+        lang = str(site.get("language") or "")
+        prov = str(site.get("provenance") or "")
+        prov_lang_counts[prov][lang] += 1
+        label = str(site.get("verdict") or "")
+        rk = (str(site.get("sut_file") or ""), str(site.get("row_id") or ""))
+        row_labels[rk].add(label)
+        row_lang[rk] = lang
+        rel = site.get("mut_rel_line")
+        lk = (str(site.get("sut_file") or ""), rel if rel is not None else str(site.get("row_id") or ""))
+        line_labels[lk].add(label)
+        line_lang[lk] = lang
+        line_rows[lk].add(rk)
+    dual_row_keys = {rk for rk, labs in row_labels.items() if "SURVIVED" in labs and "KILLED" in labs}
+    dual_by_lang: dict[str, int] = defaultdict(int)
+    for rk in dual_row_keys:
+        dual_by_lang[row_lang[rk]] += 1
+    for lk, labs in line_labels.items():
+        if "SURVIVED" in labs and "KILLED" in labs and not (line_rows[lk] & dual_row_keys):
+            dual_by_lang[line_lang[lk]] += 1
+    prov_lang_out = {p: dict(sorted(d.items())) for p, d in sorted(prov_lang_counts.items())}
+    dual_counts = {
+        "overall": sum(dual_by_lang.values()),
+        "by_language": dict(sorted(dual_by_lang.items())),
+        "counts_by_provenance_and_language": prov_lang_out,
+    }
 
     audit = {
         "schema": "v3_site_equiv_audit_v1",
         "overall": _audit_summary(audit_entries),
         "by_language": {lang: _audit_summary(items) for lang, items in sorted(audit_entries_by_lang.items())},
         "csharp_rust_s1_defects": _audit_summary(s1_defect_entries),
+        "scrub_tag_counts": {
+            "overall": scrub_overall,
+            "by_language": {lang: scrub_by_lang[lang] for lang in sorted(scrub_by_lang)},
+        },
+        "dual_label_sut_counts": dual_counts,
+        "counts_by_provenance_and_language": prov_lang_out,
     }
     return sites, audit
 
@@ -707,6 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default="v3_site_pool_raw.jsonl", help="output site pool jsonl")
     ap.add_argument("--audit-out", default=None, help="equivalence pre-audit json path")
     ap.add_argument("--exclude-repos", default=None, help="text file or JSONL of forbidden repo_ids")
+    ap.add_argument("--contrastive-twins", default=None, help="optional contrastive twins jsonl")
     ap.add_argument("--include-inferred-kills", dest="include_inferred_kills", action="store_true", default=True)
     ap.add_argument("--no-inferred-kills", dest="include_inferred_kills", action="store_false")
     ap.add_argument("--canary-frac", type=float, default=0.2)
@@ -726,6 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
         canary_rows=canary_rows,
         exclude_repos=exclude_repos,
         include_inferred_kills=args.include_inferred_kills,
+        contrastive_twins=args.contrastive_twins,
     )
     write_site_pool(args.out, sites)
     if args.audit_out:
@@ -733,6 +1138,9 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"sites={len(sites)} logged_survivor={sum(s['provenance']=='logged_survivor' for s in sites)} "
         f"inferred_s0_kill={sum(s['provenance']=='inferred_s0_kill' for s in sites)} "
+        f"inferred_mixed_kill={sum(s['provenance']=='inferred_mixed_kill' for s in sites)} "
+        f"inferred_mixed_kill_ret={sum(s['provenance']=='inferred_mixed_kill_ret' for s in sites)} "
+        f"contrastive_twin_flip={sum(s['provenance']=='contrastive_twin_flip' for s in sites)} "
         f"audit_total={audit['overall']['total']}"
     )
     return 0
