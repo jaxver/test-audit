@@ -238,9 +238,25 @@ def write_bundle(run_dir, meta):
                    "bundle_type": "v2_fusion", "feature_names": meta["features"], "max_len": 2048,
                    "metrics": meta["metrics"], "gate4": meta.get("gate4")}
     (out / "meta.json").write_text(json.dumps(bundle_meta, indent=1))
-    calibration = {"method": oof.get("method", "platt"), "calibrators": cals,
-                   "tau_block": thresholds.get("tau_block"), "tau_audit": thresholds.get("tau_audit"),
-                   "wilson_only": True, "fitted_on": "climb_cv OOF"}
+    calibration = {
+        "method": oof.get("method", "platt"), "calibrators": cals,
+        "sample_weighted_platt": thresholds.get("sample_weighted_platt", True),
+        "pi_mined": thresholds.get("pi_mined"),
+        "pi_mined_weighted": thresholds.get("pi_mined_weighted"),
+        "pi_random_control": thresholds.get("pi_random_control"),
+        "pi_nat": thresholds.get("pi_random_control"),
+        "prior_shift_bayes_intercept": thresholds.get("prior_shift_bayes_intercept"),
+        "prior_shift_applied": thresholds.get("prior_shift_applied", False),
+        "tau_block": thresholds.get("tau_block"), "tau_audit": thresholds.get("tau_audit"),
+        "tier": thresholds.get("tier"),
+        "weighted_precision": thresholds.get("weighted_precision"),
+        "weighted_wilson_lcb": thresholds.get("weighted_wilson_lcb"),
+        "n_eff": thresholds.get("n_eff"),
+        "tau_block_rule": thresholds.get("tau_block_rule"),
+        "active_threshold": thresholds.get("active_threshold"),
+        "tau_audit_weighted_precision": thresholds.get("tau_audit_weighted_precision"),
+        "tau_audit_weighted_wilson_lcb": thresholds.get("tau_audit_weighted_wilson_lcb"),
+        "wilson_only": True, "fitted_on": "climb_cv OOF propensity-weighted Platt + random_control prior shift"}
     (out / "calibration.json").write_text(json.dumps(calibration, indent=1))
     (run_dir / "thresholds.json").write_text(json.dumps(thresholds, indent=1))
     return thresholds, calibration

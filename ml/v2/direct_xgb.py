@@ -3,8 +3,10 @@
 
 No teacher pseudo-labels: each of 5 fold classifiers fits binary labels y directly.
 Deployment averages per-fold calibrated probabilities (outside the 5-fold training pool).
+Calibrators are fitted with propensity/stratum weights plus a Bayes prior-odds shift toward the
+random_control stratum prevalence; tau_block stays null unless the weighted precision/LCB guard passes.
 """
-import argparse, json, shutil, sys
+import argparse, json, os, shutil, sys
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +14,8 @@ from xgboost import XGBClassifier
 
 HERE = Path(__file__).resolve().parent
 ML = HERE.parent
+V3 = Path(os.environ.get("TEST_AUDIT_V3_ROOT", str(ML.parent / ".scanner-validation" / "v3")))
+ART = Path(os.environ.get("TEST_AUDIT_ML_ARTIFACTS", str(V3 / "ml")))
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ML))
 import calibrate
@@ -28,7 +32,32 @@ def logit(p):
     return np.log(p / (1 - p)).astype(np.float32)
 
 
-def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base_cal_path, canary_frac=0.2, seed=0):
+def language_balance_weights(rows):
+    langs = np.array([r.get("language") for r in rows])
+    uniq, counts = np.unique(langs, return_counts=True)
+    by_lang = dict(zip(uniq, counts))
+    w = np.array([1.0 / np.sqrt(float(by_lang[r.get("language")])) for r in rows], float)
+    return w / w.mean() if w.mean() > 0 else w
+
+
+def prior_diagnostics(climb_rows, y, sample_weight):
+    y = np.asarray(y, int)
+    pi_mined = float(y.mean()) if len(y) else 0.0
+    rc_mask = np.array([r.get("slice") == "random_control" for r in climb_rows], bool)
+    pi_rc = float(y[rc_mask].mean()) if rc_mask.any() else None
+    delta = calibrate.bayes_prior_shift(pi_mined, pi_rc)
+    return {
+        "pi_mined": pi_mined,
+        "pi_mined_weighted": float(calibrate.weighted_prevalence(y, sample_weight)),
+        "pi_random_control": pi_rc,
+        "pi_nat": pi_rc,
+        "prior_shift_bayes_intercept": float(delta),
+        "prior_shift_applied": bool(delta != 0.0),
+    }
+
+
+def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base_cal_path, canary_frac=0.2, seed=0,
+                     lang_balance_weight=False):
     out_dir = Path(out_dir)
     rows = hillclimb.load_pool(pool_path)
     climb, canary = hillclimb.partition(rows, canary_frac=canary_frac, seed=seed)
@@ -45,18 +74,36 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     p4 = np.clip(inc_p, 1e-6, 1 - 1e-6)
     X = np.hstack([logit(p4)[:, None], X43]).astype(np.float32)
     Xc = X[ci]
+    train_w = language_balance_weights(climb_rows) if lang_balance_weight else None
     margins_climb = np.zeros((5, len(ci)), np.float32)
     margins_can = np.zeros((5, len(cani)), np.float32)
     models = []
     for k in range(5):
         tr = fold != k
-        clf = XGBClassifier(**XGB_PARAMS).fit(Xc[tr], y[tr])
+        clf = XGBClassifier(**XGB_PARAMS)
+        if train_w is None:
+            clf.fit(Xc[tr], y[tr])
+        else:
+            clf.fit(Xc[tr], y[tr], sample_weight=train_w[tr])
         models.append(clf)
         margins_climb[k] = clf.predict(Xc, output_margin=True).astype(np.float32)
         if len(cani):
             margins_can[k] = clf.predict(X[cani], output_margin=True).astype(np.float32)
-    oof_p, ens_climb, cals = calibrate.calibrate_ensemble(margins_climb, y, fold, method="platt")
-    thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y, "fold": fold})
+    w_climb = hillclimb.propensity_weights(climb_rows)
+    prior = prior_diagnostics(climb_rows, y, w_climb)
+    oof_p, ens_climb, cals = calibrate.calibrate_ensemble(
+        margins_climb, y, fold, method="platt", sample_weight=w_climb, pi_nat=prior["pi_nat"],
+    )
+    thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y, "fold": fold, "sample_weight": w_climb})
+    thresholds.update({
+        "pi_mined": prior["pi_mined"],
+        "pi_mined_weighted": prior["pi_mined_weighted"],
+        "pi_random_control": prior["pi_random_control"],
+        "prior_shift_bayes_intercept": prior["prior_shift_bayes_intercept"],
+        "prior_shift_applied": prior["prior_shift_applied"],
+        "sample_weighted_platt": True,
+        "language_balance_weight": bool(lang_balance_weight),
+    })
     metrics = tc.report_block("direct_xgb_oof", climb_rows, oof_p, y)
     p_full = np.zeros(len(rows), np.float64)
     p_full[ci] = oof_p
@@ -85,27 +132,51 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "metrics": metrics, "gate4": None,
     }
     (bundle / "meta.json").write_text(json.dumps(bmeta, indent=1))
-    calibration = {"method": "platt", "calibrators": cals, "tau_block": thresholds.get("tau_block"),
-                   "tau_audit": thresholds.get("tau_audit"), "wilson_only": True,
-                   "fitted_on": "climb_cv OOF direct_xgb"}
+    calibration = {
+        "method": "platt", "calibrators": cals,
+        "sample_weighted_platt": True,
+        "pi_mined": prior["pi_mined"],
+        "pi_mined_weighted": prior["pi_mined_weighted"],
+        "pi_random_control": prior["pi_random_control"],
+        "pi_nat": prior["pi_nat"],
+        "prior_shift_bayes_intercept": prior["prior_shift_bayes_intercept"],
+        "prior_shift_applied": prior["prior_shift_applied"],
+        "tau_block": thresholds.get("tau_block"),
+        "tau_audit": thresholds.get("tau_audit"),
+        "tier": thresholds.get("tier"),
+        "weighted_precision": thresholds.get("weighted_precision"),
+        "weighted_wilson_lcb": thresholds.get("weighted_wilson_lcb"),
+        "n_eff": thresholds.get("n_eff"),
+        "tau_block_rule": thresholds.get("tau_block_rule"),
+        "active_threshold": thresholds.get("active_threshold"),
+        "tau_audit_weighted_precision": thresholds.get("tau_audit_weighted_precision"),
+        "tau_audit_weighted_wilson_lcb": thresholds.get("tau_audit_weighted_wilson_lcb"),
+        "wilson_only": True,
+        "fitted_on": "climb_cv OOF direct_xgb propensity-weighted Platt + random_control prior shift",
+    }
     (bundle / "calibration.json").write_text(json.dumps(calibration, indent=1))
     (out_dir / "thresholds.json").write_text(json.dumps(thresholds, indent=1))
     (out_dir / "score.json").write_text(json.dumps({"p": p_full.tolist()}))
     (out_dir / "oof.json").write_text(json.dumps({
         "ids": [rows[i]["id"] for i in ci], "p": oof_p.tolist(), "y": y.tolist(),
-        "fold": fold.tolist(), "method": "platt"}))
+        "fold": fold.tolist(), "method": "platt", "sample_weight": w_climb.tolist(),
+        "pi_mined": prior["pi_mined"], "pi_random_control": prior["pi_random_control"],
+        "prior_shift_bayes_intercept": prior["prior_shift_bayes_intercept"]}))
     meta = {
         "backbone": "direct_xgb", "hidden": None, "pool": str(pool_path),
         "rows": len(rows), "climb_rows": len(ci), "canary_rows": len(cani),
         "epochs": 0, "steps": 0, "head_steps": 0, "lr": 0, "batch": 0, "seed": seed,
         "canary_frac": canary_frac, "calibration": "platt", "fold_seconds": [],
         "stage_a": None, "metrics": metrics, "thresholds": thresholds,
+        "calibration_diagnostics": calibration,
         "gate4": None, "peak_vram_gb": 0.0, "gates": None,
         "pool_ids": [r["id"] for r in rows], "features": list(vf.FEATURE_NAMES),
-        "direct_xgb": {"incumbent_score": str(incumbent_score_path), "models": 5},
+        "direct_xgb": {"incumbent_score": str(incumbent_score_path), "models": 5,
+                       "max_depth": XGB_PARAMS["max_depth"],
+                       "lang_balance_weight": bool(lang_balance_weight)},
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-    print(f"direct_xgb trained oof PR-AUC={metrics['pr_auc']:.4f}", flush=True)
+    print(f"direct_xgb trained oof PR-AUC={metrics['pr_auc']:.4f} tier={thresholds['tier']}", flush=True)
     return meta
 
 
@@ -115,11 +186,12 @@ def main():
     ap.add_argument("--incumbent-score", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--canary-frac", type=float, default=0.2)
+    ap.add_argument("--lang-balance-weight", action="store_true")
     args = ap.parse_args()
     if "holdout" in args.pool.lower():
         raise SystemExit("refusing holdout pool")
-    train_direct_xgb(args.pool, args.incumbent_score, args.out_dir, ML / "final_4m", ML / "calibration.json",
-                     canary_frac=args.canary_frac)
+    train_direct_xgb(args.pool, args.incumbent_score, args.out_dir, ART / "final_4m", ART / "calibration.json",
+                     canary_frac=args.canary_frac, lang_balance_weight=args.lang_balance_weight)
 
 
 if __name__ == "__main__":
