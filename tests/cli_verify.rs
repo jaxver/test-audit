@@ -53,6 +53,16 @@ fn verify_invalid_flags_exit_2() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--verify", "--verify-null-lang-min-prob", "1.5"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--verify", "--verify-null-lang-min-prob", "-0.1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -563,5 +573,100 @@ fn referee_model_bundle_uniform_handling() {
     assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("INFO 1 model-flagged test(s) refuted by assertion kills (1 block->ok, 0 audit->ok)"), "stdout={stdout}");
     assert!(!stdout.contains("FAIL"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn referee_null_tau_block_language_audit_prioritized_in_verify() {
+    let dir = std::env::temp_dir().join(format!("testaudit_referee_null_lang_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("App")).unwrap();
+    fs::create_dir_all(dir.join("App.Tests")).unwrap();
+    fs::create_dir_all(dir.join("src/__tests__")).unwrap();
+    fs::write(
+        dir.join("App/Calculator.cs"),
+        "namespace App;\npublic class Calculator\n{\n    public int Add(int a, int b) => a + b;\n    public int Sub(int a, int b) => a - b;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("App.Tests/CalcTests.cs"),
+        "using Xunit;\nusing App;\nnamespace App.Tests\n{\n    public class CalcTests\n    {\n        private readonly Calculator _sut = new Calculator();\n        [Fact]\n        public void AddWorks()\n        {\n            Assert.Equal(3, _sut.Add(1, 2));\n        }\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/math.ts"),
+        "export function add(a: number, b: number): number { return a + b; }\nexport function mul(a: number, b: number): number { return a * b; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/__tests__/math.test.ts"),
+        "import { describe, it, expect } from 'vitest';\nimport { add } from '../math';\ndescribe('math', () => {\n  it('adds', () => {\n    expect(add(1, 2)).toBe(3);\n    expect(add(2, 3)).toBe(5);\n  });\n});\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".test-audit-baseline.json"), "{\"version\":1,\"files\":{}}\n").unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.email", "t@example.com"],
+        vec!["config", "user.name", "t"],
+        vec!["add", "-A"],
+        vec!["commit", "-q", "-m", "base"],
+    ] {
+        let out = Command::new("git").current_dir(&dir).args(&args).output().unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+    let cs_path = dir.join("App.Tests/CalcTests.cs");
+    let cs = fs::read_to_string(&cs_path).unwrap().replace(
+        "Assert.Equal(3, _sut.Add(1, 2));",
+        "Assert.Equal(3, _sut.Add(1, 2)); // touched",
+    );
+    fs::write(&cs_path, cs).unwrap();
+    let ts_path = dir.join("src/__tests__/math.test.ts");
+    let ts = fs::read_to_string(&ts_path).unwrap().replace(
+        "expect(add(2, 3)).toBe(5);",
+        "expect(add(2, 3)).toBe(5); // touched",
+    );
+    fs::write(&ts_path, ts).unwrap();
+
+    let script = referee_script(&dir);
+    let tree = "{\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],\"split_indices\":[0,0,0],\"split_conditions\":[0.9,1.3862943611198906,1.7346010553881056],\"default_left\":[0,0,0]}";
+    let tau_by_lang = "{\"csharp\":{\"tau_block\":null,\"tau_audit\":0.5},\"typescript\":{\"tau_block\":0.90,\"tau_audit\":0.5}}";
+    let bundle = write_referee_bundle(&dir, "bundle.json", tree, "null", "0.5", tau_by_lang);
+    let log = std::env::temp_dir().join(format!("testaudit_referee_null_lang_log_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&log);
+    // --diff HEAD makes compute_diff_select include the TypeScript record in model scoring;
+    // check_mode's in_scope scan covers the C# test.
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .env("TEST_AUDIT_VERIFY_SCRIPT", &script)
+        .env("MOCK_MODE", "ok")
+        .env("MOCK_LOG", &log)
+        .args([
+            "--root",
+            dir.to_str().unwrap(),
+            "--check",
+            "--model-bundle",
+            bundle.to_str().unwrap(),
+            "--verify",
+            "--verify-top-k",
+            "1",
+            "--diff",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    let logged = fs::read_to_string(&log).unwrap_or_default();
+    let got: Vec<&str> = logged.lines().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    assert_eq!(got, vec!["CalcTests::AddWorks"], "logged={logged}");
+    assert!(
+        stdout.contains("WARN src/__tests__/math.test.ts math > adds [model-audit] probability 0.850"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("1 model audit warning(s)"), "stdout={stdout}");
+    assert!(stdout.contains("(0 block->ok, 1 audit->ok)"), "stdout={stdout}");
+    let _ = fs::remove_file(&log);
     let _ = fs::remove_dir_all(&dir);
 }
