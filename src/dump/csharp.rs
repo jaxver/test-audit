@@ -3,7 +3,7 @@
 use super::{
     cap_callees, collect_node_ranges, extract_callee_tokens, is_thin_wrapper, module_fields,
     named_noncomment, node_text, observer_queries, slice_without, sut_fields,
-    taint::compute_taint_signals, take_resolved_observers, walk_tree_nodes, DumpRecord,
+    taint::compute_taint_signals, take_resolved_observers, walk_tree_nodes, AssertionSite, DumpRecord,
     StaticSignals, SutEntry,
 };
 use super::python::is_non_production_cs;
@@ -44,6 +44,8 @@ struct CsSymbol {
 struct CsClassDecl {
     methods: HashMap<String, Vec<usize>>,
     properties: HashMap<String, String>,
+    property_ids: HashMap<String, usize>,
+    field_ids: HashMap<String, usize>,
 }
 
 struct CsClassEntry {
@@ -170,6 +172,12 @@ impl CsIndex {
                 for did in &entry.decl_ids {
                     if let Some(ids) = self.decls[*did].methods.get(member) {
                         for id in ids { if !out.contains(id) { out.push(*id); } }
+                    }
+                    if let Some(id) = self.decls[*did].property_ids.get(member) {
+                        if !out.contains(id) { out.push(*id); }
+                    }
+                    if let Some(id) = self.decls[*did].field_ids.get(member) {
+                        if !out.contains(id) { out.push(*id); }
                     }
                 }
             }
@@ -411,6 +419,37 @@ fn extract_cs_calls(method: Node, src: &str) -> Vec<CsCall> {
     out
 }
 
+fn extract_cs_member_reads(method: Node, src: &str) -> Vec<CsCall> {
+    let mut out = Vec::new();
+    for n in walk_tree_nodes(method) {
+        if n.kind() != "member_access_expression" {
+            continue;
+        }
+        if let Some(p) = n.parent() {
+            if p.kind() == "invocation_expression" {
+                if let Some(f) = p.child_by_field_name("function") {
+                    if f.id() == n.id() {
+                        continue;
+                    }
+                }
+            }
+        }
+        let member = n
+            .child_by_field_name("name")
+            .map(|x| node_text(&x, src).split('<').next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        if member.is_empty() {
+            continue;
+        }
+        let recv = match n.child_by_field_name("expression") {
+            Some(e) => cs_receiver_from_expr(e, src),
+            None => CsReceiver::Unknown(String::new()),
+        };
+        out.push(CsCall::Member { receiver: recv, member });
+    }
+    out
+}
+
 fn cs_initializer_new_type(init: Option<Node>, src: &str) -> Option<String> {
     let n = init?;
     match n.kind() {
@@ -488,10 +527,12 @@ struct CsTestRaw {
     helper_line_spans: Vec<[usize; 2]>,
     local_env: HashMap<String, CsTypeHint>,
     calls: Vec<CsCall>,
+    member_reads: Vec<CsCall>,
     assertions: usize,
     mock_setups: usize,
     mock_verifies: usize,
     cannot_fail: bool,
+    assertion_sites: Vec<AssertionSite>,
 }
 
 fn cs_usings(root: Node, src: &str) -> Vec<String> {
@@ -524,7 +565,8 @@ fn cs_namespace_name(node: Node, src: &str) -> String {
     }
 }
 
-fn process_cs_container<'a>(
+#[allow(clippy::too_many_arguments)]
+fn process_cs_container<'a, 't>(
     container: Node<'a>,
     src: &'a str,
     path: &str,
@@ -533,6 +575,8 @@ fn process_cs_container<'a>(
     usings: &[String],
     index: &mut CsIndex,
     tests: &mut Vec<CsTestRaw>,
+    assert_root: Node<'t>,
+    assert_helpers: &HashMap<String, Node<'t>>,
 ) {
     for child in named_noncomment(container) {
         match child.kind() {
@@ -544,25 +588,26 @@ fn process_cs_container<'a>(
                 let n = cs_namespace_name(child, src);
                 let newns = if ns.is_empty() { n } else { format!("{}.{}", ns, n) };
                 if let Some(body) = child.child_by_field_name("body") {
-                    process_cs_container(body, src, path, comment_ranges, newns, usings, index, tests);
+                    process_cs_container(body, src, path, comment_ranges, newns, usings, index, tests, assert_root, assert_helpers);
                 } else {
                     for c in named_noncomment(child) {
                         if c.kind() == "declaration_list" {
-                            process_cs_container(c, src, path, comment_ranges, newns.clone(), usings, index, tests);
+                            process_cs_container(c, src, path, comment_ranges, newns.clone(), usings, index, tests, assert_root, assert_helpers);
                         }
                     }
                 }
             }
             "class_declaration" | "struct_declaration" | "record_declaration" | "interface_declaration" => {
-                process_cs_type(child, src, path, comment_ranges, &ns, None, usings, index, tests);
+                process_cs_type(child, src, path, comment_ranges, &ns, None, usings, index, tests, assert_root, assert_helpers);
             }
             _ => {}
         }
     }
 }
 
-fn process_cs_type(
-    type_node: Node,
+#[allow(clippy::too_many_arguments)]
+fn process_cs_type<'a, 't>(
+    type_node: Node<'a>,
     src: &str,
     path: &str,
     comment_ranges: &[(usize, usize)],
@@ -571,6 +616,8 @@ fn process_cs_type(
     usings: &[String],
     index: &mut CsIndex,
     tests: &mut Vec<CsTestRaw>,
+    assert_root: Node<'t>,
+    assert_helpers: &HashMap<String, Node<'t>>,
 ) {
     let name = match type_node.child_by_field_name("name") { Some(n) => node_text(&n, src).to_string(), None => return };
     let display = match outer { Some(o) => format!("{}+{}", o, name), None => name.clone() };
@@ -611,7 +658,7 @@ fn process_cs_type(
         }
     }
     let decl_id = {
-        let d = CsClassDecl { methods: HashMap::new(), properties: HashMap::new() };
+        let d = CsClassDecl { methods: HashMap::new(), properties: HashMap::new(), property_ids: HashMap::new(), field_ids: HashMap::new() };
         let id = index.decls.len();
         index.decls.push(d);
         let entry = index.classes.get_mut(&full).unwrap();
@@ -623,18 +670,18 @@ fn process_cs_type(
         Some(b) => b,
         None => {
             for c in named_noncomment(type_node) {
-                if c.kind() == "declaration_list" { return finish_cs_type_body(c, type_node, src, path, comment_ranges, ns, &display, &full, &name, decl_id, usings, index, tests); }
+                if c.kind() == "declaration_list" { return finish_cs_type_body(c, type_node, src, path, comment_ranges, ns, &display, &full, &name, decl_id, usings, index, tests, assert_root, assert_helpers); }
             }
             return;
         }
     };
-    finish_cs_type_body(body, type_node, src, path, comment_ranges, ns, &display, &full, &name, decl_id, usings, index, tests);
+    finish_cs_type_body(body, type_node, src, path, comment_ranges, ns, &display, &full, &name, decl_id, usings, index, tests, assert_root, assert_helpers);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_cs_type_body(
-    body: Node,
-    _type_node: Node,
+fn finish_cs_type_body<'a, 't>(
+    body: Node<'a>,
+    _type_node: Node<'a>,
     src: &str,
     path: &str,
     comment_ranges: &[(usize, usize)],
@@ -646,6 +693,8 @@ fn finish_cs_type_body(
     usings: &[String],
     index: &mut CsIndex,
     tests: &mut Vec<CsTestRaw>,
+    assert_root: Node<'t>,
+    assert_helpers: &HashMap<String, Node<'t>>,
 ) {
     let mut class_env: HashMap<String, CsTypeHint> = HashMap::new();
     let mut methods: Vec<Node> = Vec::new();
@@ -662,6 +711,12 @@ fn finish_cs_type_body(
                 cs_scan_assignments(child, src, &mut class_env);
             }
             "field_declaration" => {
+                let mods: HashSet<&str> = named_noncomment(child)
+                    .into_iter()
+                    .filter(|c| c.kind() == "modifier")
+                    .map(|c| node_text(&c, src).trim())
+                    .collect();
+                let index_field = mods.contains("const") || (mods.contains("static") && mods.contains("readonly"));
                 for c in named_noncomment(child) {
                     if c.kind() == "variable_declaration" {
                         let declared = c.child_by_field_name("type").map(|t| cs_base_type_name(node_text(&t, src)));
@@ -673,9 +728,14 @@ fn finish_cs_type_body(
                                     let nc = named_noncomment(d);
                                     if nc.len() >= 2 { init_node = Some(nc[nc.len() - 1]); }
                                     let inferred = cs_initializer_new_type(init_node, src);
-                                    let e = class_env.entry(nm).or_default();
+                                    let e = class_env.entry(nm.clone()).or_default();
                                     if let Some(dec) = declared.clone() { if !dec.is_empty() && dec != "var" { e.declared = Some(dec); } }
                                     if let Some(inf) = inferred { e.inferred = Some(inf); }
+                                    if index_field {
+                                        let fcode = strip_cs_comments(src, child.start_byte(), child.end_byte(), comment_ranges);
+                                        let fid = index.add_symbol(path, format!("{}.{}", display, nm), fcode, cs_line_span(child));
+                                        index.decls[decl_id].field_ids.entry(nm).or_insert(fid);
+                                    }
                                 }
                             }
                         }
@@ -692,7 +752,8 @@ fn finish_cs_type_body(
                         }
                     }
                     let pcode = strip_cs_comments(src, child.start_byte(), child.end_byte(), comment_ranges);
-                    index.add_symbol(path, format!("{}.{}", display, pn), pcode, cs_line_span(child));
+                    let pid = index.add_symbol(path, format!("{}.{}", display, pn.clone()), pcode, cs_line_span(child));
+                    index.decls[decl_id].property_ids.entry(pn.clone()).or_insert(pid);
                     let value = child.child_by_field_name("value");
                     let inferred = cs_initializer_new_type(value, src);
                     let e = class_env.entry(pn).or_default();
@@ -701,7 +762,7 @@ fn finish_cs_type_body(
                 }
             }
             "class_declaration" | "struct_declaration" | "record_declaration" | "interface_declaration" => {
-                process_cs_type(child, src, path, comment_ranges, ns, Some(display), usings, index, tests);
+                process_cs_type(child, src, path, comment_ranges, ns, Some(display), usings, index, tests, assert_root, assert_helpers);
             }
             _ => {}
         }
@@ -803,6 +864,7 @@ fn finish_cs_type_body(
         }
         cs_scan_assignments(m, src, &mut local_env);
         let calls = extract_cs_calls(m, src);
+        let member_reads = extract_cs_member_reads(m, src);
         // helpers transitive
         let mut inlined: Vec<String> = Vec::new();
         let mut helper_line_spans: Vec<[usize; 2]> = Vec::new();
@@ -850,10 +912,19 @@ fn finish_cs_type_body(
             helper_line_spans,
             local_env,
             calls: all_calls,
+            member_reads,
             assertions,
             mock_setups: setups,
             mock_verifies: verifies,
             cannot_fail,
+            assertion_sites: super::extract_assertion_sites_in_tree(
+                "csharp",
+                path,
+                src,
+                assert_root,
+                [start_line, end_line.max(start_line)],
+                assert_helpers,
+            ),
         });
     }
 }
@@ -874,7 +945,8 @@ fn resolve_cs_test(raw: &CsTestRaw, index: &CsIndex, test_files: &HashSet<String
         }
     };
     let env = &raw.local_env;
-    for call in &raw.calls {
+    let all_members: Vec<CsCall> = raw.calls.iter().cloned().chain(raw.member_reads.iter().cloned()).collect();
+    for call in &all_members {
         match call {
             CsCall::New { type_name } => {
                 let syms = index.class_symbols(type_name, &raw.namespace, &raw.usings);
@@ -969,7 +1041,19 @@ pub(super) fn collect_records(
         let rootnode = tree.root_node();
         let usings = cs_usings(rootnode, &src);
         let comments = collect_node_ranges(rootnode, "comment");
-        process_cs_container(rootnode, &src, path, &comments, String::new(), &usings, &mut cs_index, &mut cs_tests);
+        let assert_helpers = super::collect_assertion_helpers("csharp", rootnode, &src);
+        process_cs_container(
+            rootnode,
+            &src,
+            path,
+            &comments,
+            String::new(),
+            &usings,
+            &mut cs_index,
+            &mut cs_tests,
+            rootnode,
+            &assert_helpers,
+        );
     }
     cs_tests.retain(|t| crate::csharp::is_csharp_test_file(&t.file_path));
     let cs_test_files: HashSet<String> = cs_tests.iter().map(|t| t.file_path.clone()).collect();
@@ -1070,8 +1154,80 @@ pub(super) fn collect_records(
             sut_line_span,
             static_signals,
             taint_signals,
+            assertion_sites: raw.assertion_sites.clone(),
         });
     }
 
     Ok(records)
+}
+
+pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str) -> Vec<DumpRecord> {
+    let Some(tree) = crate::csharp::parse_tree(src) else { return Vec::new(); };
+    let rootnode = tree.root_node();
+    let usings = cs_usings(rootnode, src);
+    let comments = collect_node_ranges(rootnode, "comment");
+    let mut index = CsIndex::new();
+    let mut tests: Vec<CsTestRaw> = Vec::new();
+    let assert_helpers = super::collect_assertion_helpers("csharp", rootnode, src);
+    process_cs_container(
+        rootnode,
+        src,
+        file_path,
+        &comments,
+        String::new(),
+        &usings,
+        &mut index,
+        &mut tests,
+        rootnode,
+        &assert_helpers,
+    );
+    let test_files: HashSet<String> = tests.iter().map(|t| t.file_path.clone()).collect();
+    let mut records = Vec::new();
+    for raw in &tests {
+        let (resolved_sut, sut_counts) = resolve_cs_test(raw, &index, &test_files);
+        let resolved_sut_callees: Vec<SutEntry> = Vec::new();
+        let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, &raw.file_path);
+        let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
+        let static_signals = StaticSignals {
+            assertions: raw.assertions,
+            mock_setups: raw.mock_setups,
+            mock_verifies: raw.mock_verifies,
+            cannot_fail: raw.cannot_fail,
+            rules: Vec::new(),
+        };
+        let taint_signals = compute_taint_signals(
+            "csharp",
+            &raw.normalized,
+            &raw.inlined_helpers,
+            &resolved_sut,
+            &resolved_sut_callees,
+            sut_file_path.as_deref(),
+            &static_signals,
+        );
+        records.push(DumpRecord {
+            schema_version: 2,
+            extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
+            repo_id: repo_id.to_string(),
+            test_id: raw.test_id.clone(),
+            test_selector: raw.test_selector.clone(),
+            language: "csharp".into(),
+            file_path: raw.file_path.clone(),
+            span: raw.span,
+            test_code_normalized: raw.normalized.clone(),
+            inlined_helpers: raw.inlined_helpers.clone(),
+            helper_line_spans: raw.helper_line_spans.clone(),
+            diff_reason: None,
+            resolved_sut,
+            resolved_sut_callees,
+            module_ids,
+            module_id,
+            module_resolved,
+            sut_file_path,
+            sut_line_span,
+            static_signals,
+            taint_signals,
+            assertion_sites: raw.assertion_sites.clone(),
+        });
+    }
+    records
 }

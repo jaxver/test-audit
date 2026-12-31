@@ -4,7 +4,7 @@ use super::{
     cap_callees, collect_node_ranges_multi, extract_callee_tokens, is_skipped_build_dir,
     is_thin_wrapper, line_span, module_fields, named_noncomment, node_text, observer_queries,
     read_utf8_strip_bom, replace_ident, slice_without, sut_fields, taint::compute_taint_signals,
-    take_resolved_observers, walk_tree_nodes, DumpRecord, StaticSignals, SutEntry,
+    take_resolved_observers, walk_tree_nodes, AssertionSite, DumpRecord, StaticSignals, SutEntry,
 };
 use crate::rules::ToolError;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -484,6 +484,7 @@ struct RustTestRaw {
     bindings: HashMap<String, String>,
     wildcards: Vec<String>,
     signals: StaticSignals,
+    assertion_sites: Vec<AssertionSite>,
 }
 
 fn helper_is_candidate(name: &str, body_text: &str) -> bool {
@@ -996,11 +997,12 @@ fn collect_rust_tests_in_container(
                     }
                 }
                 let signals = collect_rust_signals(child, &inlined_helpers, &attrs, src);
+                let span = fn_span_with_attrs(child);
                 out.push(RustTestRaw {
                     file_path: path.to_string(),
                     test_id,
                     test_selector,
-                    span: fn_span_with_attrs(child),
+                    span,
                     normalized,
                     inlined_helpers,
                     helper_line_spans,
@@ -1013,6 +1015,7 @@ fn collect_rust_tests_in_container(
                     bindings: bindings.clone(),
                     wildcards: wildcards.clone(),
                     signals,
+                    assertion_sites: Vec::new(),
                 });
             }
             _ => {}
@@ -1172,6 +1175,7 @@ pub(super) fn collect_records(
             continue;
         };
         let comments = collect_node_ranges_multi(tree.root_node(), &["line_comment", "block_comment"]);
+        let start_len = raw_tests.len();
         collect_rust_tests_in_container(
             tree.root_node(),
             &src,
@@ -1183,6 +1187,19 @@ pub(super) fn collect_records(
             &[],
             &mut raw_tests,
         );
+        let assert_root = tree.root_node();
+        let assert_helpers = super::collect_assertion_helpers("rust", assert_root, &src);
+        for raw in &mut raw_tests[start_len..] {
+            let span = raw.span;
+            raw.assertion_sites = super::extract_assertion_sites_in_tree(
+                "rust",
+                path,
+                &src,
+                assert_root,
+                span,
+                &assert_helpers,
+            );
+        }
     }
 
     let mut records = Vec::with_capacity(raw_tests.len());
@@ -1282,7 +1299,79 @@ pub(super) fn collect_records(
             sut_line_span,
             static_signals: raw.signals.clone(),
             taint_signals,
+            assertion_sites: raw.assertion_sites.clone(),
         });
     }
     Ok(records)
+}
+
+pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str) -> Vec<DumpRecord> {
+    let Some(tree) = parse_rust_tree(src) else { return Vec::new(); };
+    let comments = collect_node_ranges_multi(tree.root_node(), &["line_comment", "block_comment"]);
+    let mut raw_tests: Vec<RustTestRaw> = Vec::new();
+    collect_rust_tests_in_container(
+        tree.root_node(),
+        src,
+        file_path,
+        &comments,
+        &[],
+        false,
+        &HashMap::new(),
+        &[],
+        &mut raw_tests,
+    );
+    let assert_root = tree.root_node();
+    let assert_helpers = super::collect_assertion_helpers("rust", assert_root, src);
+    for raw in &mut raw_tests {
+        let span = raw.span;
+        raw.assertion_sites = super::extract_assertion_sites_in_tree(
+            "rust",
+            file_path,
+            src,
+            assert_root,
+            span,
+            &assert_helpers,
+        );
+    }
+    let mut records = Vec::with_capacity(raw_tests.len());
+    for raw in &raw_tests {
+        let resolved_sut: Vec<SutEntry> = Vec::new();
+        let resolved_sut_callees: Vec<SutEntry> = Vec::new();
+        let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, &raw.file_path);
+        let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &HashMap::new(), &module_id, module_resolved);
+        let taint_signals = compute_taint_signals(
+            "rust",
+            &raw.normalized,
+            &raw.inlined_helpers,
+            &resolved_sut,
+            &resolved_sut_callees,
+            sut_file_path.as_deref(),
+            &raw.signals,
+        );
+        records.push(DumpRecord {
+            schema_version: 2,
+            extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
+            repo_id: repo_id.to_string(),
+            test_id: raw.test_id.clone(),
+            test_selector: raw.test_selector.clone(),
+            language: "rust".into(),
+            file_path: raw.file_path.clone(),
+            span: raw.span,
+            test_code_normalized: raw.normalized.clone(),
+            inlined_helpers: raw.inlined_helpers.clone(),
+            helper_line_spans: raw.helper_line_spans.clone(),
+            diff_reason: None,
+            resolved_sut,
+            resolved_sut_callees,
+            module_ids,
+            module_id,
+            module_resolved,
+            sut_file_path,
+            sut_line_span,
+            static_signals: raw.signals.clone(),
+            taint_signals,
+            assertion_sites: raw.assertion_sites.clone(),
+        });
+    }
+    records
 }

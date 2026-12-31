@@ -3,7 +3,7 @@
 use super::{
     cap_callees, collect_node_ranges, extract_callee_tokens, is_thin_wrapper, module_fields,
     named_noncomment, observer_queries, slice_without, sut_fields, taint::compute_taint_signals,
-    take_resolved_observers, DumpRecord, StaticSignals, SutEntry,
+    take_resolved_observers, AssertionSite, DumpRecord, StaticSignals, SutEntry,
 };
 use crate::pyast::*;
 use crate::pyparse::{ast_from_tree, parse_python_tree};
@@ -24,19 +24,22 @@ struct PySourceFile {
 }
 
 impl PySourceFile {
+    fn from_src(rel: &str, src: String) -> Option<Rc<PySourceFile>> {
+        let tree = parse_python_tree(&src)?;
+        let ast = ast_from_tree(tree.root_node(), &src)?;
+        let roots = tree.root_node();
+        let comment_ranges = collect_node_ranges(roots, "comment");
+        let docstring_ranges = collect_py_docstring_ranges(roots);
+        let module = Rc::new(PythonModule::new(rel.to_string(), ast.clone()));
+        Some(Rc::new(PySourceFile { path: rel.to_string(), src, ast, module, comment_ranges, docstring_ranges }))
+    }
+
     fn load(root: &Path, rel: &str) -> Result<Option<Rc<PySourceFile>>, ToolError> {
         let full = root.join(rel);
         let bytes = fs::read(&full).map_err(|e| ToolError(format!("{}: {}", rel, e)))?;
         let text_owned = String::from_utf8_lossy(&bytes).into_owned();
         let src = text_owned.strip_prefix('\u{feff}').unwrap_or(&text_owned).to_string();
-        let tree = match parse_python_tree(&src) { Some(t) => t, None => return Ok(None) };
-        let ast = match ast_from_tree(tree.root_node(), &src) { Some(a) => a, None => return Ok(None) };
-        let roots = tree.root_node();
-        let comment_ranges = collect_node_ranges(roots, "comment");
-        let docstring_ranges = collect_py_docstring_ranges(roots);
-        let module = Rc::new(PythonModule::new(rel.to_string(), ast.clone()));
-        let _ = tree;
-        Ok(Some(Rc::new(PySourceFile { path: rel.to_string(), src, ast, module, comment_ranges, docstring_ranges })))
+        Ok(Self::from_src(rel, src))
     }
 }
 
@@ -239,6 +242,24 @@ impl PyProdIndex {
                     }
                     mod_syms.classes.insert(name.clone(), PyClassSyms { methods });
                     mod_syms.top.entry(name.clone()).or_insert(class_id);
+                }
+                PyKind::Assign { targets, .. } => {
+                    for t in targets {
+                        if let PyKind::Name { id, .. } = &t.kind {
+                            let code = strip_python_comments(&sf.src, node.start_byte, node.end_byte, &sf.comment_ranges);
+                            let span = [node.line, node.end_line.max(node.line)];
+                            let sid = self.add_symbol(&sf.path, id.clone(), code, span, false, None);
+                            mod_syms.top.entry(id.clone()).or_insert(sid);
+                        }
+                    }
+                }
+                PyKind::AnnAssign { target, .. } => {
+                    if let PyKind::Name { id, .. } = &target.kind {
+                        let code = strip_python_comments(&sf.src, node.start_byte, node.end_byte, &sf.comment_ranges);
+                        let span = [node.line, node.end_line.max(node.line)];
+                        let sid = self.add_symbol(&sf.path, id.clone(), code, span, false, None);
+                        mod_syms.top.entry(id.clone()).or_insert(sid);
+                    }
                 }
                 _ => {}
             }
@@ -823,6 +844,64 @@ fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec
                 }
             }
         }
+        // Resolve module-level constants / config objects referenced directly (not called).
+        let mut local_names: HashSet<String> = HashSet::new();
+        for p in py_all_params(scope_node.as_ref()) {
+            local_names.insert(p);
+        }
+        for sub in walk_bfs(scope_node.as_ref()) {
+            match &sub.kind {
+                PyKind::Assign { targets, .. } => {
+                    for t in targets {
+                        if let Some(k) = py_var_key(t) { local_names.insert(k); }
+                    }
+                }
+                PyKind::AnnAssign { target, .. } => {
+                    if let Some(k) = py_var_key(target) { local_names.insert(k); }
+                }
+                PyKind::For { target, .. } => {
+                    if let Some(k) = py_var_key(target) { local_names.insert(k); }
+                }
+                PyKind::NamedExpr { target, .. } => {
+                    if let Some(k) = py_var_key(target) { local_names.insert(k); }
+                }
+                _ => {}
+            }
+        }
+        let mut call_func_starts: HashSet<usize> = HashSet::new();
+        for sub in walk_bfs(scope_node.as_ref()) {
+            if let PyKind::Call { func, .. } = &sub.kind {
+                call_func_starts.insert(func.start_byte);
+            }
+        }
+        for sub in walk_bfs(scope_node.as_ref()) {
+            let mut candidates: Vec<String> = Vec::new();
+            match &sub.kind {
+                PyKind::Name { id, ctx } if *ctx == Ctx::Load => {
+                    if !call_func_starts.contains(&sub.start_byte) && !local_names.contains(id) {
+                        candidates.push(expand_dotted_imports(id, &bind).unwrap_or_else(|| id.clone()));
+                    }
+                }
+                PyKind::Attribute { .. } => {
+                    if !call_func_starts.contains(&sub.start_byte) {
+                        let d = py_dotted(sub);
+                        if !d.is_empty() {
+                            candidates.push(expand_dotted_imports(&d, &bind).unwrap_or(d));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for cand in candidates {
+                for id in index.resolve_dotted(root, &sf.path, &cand) {
+                    if let Some(sym) = index.symbols.get(id) {
+                        if !sym.is_class && !is_non_production_py(&sym.path) {
+                            resolved.push(id);
+                        }
+                    }
+                }
+            }
+        }
     }
     }
     resolved
@@ -1018,6 +1097,10 @@ pub(super) fn collect_records(
             rules_by_test.entry(f.test.clone()).or_default().push(f.rule.clone());
         }
         let bindings = py_import_bindings(&sf.module);
+        let assertion_tree = super::parse_assertion_tree("python", path, &sf.src);
+        let assertion_helpers = assertion_tree
+            .as_ref()
+            .map(|t| super::collect_assertion_helpers("python", t.root_node(), &sf.src));
         for (test_id, fn_node, owner) in entries {
             let orig_name = py_fn_name(&fn_node).unwrap_or("").to_string();
             let span_start = match &fn_node.kind { PyKind::FunctionDef { full_start_line, .. } => *full_start_line, _ => fn_node.line };
@@ -1121,6 +1204,17 @@ pub(super) fn collect_records(
                 sut_file_path.as_deref(),
                 &signals,
             );
+            let assertion_sites: Vec<AssertionSite> = match (&assertion_tree, &assertion_helpers) {
+                (Some(t), Some(helpers)) => super::extract_assertion_sites_in_tree(
+                    "python",
+                    path,
+                    &sf.src,
+                    t.root_node(),
+                    [span_start, span_end],
+                    helpers,
+                ),
+                _ => Vec::new(),
+            };
             records.push(DumpRecord {
                 schema_version: 2,
                 extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
@@ -1143,10 +1237,98 @@ pub(super) fn collect_records(
                 sut_line_span,
                 static_signals: signals,
                 taint_signals,
+                assertion_sites,
             });
         }
     }
 
 
     Ok(records)
+}
+
+pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str) -> Vec<DumpRecord> {
+    let Some(sf) = PySourceFile::from_src(file_path, src.to_string()) else { return Vec::new(); };
+    let entries = py_test_entries(&sf);
+    if entries.is_empty() { return Vec::new(); }
+    let assertion_tree = super::parse_assertion_tree("python", file_path, &sf.src);
+    let assertion_helpers = assertion_tree
+        .as_ref()
+        .map(|t| super::collect_assertion_helpers("python", t.root_node(), &sf.src));
+    let mut records: Vec<DumpRecord> = Vec::new();
+    for (test_id, fn_node, owner) in entries {
+        let orig_name = py_fn_name(&fn_node).unwrap_or("").to_string();
+        let span_start = match &fn_node.kind { PyKind::FunctionDef { full_start_line, .. } => *full_start_line, _ => fn_node.line };
+        let span_end = fn_node.end_line.max(span_start);
+        let full_start_byte = match &fn_node.kind { PyKind::FunctionDef { full_start_byte, .. } => *full_start_byte, _ => fn_node.start_byte };
+        let normalized = normalize_python_code(&sf, full_start_byte, fn_node.end_byte, &orig_name);
+        let local_defs = collect_py_defs(&sf, owner.as_ref());
+        let mut helper_nodes: Vec<Rc<PyNode>> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut q: VecDeque<String> = VecDeque::new();
+        for c in py_call_names(&fn_node) { q.push_back(c); }
+        while let Some(cn) = q.pop_front() {
+            if !seen_names.insert(cn.clone()) { continue; }
+            if let Some(d) = local_defs.map.get(&cn) {
+                if is_helper_candidate(&cn, d) {
+                    helper_nodes.push(d.clone());
+                    for c2 in py_call_names(d) { q.push_back(c2); }
+                }
+            }
+        }
+        let helper_sources: Vec<String> = helper_nodes.iter().map(|h| strip_python_comments(&sf.src, h.start_byte, h.end_byte, &sf.comment_ranges)).collect();
+        let helper_line_spans: Vec<[usize; 2]> = helper_nodes.iter().map(|h| {
+            let st = match &h.kind { PyKind::FunctionDef { full_start_line, .. } => *full_start_line, _ => h.line };
+            [st, h.end_line.max(st)]
+        }).collect();
+        let signals = simple_signals_python(&fn_node, &helper_nodes, Vec::new());
+        let assertion_sites = match (&assertion_tree, &assertion_helpers) {
+            (Some(t), Some(helpers)) => super::extract_assertion_sites_in_tree(
+                "python",
+                file_path,
+                &sf.src,
+                t.root_node(),
+                [span_start, span_end],
+                helpers,
+            ),
+            _ => Vec::new(),
+        };
+        let resolved_sut: Vec<SutEntry> = Vec::new();
+        let resolved_sut_callees: Vec<SutEntry> = Vec::new();
+        let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, file_path);
+        let (sut_file_path, sut_line_span) = sut_fields(&resolved_sut, &HashMap::new(), &module_id, module_resolved);
+        let taint_signals = compute_taint_signals(
+            "python",
+            &normalized,
+            &helper_sources,
+            &resolved_sut,
+            &resolved_sut_callees,
+            sut_file_path.as_deref(),
+            &signals,
+        );
+        records.push(DumpRecord {
+            schema_version: 2,
+            extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
+            repo_id: repo_id.to_string(),
+            test_selector: format!("{}::{}", file_path, test_id),
+            test_id,
+            language: "python".into(),
+            file_path: file_path.to_string(),
+            span: [span_start, span_end],
+            test_code_normalized: normalized,
+            inlined_helpers: helper_sources,
+            helper_line_spans,
+            diff_reason: None,
+            resolved_sut,
+            resolved_sut_callees,
+            module_ids,
+            module_id,
+            module_resolved,
+            sut_file_path,
+            sut_line_span,
+            static_signals: signals,
+            taint_signals,
+            assertion_sites,
+        });
+    }
+    records
 }
