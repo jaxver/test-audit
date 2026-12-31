@@ -62,6 +62,10 @@ pub struct VerifyItem {
     #[serde(default)]
     pub surviving_diffs: Vec<SurvivingDiff>,
     #[serde(default)]
+    pub mutants_run: Option<usize>,
+    #[serde(default)]
+    pub early_exit: bool,
+    #[serde(default)]
     pub elapsed_s: f64,
 }
 
@@ -227,6 +231,8 @@ mod tests {
                         before: "return x".into(),
                         after: "return None".into(),
                     }],
+                    mutants_run: None,
+                    early_exit: false,
                     elapsed_s: 0.5,
                 },
                 VerifyItem {
@@ -239,6 +245,8 @@ mod tests {
                     verdict_reason: "VERIFIED_STRONG_NEGATIVE".into(),
                     sac_counts: None,
                     surviving_diffs: vec![],
+                    mutants_run: Some(1),
+                    early_exit: true,
                     elapsed_s: 0.4,
                 },
             ],

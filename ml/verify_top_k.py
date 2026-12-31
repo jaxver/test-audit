@@ -76,6 +76,36 @@ def _map_verdict(label: str | None) -> str:
     return "verified_inconclusive"
 
 
+_XMT_RETURN = frozenset({"return-constant", "return-default", "fnvalue", "return-none", "return-empty"})
+_XMT_BRANCH = frozenset({"negate-condition", "boolean-flip", "relational-flip", "remove-not", "branch-flip", "condition"})
+_XMT_DELETE = frozenset({"delete-statement", "delete"})
+
+
+def _mutant_op(m: Any) -> str:
+    if isinstance(m, dict):
+        return str(m.get("op") or m.get("genre") or m.get("mutator") or "").lower()
+    if isinstance(m, tuple | list) and len(m) > 1:
+        return str(m[1]).lower()
+    return str(getattr(m, "op", "") or "").lower()
+
+
+def _xmt_tier(m: Any) -> int:
+    op = _mutant_op(m)
+    if op in _XMT_RETURN or op.startswith("return-") or "fnvalue" in op:
+        return 0
+    if op in _XMT_BRANCH:
+        return 1
+    if op in _XMT_DELETE:
+        return 3
+    return 2
+
+
+def order_mutants_xmt(cands: list[Any], lang: str = "python") -> list[Any]:
+    """Extreme-first ordering: coarsest return replacements, branch flips, other ops, deletions."""
+    _ = lang
+    return sorted(cands, key=_xmt_tier)
+
+
 def _copy_isolated(root: Path, prefix: str = "testaudit-verify-") -> Path:
     tmp = Path(tempfile.mkdtemp(prefix=prefix))
     dest = tmp / "repo"
@@ -99,7 +129,7 @@ def _python_bin(root: Path) -> str:
     return sys.executable
 
 
-def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int, max_mutants: int) -> dict[str, Any] | str:
+def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int, max_mutants: int, fail_fast: bool = True) -> dict[str, Any] | str:
     import py_mutator as pm
 
     py = _python_bin(root)
@@ -154,15 +184,22 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
             covered = cov_in_span
     blines = pm.body_lines(tree) & covered
     cands = pm.candidates(tree, blines)
-    # Prioritize value/branch mutants before delete-statement
-    vb_cands = [c for c in cands if c[1] in pm.VALUE_BRANCH_OPS]
-    del_cands = [c for c in cands if c[1] not in pm.VALUE_BRANCH_OPS]
-    chosen = (vb_cands + del_cands)[:max_mutants]
+    # Extreme-first: coarsest return replacements first, deletions last
+    chosen = order_mutants_xmt(cands)[:max_mutants]
     if not chosen:
         return "no_covered_mutants"
 
     s_cnt = a_cnt = c_cnt = invalid = vb_valid = ret_valid = ret_surv = del_ak = 0
     surviving_diffs: list[dict[str, Any]] = []
+    mutants_run = 0
+    early_exit = False
+    runner: Any = None
+    if sys.platform.startswith("linux"):
+        try:
+            import py_fork_runner as pfr
+            runner = pfr.ForkPytestRunner(py, work, env).start()
+        except Exception:
+            runner = None
     try:
         for idx, op, line in chosen:
             try:
@@ -170,15 +207,25 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
             except Exception:
                 invalid += 1
                 continue
+            mutants_run += 1
             target.write_text(mut_src, encoding="utf-8")
-            try:
-                rp = subprocess.run(
-                    [py, "-m", "pytest", "-q", "--no-header", "-x", test_arg],
-                    cwd=work, env=env, capture_output=True, text=True, timeout=timeout_sec, check=False,
-                )
-                raw = "caught-crash" if rp.returncode in (124, 137) else pm._classify_raw(rp.returncode, rp.stdout, rp.stderr, test_file=rel_test)
-            except subprocess.TimeoutExpired:
-                raw = "caught-crash"
+            raw = None
+            if runner is not None:
+                try:
+                    rp_out = runner.run_mutant(str(target), mut_src, test_arg, timeout_sec)
+                    raw = "caught-crash" if rp_out["returncode"] in (124, 137) else pm._classify_raw(rp_out["returncode"], rp_out["stdout"], rp_out["stderr"], test_file=rel_test)
+                except Exception:
+                    runner.close()
+                    runner = None
+            if raw is None:
+                try:
+                    rp = subprocess.run(
+                        [py, "-m", "pytest", "-q", "--no-header", "-x", test_arg],
+                        cwd=work, env=env, capture_output=True, text=True, timeout=timeout_sec, check=False,
+                    )
+                    raw = "caught-crash" if rp.returncode in (124, 137) else pm._classify_raw(rp.returncode, rp.stdout, rp.stderr, test_file=rel_test)
+                except subprocess.TimeoutExpired:
+                    raw = "caught-crash"
             if raw == "invalid":
                 invalid += 1
                 continue
@@ -195,6 +242,9 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
                     surviving_diffs.append({"file": sut_file, "line": line, "op": op, "before": before, "after": after})
                 elif raw == "caught-assert":
                     a_cnt += 1
+                    if fail_fast:
+                        early_exit = True
+                        break
                 else:
                     c_cnt += 1
             else:
@@ -203,6 +253,8 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
                 elif raw == "caught-crash":
                     c_cnt += 1
     finally:
+        if runner is not None:
+            runner.close()
         target.write_bytes(orig_bytes)
 
     label, reason, stats = classify_sac(
@@ -211,6 +263,11 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
         del_assert_kills=del_ak, surviving_diffs=surviving_diffs,
         rec=rec, test_selector=test_arg,
     )
+    stats["mutants_run"] = mutants_run
+    stats["mutants_skipped_early"] = len(chosen) - mutants_run
+    stats["early_exit"] = early_exit
+    if early_exit:
+        label, reason = "OK", "FAST_ASSERT_KILL"
     return {"label": label, "reason": reason, "stats": stats}
 
 
@@ -241,6 +298,8 @@ def _verify_rust(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutants:
     span = rec.get("sut_line_span")
     if span and len(span) == 2 and int(span[0]) > 0:
         sut_spans[sut_file] = [(int(span[0]), int(span[1]))]
+    if isinstance(listed, list) and all(isinstance(m, dict) for m in listed):
+        listed = order_mutants_xmt(listed, lang="rust")
     outcomes = rs.run_schemata_for_test(
         work, sut_file, test_sel, cov, listed,
         build_jobs=2, per_mutant_timeout=timeout_sec, sandbox_docker=False,
@@ -252,7 +311,7 @@ def _verify_rust(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutants:
     return {"label": label, "reason": reason, "stats": stats}
 
 
-def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutants: int) -> dict[str, Any] | str:
+def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutants: int, fail_fast: bool = True) -> dict[str, Any] | str:
     import csharp_mutator as cm
 
     if not shutil.which("dotnet"):
@@ -270,7 +329,7 @@ def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutant
     sut_path = work / sut_file
     orig_src = sut_path.read_text(encoding="utf-8", errors="replace")
     scoped_span, _ = cm._select_cs_sut_span(rec)
-    mutants = cm.generate_cs_mutants(orig_src, scoped_span)[:max_mutants]
+    mutants = order_mutants_xmt(cm.generate_cs_mutants(orig_src, scoped_span), lang="csharp")[:max_mutants]
     if not mutants:
         return "no_mutants"
     schemata_src, entries = cm.generate_cs_schemata(orig_src, mutants)
@@ -293,10 +352,13 @@ def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutant
             if not cm._dotnet_test_passed(cp.stdout + cp.stderr, cp.returncode):
                 return "coverage_probe_failed"
             cov_lines = {int(x.strip()) for x in cov_file.read_text(encoding="utf-8").splitlines() if x.strip().isdigit()} if cov_file.is_file() else set()
-        covered = [m for m in entries if int(m["line"]) in cov_lines]
+        covered = order_mutants_xmt([m for m in entries if int(m["line"]) in cov_lines], lang="csharp")
         if not covered:
             return "no_covered_mutants"
+        cs_run = 0
+        cs_early = False
         for m in covered:
+            cs_run += 1
             try:
                 mp = cm._run_dotnet(
                     ["dotnet", "test", str(proj), *tfm_args, "--no-build", "--nologo", "-v", "n", "--filter", flt],
@@ -319,6 +381,9 @@ def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutant
                     surviving_diffs.append({"file": sut_file, "line": int(m["line"]), "op": str(m.get("op") or "mutate"), "before": str(m.get("before") or ""), "after": str(m.get("after") or "")})
                 elif outc == "A":
                     a_cnt += 1
+                    if fail_fast:
+                        cs_early = True
+                        break
                 else:
                     c_cnt += 1
             else:
@@ -335,6 +400,11 @@ def _verify_csharp(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutant
         del_assert_kills=del_ak, surviving_diffs=surviving_diffs,
         rec=rec, test_selector=test_sel,
     )
+    stats["mutants_run"] = cs_run
+    stats["mutants_skipped_early"] = len(covered) - cs_run
+    stats["early_exit"] = cs_early
+    if cs_early:
+        label, reason = "OK", "FAST_ASSERT_KILL"
     return {"label": label, "reason": reason, "stats": stats}
 
 
@@ -403,6 +473,7 @@ def main() -> int:
     ap.add_argument("--top-k", type=int, default=10)
     ap.add_argument("--timeout", type=int, default=60)
     ap.add_argument("--max-mutants", type=int, default=5)
+    ap.add_argument("--fail-fast", action=argparse.BooleanOptionalAction, default=True)
     args = ap.parse_args()
 
     t0 = time.monotonic()
@@ -442,11 +513,11 @@ def main() -> int:
                 ts_start = time.monotonic()
                 try:
                     if lang == "python":
-                        res = _verify_python(r, root, work, args.timeout, args.max_mutants)
+                        res = _verify_python(r, root, work, args.timeout, args.max_mutants, fail_fast=args.fail_fast)
                     elif lang == "rust":
                         res = _verify_rust(r, work, args.timeout, args.max_mutants)
                     elif lang in ("csharp", "c#"):
-                        res = _verify_csharp(r, work, args.timeout, args.max_mutants)
+                        res = _verify_csharp(r, work, args.timeout, args.max_mutants, fail_fast=args.fail_fast)
                     elif lang in ("typescript", "ts", "tsx", "javascript"):
                         res = _verify_ts(r, work, args.timeout)
                     else:
@@ -480,6 +551,8 @@ def main() -> int:
                         "invalid": int(stats.get("invalid") or 0),
                     },
                     "surviving_diffs": diffs,
+                    "mutants_run": int(stats.get("mutants_run") or 0),
+                    "early_exit": bool(stats.get("early_exit", False)),
                     "elapsed_s": dt,
                 })
     finally:

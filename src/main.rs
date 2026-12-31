@@ -24,6 +24,7 @@ struct Args {
     reextract_records: bool,
     repo_id: Option<String>,
     model_endpoint: Option<String>,
+    model_bundle: Option<PathBuf>,
     model_threshold: f64,
     verify: bool,
     verify_top_k: usize,
@@ -91,6 +92,10 @@ fn parse_args() -> Args {
             args.model_endpoint = Some(take_val("--model-endpoint"));
         } else if let Some(v) = a.strip_prefix("--model-endpoint=") {
             args.model_endpoint = Some(v.to_string());
+        } else if a == "--model-bundle" {
+            args.model_bundle = Some(PathBuf::from(take_val("--model-bundle")));
+        } else if let Some(v) = a.strip_prefix("--model-bundle=") {
+            args.model_bundle = Some(PathBuf::from(v));
         } else if a == "--model-threshold" {
             let v = take_val("--model-threshold");
             args.model_threshold = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --model-threshold"));
@@ -321,6 +326,7 @@ fn check_mode(
     baseline_path: &Path,
     zero_items_applies: bool,
     model_endpoint: Option<&str>,
+    native_model: Option<&test_audit::native_xgb::NativeModel>,
     verify_cfg: Option<&VerifyConfig>,
 ) -> Result<i32, ToolError> {
     let scoped = paths.is_some();
@@ -373,8 +379,8 @@ fn check_mode(
     let mut verify_resp: Option<VerifyResponse> = None;
     let mut model_records: Option<Vec<dump::DumpRecord>> = None;
     let mut model_results: Vec<ModelFinding> = Vec::new();
-    if let Some(url) = model_endpoint {
-        let (recs, mfs) = model_findings_for(root, &candidates, url)?;
+    if model_endpoint.is_some() || native_model.is_some() {
+        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model)?;
         for f in &mfs {
             match f.tier.as_str() {
                 "block" => failures.push(Failure {
@@ -417,7 +423,7 @@ fn check_mode(
     for f in &audit {
         println!("WARN {} {} [model-audit] probability {:.3} {}", f.file_path, f.test_id, f.defect_probability, f.category);
     }
-    if model_endpoint.is_some() {
+    if model_endpoint.is_some() || native_model.is_some() {
         println!("{}: {} model audit warning(s)", CHECK, audit.len());
     }
     if let Some(resp) = &verify_resp {
@@ -564,6 +570,27 @@ fn run() -> i32 {
     if args.model_endpoint.is_some() && args.dump_pairs {
         usage_error("--model-endpoint cannot be combined with --dump-pairs");
     }
+    let native_model: Option<test_audit::native_xgb::NativeModel> = match &args.model_bundle {
+        Some(pb) => {
+            if args.model_endpoint.is_some() {
+                usage_error("--model-bundle cannot be combined with --model-endpoint");
+            }
+            if args.update_baseline {
+                usage_error("--model-bundle cannot be combined with --update-baseline");
+            }
+            if args.dump_pairs {
+                usage_error("--model-bundle cannot be combined with --dump-pairs");
+            }
+            if !pb.is_file() {
+                usage_error(&format!("--model-bundle file not found: {}", pb.display()));
+            }
+            match test_audit::native_xgb::NativeModel::from_path(pb) {
+                Ok(m) => Some(m),
+                Err(e) => { eprintln!("ERROR {}", e); return 2; }
+            }
+        }
+        None => None,
+    };
     if args.verify && (args.update_baseline || args.dump_pairs) {
         usage_error("--verify cannot be combined with --update-baseline or --dump-pairs");
     }
@@ -596,12 +623,13 @@ fn run() -> i32 {
     } else if args.update_baseline {
         update_baseline(&root, args.allow_new, &baseline_path)
     } else if !args.check {
-        if args.model_endpoint.is_some() || verify_cfg.is_some() {
+        if args.model_endpoint.is_some() || native_model.is_some() || verify_cfg.is_some() {
             run_report_with_model(
                 &root,
                 expanded.as_deref(),
                 args.json,
                 args.model_endpoint.as_deref(),
+                native_model.as_ref(),
                 args.model_threshold,
                 verify_cfg.as_ref(),
             )
@@ -609,7 +637,7 @@ fn run() -> i32 {
             report_mode(&root, expanded.as_deref(), args.json)
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg, args.model_endpoint.as_deref(), verify_cfg.as_ref())
+        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg, args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref())
     };
     match result {
         Ok(code) => code,
@@ -681,9 +709,20 @@ fn eligible_records_for(root: &Path, candidates: &[String]) -> Result<Vec<dump::
     }).collect())
 }
 
-fn model_findings_for(root: &Path, candidates: &[String], url: &str) -> Result<(Vec<dump::DumpRecord>, Vec<ModelFinding>), ToolError> {
+fn model_findings_for(
+    root: &Path,
+    candidates: &[String],
+    url: Option<&str>,
+    native: Option<&test_audit::native_xgb::NativeModel>,
+) -> Result<(Vec<dump::DumpRecord>, Vec<ModelFinding>), ToolError> {
     let eligible = eligible_records_for(root, candidates)?;
-    let findings = evaluate_model_endpoint(url, &eligible)?;
+    let findings = match native {
+        Some(model) => model.evaluate(&eligible),
+        None => match url {
+            Some(u) => evaluate_model_endpoint(u, &eligible)?,
+            None => Vec::new(),
+        },
+    };
     Ok((eligible, findings))
 }
 
@@ -692,6 +731,7 @@ fn run_report_with_model(
     paths: Option<&[String]>,
     as_json: bool,
     url: Option<&str>,
+    native: Option<&test_audit::native_xgb::NativeModel>,
     threshold: f64,
     verify_cfg: Option<&VerifyConfig>,
 ) -> Result<i32, ToolError> {
@@ -701,9 +741,10 @@ fn run_report_with_model(
         discover(root)?
     };
     let (mut found, tests) = scan_paths(root, &candidates)?;
-    let (records, results) = match url {
-        Some(u) => model_findings_for(root, &candidates, u)?,
-        None => (eligible_records_for(root, &candidates)?, Vec::new()),
+    let (records, results) = if url.is_some() || native.is_some() {
+        model_findings_for(root, &candidates, url, native)?
+    } else {
+        (eligible_records_for(root, &candidates)?, Vec::new())
     };
     let mut span_by_test: HashMap<(String, String), usize> = HashMap::new();
     for r in &records {
