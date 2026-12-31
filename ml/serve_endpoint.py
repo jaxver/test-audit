@@ -14,7 +14,8 @@ v2 artifacts (meta.json schema_version 2, feature_names = 43 v2 features): bundl
 text/text_pair pair boundary, max_len from meta) + fusion/fusion*.json XGBoost models over [z_cross, 43 features] +
 per-fold calibrators (calibration.json or meta.json "calibrators") and averages the calibrated fold probabilities.
 CPU pair micro-batches stay <= 2, or 1 when a sequence exceeds 1,024 tokens. bundle_type "v2_distilled" scores the
-4M_coderank base artifact bundled under base_4m/ plus a student XGBRegressor over [logit(p_4m), 43 v2 features]."""
+4M_coderank base artifact bundled under base_4m/ plus a student XGBRegressor over [logit(p_4m), 43 v2 features];
+bundle_type "v2_direct_xgb" uses five fold XGBClassifiers with per-fold Platt calibrators over the same features."""
 import argparse, ast, glob, hashlib, json, math, os, re, threading, types
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -610,16 +611,31 @@ class Model:
         elif self.bundle_type == "v2_distilled":
             self.student = XGBRegressor()
             self.student.load_model(str(artifacts / self.meta.get("student_file", "student.ubj")))
-            base_dir = artifacts / self.meta.get("base_dir", "base_4m")
-            self.base_meta = json.loads((base_dir / "meta.json").read_text())
-            self.base_cal = json.loads((base_dir / "calibration.json").read_text())
-            self.base_xgb = XGBClassifier()
-            self.base_xgb.load_model(str(base_dir / "model.ubj"))
-            pca = np.load(base_dir / "pca.npz")
-            self.mean, self.components = pca["mean"], pca["components"]
-            self.tok, self.model, self.device, self.pad = encoder if encoder else load_encoder("cpu")
+            self._load_base_4m(artifacts, encoder)
+        elif self.bundle_type == "v2_direct_xgb":
+            self._load_base_4m(artifacts, encoder)
+            self.direct_models = []
+            mdir = artifacts / self.meta.get("models_dir", "models")
+            for fp in sorted(mdir.glob(self.meta.get("model_glob", "model*.ubj"))):
+                x = XGBClassifier()
+                x.load_model(str(fp))
+                self.direct_models.append(x)
+            cals = self.cal.get("calibrators") or self.meta.get("calibrators")
+            if not self.direct_models or not isinstance(cals, list) or len(cals) != len(self.direct_models):
+                raise SystemExit("v2 direct_xgb bundle needs one calibrator per model")
+            self.calibrators = cals
         else:
             raise SystemExit(f"unknown v2 bundle_type: {self.bundle_type}")
+
+    def _load_base_4m(self, artifacts, encoder=None):
+        base_dir = artifacts / self.meta.get("base_dir", "base_4m")
+        self.base_meta = json.loads((base_dir / "meta.json").read_text())
+        self.base_cal = json.loads((base_dir / "calibration.json").read_text())
+        self.base_xgb = XGBClassifier()
+        self.base_xgb.load_model(str(base_dir / "model.ubj"))
+        pca = np.load(base_dir / "pca.npz")
+        self.mean, self.components = pca["mean"], pca["components"]
+        self.tok, self.model, self.device, self.pad = encoder if encoder else load_encoder("cpu")
 
     def score(self, recs):
         if self.schema_version == 2:
@@ -646,7 +662,7 @@ class Model:
             margin = self.xgb.predict(X, output_margin=True)
             cal = self.cal.get("calibrator") or self.cal
             prob = apply_calibrator(cal, margin)
-        elif self.bundle_type == "v2_distilled":
+        elif self.bundle_type in ("v2_distilled", "v2_direct_xgb"):
             tests = [r["test_code_normalized"] + ("\n" + "\n".join(r.get("inlined_helpers") or []) if r.get("inlined_helpers") else "") for r in recs]
             suts = [sut_text(r) for r in recs]
             has = [bool(s.strip()) for s in suts]
@@ -661,9 +677,15 @@ class Model:
             p4 = 1.0 / (1.0 + np.exp(-(self.base_cal["platt_coef"] * margin4 + self.base_cal["platt_intercept"])))
             p4 = np.clip(p4, 1e-6, 1.0 - 1e-6)
             p4l = np.log(p4 / (1.0 - p4))[:, None].astype(np.float32)
-            raw = self.student.predict(np.hstack([p4l, X]).astype(np.float32))
-            cal = self.cal.get("calibrator") or self.cal
-            prob = apply_calibrator(cal, raw)
+            Xst = np.hstack([p4l, X]).astype(np.float32)
+            if self.bundle_type == "v2_distilled":
+                raw = self.student.predict(Xst)
+                cal = self.cal.get("calibrator") or self.cal
+                prob = apply_calibrator(cal, raw)
+            else:
+                per = [apply_calibrator(cal, m.predict(Xst, output_margin=True))
+                       for m, cal in zip(self.direct_models, self.calibrators)]
+                prob = np.mean(per, axis=0)
         else:
             pairs = [pair_texts_v2(r) for r in recs]
             z = _v2_cross_margins(self.cross, pairs)
