@@ -38,18 +38,27 @@ def threshold(v):
     return None if v is None else float(v)
 
 
+def per_language_offsets(raw):
+    if not isinstance(raw, dict):
+        return {}
+    if isinstance(raw.get("per_language_offsets"), dict):
+        raw = raw["per_language_offsets"]
+    return {str(k): float(v) for k, v in raw.items() if isinstance(v, int | float) and not isinstance(v, bool)}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bundle-dir", required=True)
     ap.add_argument("--tau-by-lang", default=None)
+    ap.add_argument("--per-lang-offsets", default=None)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     bdir = Path(args.bundle_dir)
     meta = json.loads((bdir / "meta.json").read_text())
     cal = json.loads((bdir / "calibration.json").read_text())
     feature_names = list(meta.get("feature_names") or [])
-    if len(feature_names) != 36:
-        raise SystemExit(f"expected 36 feature_names, got {len(feature_names)}")
+    if len(feature_names) not in (36, 43):
+        raise SystemExit(f"expected 36 or 43 feature_names, got {len(feature_names)}")
     mdir = bdir / meta.get("models_dir", "models")
     glob_pat = meta.get("model_glob", "model*.ubj")
     paths = sorted(mdir.glob(glob_pat), key=lambda p: int(re.search(r"(\d+)", p.stem).group(1)) if re.search(r"(\d+)", p.stem) else 0)
@@ -86,6 +95,11 @@ def main():
                 "tau_block": threshold(entry.get("tau_block")),
                 "tau_audit": threshold(entry.get("tau_audit")),
             }
+    offsets = {}
+    if args.per_lang_offsets:
+        offsets = per_language_offsets(json.loads(Path(args.per_lang_offsets).read_text()))
+    elif cal.get("per_language_offsets"):
+        offsets = per_language_offsets(cal.get("per_language_offsets"))
     out = {
         "schema_version": 2,
         "feature_names": feature_names,
@@ -93,6 +107,7 @@ def main():
         "tau_block": tau_block,
         "tau_audit": tau_audit,
         "tau_by_language": tau_by_lang,
+        "per_language_offsets": offsets,
         "models": models,
     }
     out_path = Path(args.out)

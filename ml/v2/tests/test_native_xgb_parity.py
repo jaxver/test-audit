@@ -134,10 +134,12 @@ def python_scores(recs, bdir, tpath):
     cals = cal["calibrators"]
     feats_list = [SE.v2_feature_dict(r) for r in recs]
     X = np.array([[float(fd[n]) for n in names] for fd in feats_list], dtype=np.float32)
+    raw_offsets = cal.get("per_language_offsets") or {}
+    offsets = np.array([float(raw_offsets.get(r.get("language", ""), 0.0)) for r in recs], dtype=float) if raw_offsets else None
     per = []
     for m, c in zip(models, cals):
         margins = m.predict(X, output_margin=True)
-        per.append(SE.apply_calibrator(c, margins))
+        per.append(SE.apply_calibrator(c, margins, offsets))
     probs = np.mean(per, axis=0)
     raw_tau = json.loads(tpath.read_text()) if tpath.is_file() else {}
     by_lang = {}
@@ -316,3 +318,279 @@ def test_native_xgb_shap_parity(tmp_path):
     assert reasons, f"missing REASONS lines\n{output}"
     for r in sorted(reasons, key=lambda x: float(x["probability"]), reverse=True)[:3]:
         print(f"REASONS sample i={r['i']} p={float(r['probability']):.4f}: {r['reasons']}")
+
+
+def base_v2_record(language="python", test_id="test_value", **over):
+    rec = {
+        "file_path": "pkg/tests/test_sample.py",
+        "test_id": test_id,
+        "language": language,
+        "test_code_normalized": "def test_value():\n    assert compute(1) == 2",
+        "inlined_helpers": [],
+        "resolved_sut": [{"path": "pkg/mod.py", "symbol": "compute", "code": "def compute(x): return x + 1"}],
+        "resolved_sut_callees": [],
+        "static_signals": {"assertions": 1, "mock_setups": 0, "mock_verifies": 0, "cannot_fail": False, "rules": []},
+        "taint_signals": {
+            "mock_passthrough_assert_count": 1, "mock_passthrough_ratio": 0.25,
+            "sut_branch_count": 3, "test_distinct_sut_calls": 1, "mock_targets_resolved_sut": True,
+        },
+        "schema_version": 2,
+    }
+    rec.update(over)
+    return rec
+
+
+def mutate_v22_taint(recs):
+    for idx, rec in enumerate(recs):
+        taint = dict(rec.get("taint_signals") or {})
+        taint["wildcard_mock_verify_count"] = idx % 3
+        taint["sut_stateful_observer_assert_count"] = (idx // 2) % 4
+        taint["guarded_or_unawaited_assert_count"] = idx % 5
+        taint["delegated_helper_assert_count"] = (idx + 1) % 3
+        taint["read_mock_verify_count"] = (idx * 2) % 4
+        taint["reflection_metadata_only"] = idx % 2 == 0
+        taint["constructor_getter_tautology"] = idx % 4 == 0
+        rec["taint_signals"] = taint
+    return recs
+
+
+def make_v22_bundle(tmp_path, recs, offsets):
+    import serve_endpoint as SE
+    from xgboost import XGBClassifier
+
+    names = list(SE.V22_CLEAN_FEATURE_NAMES)
+    assert len(names) == 43
+    bdir = tmp_path / "v22_bundle"
+    (bdir / "models").mkdir(parents=True)
+    X = np.array([[SE.v2_feature_dict(r)[n] for n in names] for r in recs], dtype=np.float32)
+    y = np.array([1 if (r["taint_signals"]["reflection_metadata_only"] or r["taint_signals"]["wildcard_mock_verify_count"] >= 1) else 0
+                  for r in recs], dtype=int)
+    if len(set(y.tolist())) < 2:
+        y[0] = 1 - y[0]
+    cals = []
+    for k in range(2):
+        clf = XGBClassifier(n_estimators=4, max_depth=2, learning_rate=0.3, random_state=k, eval_metric="logloss")
+        clf.fit(X, y)
+        clf.save_model(str(bdir / "models" / f"model{k}.ubj"))
+        cals.append({"kind": "platt", "coef": 0.8 + 0.1 * k, "intercept": -0.15})
+    meta = {
+        "schema_version": 2, "bundle_type": "v2_direct_xgb", "feature_set": "v22_clean",
+        "feature_names": names, "models_dir": "models", "model_glob": "model*.ubj",
+    }
+    cal = {
+        "calibrators": cals, "tau_block": None, "tau_audit": 0.5,
+        "per_language_offsets": offsets,
+    }
+    (bdir / "meta.json").write_text(json.dumps(meta))
+    (bdir / "calibration.json").write_text(json.dumps(cal))
+    return bdir
+
+
+def test_v22_clean_export_and_parity_with_offsets(tmp_path):
+    pool = pool_path()
+    if not pool.is_file():
+        pytest_skip(f"train pool missing: {pool}")
+    sampled = sample_records(pool)
+    recs = []
+    for lang in LANGS:
+        assert len(sampled[lang]) == PER_LANG, f"missing {lang} records"
+        recs.extend(sampled[lang])
+    mutate_v22_taint(recs)
+    offsets = {"python": 0.7, "csharp": -0.5, "typescript": 0.35, "rust": -0.25}
+    bdir = make_v22_bundle(tmp_path, recs, offsets)
+    bundle_path = tmp_path / "native_v22.json"
+    tau_file = tmp_path / "empty_tau.json"
+    tau_file.write_text("{}")
+    exporter = str(REPO / "ml/v2/export_native_bundle.py")
+    subprocess.run([sys.executable, exporter, "--bundle-dir", str(bdir),
+                    "--tau-by-lang", str(tau_file), "--out", str(bundle_path)],
+                   check=True, capture_output=True, text=True)
+    exported = json.loads(bundle_path.read_text())
+    assert len(exported["feature_names"]) == 43
+    assert exported["per_language_offsets"] == offsets
+    override_path = tmp_path / "offsets.json"
+    override_offsets = {"python": -0.3, "csharp": 0.6}
+    override_path.write_text(json.dumps({"per_language_offsets": override_offsets}))
+    out_override = tmp_path / "native_v22_override.json"
+    subprocess.run([sys.executable, exporter, "--bundle-dir", str(bdir),
+                    "--per-lang-offsets", str(override_path), "--out", str(out_override)],
+                   check=True, capture_output=True, text=True)
+    assert json.loads(out_override.read_text())["per_language_offsets"] == override_offsets
+
+    parity_recs = []
+    for li in range(len(LANGS)):
+        parity_recs.extend(recs[li * PER_LANG: li * PER_LANG + 3])
+    input_path = tmp_path / "v22_records.jsonl"
+    with open(input_path, "w", encoding="utf-8") as fh:
+        for r in parity_recs:
+            fh.write(json.dumps(r) + "\n")
+    ref_probs, ref_tiers, _, names = python_scores(parity_recs, bdir, tau_file)
+    assert len(names) == 43
+    output = run_rust_test("native_xgb::tests::parity_from_env", bundle_path, input_path)
+    scores = parse_tagged(output, "SCORE")
+    assert len(scores) == len(parity_recs), f"expected {len(parity_recs)} scores, got {len(scores)}\n{output}"
+    max_diff = 0.0
+    for i, (s, ref) in enumerate(zip(scores, ref_probs)):
+        d = abs(float(s["score"]) - ref)
+        max_diff = max(max_diff, d)
+        assert s["tier"] == ref_tiers[i], f"tier mismatch at {i}: {s['tier']} != {ref_tiers[i]}"
+    print(f"V22 PARITY n={len(parity_recs)} max_abs_diff={max_diff:.3e}")
+    assert max_diff < 1e-6, f"v22 parity max_abs_diff {max_diff} >= 1e-6"
+
+
+def test_serve_endpoint_v22_offsets_and_tau_by_language(tmp_path):
+    import serve_endpoint as SE
+    from xgboost import XGBClassifier
+
+    rng = np.random.default_rng(7)
+    names = list(SE.V22_CLEAN_FEATURE_NAMES)
+    X = rng.normal(size=(30, len(names))).astype(np.float32)
+    y = (rng.random(30) < 0.4).astype(int)
+    clf = XGBClassifier(n_estimators=2, max_depth=2, random_state=1, eval_metric="logloss").fit(X, y)
+    bdir = tmp_path / "v2xgb"
+    bdir.mkdir()
+    clf.save_model(str(bdir / "model.ubj"))
+    offsets = {"python": 0.6, "csharp": -0.4, "typescript": 0.2}
+    tau_by_lang = {
+        "python": {"tau_block": 1.0, "tau_audit": None},
+        "csharp": {"tau_block": 1.0, "tau_audit": 1.0},
+        "typescript": {"tau_block": None, "tau_audit": None},
+    }
+    (bdir / "meta.json").write_text(json.dumps({
+        "schema_version": 2, "model": "v22_xgb", "bundle_type": "v2_xgb", "feature_names": names}))
+    cal = {
+        "platt_coef": 0.9, "platt_intercept": -0.1, "tau_block": 0.0, "tau_audit": 0.0,
+        "per_language_offsets": offsets, "tau_by_language": tau_by_lang,
+    }
+    (bdir / "calibration.json").write_text(json.dumps(cal))
+    scorer = SE.Model(bdir, bdir / "calibration.json")
+    recs = [base_v2_record(lang, test_id=f"test_{lang}") for lang in ("python", "csharp", "typescript", "rust")]
+    out = scorer.score(recs)
+    assert [row["tier"] for row in out] == ["audit", "ok", "block", "block"]
+    for rec, row in zip(recs, out):
+        Xv = np.array([SE.v2_vector(rec, scorer.feature_names)], dtype=np.float32)
+        margin = scorer.xgb.predict(Xv, output_margin=True)
+        expected = float(SE.apply_calibrator(cal, margin, np.array([offsets.get(rec["language"], 0.0)]))[0])
+        assert abs(row["defect_probability"] - expected) < 1e-9
+        base = float(SE.apply_calibrator(cal, margin)[0])
+        assert abs(row["defect_probability"] - base) > 1e-3 if rec["language"] in offsets else True
+
+
+def test_v2_cascade_fixed_tau_route_determinism(tmp_path):
+    import serve_endpoint as SE
+    import torch
+
+    names = list(SE.V22_CLEAN_FEATURE_NAMES)
+    recs = [
+        base_v2_record(
+            lang, test_id=f"test_{lang}_{i}",
+            static_signals={"assertions": i + 1, "mock_setups": i, "mock_verifies": i % 2,
+                            "cannot_fail": False, "rules": []},
+            taint_signals={"mock_passthrough_assert_count": i, "mock_passthrough_ratio": 0.1 * i,
+                           "sut_branch_count": i + 1, "test_distinct_sut_calls": i,
+                           "mock_targets_resolved_sut": i % 2 == 0},
+        )
+        for i, lang in enumerate(("python", "csharp", "typescript"))
+    ]
+    from xgboost import XGBClassifier
+    rng = np.random.default_rng(11)
+    X = rng.normal(size=(40, len(names))).astype(np.float32)
+    y = (rng.random(40) < 0.5).astype(int)
+    stage1_clf = XGBClassifier(n_estimators=4, max_depth=2, random_state=2, eval_metric="logloss").fit(X, y)
+    cascade_root = tmp_path / "cascade"
+    stage1_root = cascade_root / "stage1"
+    (stage1_root / "models").mkdir(parents=True)
+    stage1_clf.save_model(str(stage1_root / "models/model0.ubj"))
+    (stage1_root / "meta.json").write_text(json.dumps({
+        "schema_version": 2, "model": "stage1", "bundle_type": "v2_direct_xgb",
+        "feature_names": names, "include_logit_p4": False, "models_dir": "models", "model_glob": "model*.ubj"}))
+    (stage1_root / "calibration.json").write_text(json.dumps({
+        "calibrators": [{"kind": "platt", "coef": 1.1, "intercept": -0.2}],
+        "tau_block": None, "tau_audit": 0.5}))
+    stage1 = SE.Model(stage1_root, stage1_root / "calibration.json")
+    p1 = [row["defect_probability"] for row in stage1.score(recs)]
+    assert max(p1) - min(p1) > 1e-4, p1
+    tau_mid = (max(p1) + min(p1)) / 2.0
+
+    class FakeTokenizer:
+        pad_token_id = 0
+
+        def __call__(self, text, text_pair=None, add_special_tokens=True, truncation=True, max_length=2048, **kwargs):
+            def enc(t):
+                return [1] + [min(90, 1 + (ord(c) % 50)) for c in str(t)[:max(0, max_length - 3)]] + [2]
+            if text_pair is None:
+                ids = enc(text)
+            else:
+                ids = enc(text) + enc(text_pair)
+                if truncation:
+                    ids = ids[:max_length]
+            return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    seen = []
+
+    class CountingCross(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.scale = scale
+
+        def forward(self, input_ids=None, attention_mask=None, **kwargs):
+            seen.append(int(input_ids.shape[0]))
+            mask = attention_mask.float() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.float32)
+            mean = (input_ids.float() * mask).sum(1) / mask.sum(1).clamp(min=1)
+            return (mean - 45.0) * self.scale
+
+    class FakeFusion:
+        def __init__(self, alpha):
+            self.alpha = alpha
+
+        def predict_proba(self, X):
+            z = X[:, 0]
+            rest = X[:, 1:].mean(1)
+            p = 1.0 / (1.0 + np.exp(-(self.alpha * z + 0.1 * rest)))
+            return np.stack([1.0 - p, p], axis=1)
+
+    cross = {
+        "tok": FakeTokenizer(), "pad": 0, "models": [CountingCross(0.05), CountingCross(0.07)],
+        "fusion": [FakeFusion(0.5), FakeFusion(0.3)], "max_len": 2048, "device": "cpu",
+    }
+    (cascade_root / "meta.json").write_text(json.dumps({
+        "schema_version": 2, "model": "cascade_test", "feature_names": names,
+        "stage1_dir": "stage1", "tau_route": tau_mid}))
+    cascade_cal = {
+        "calibrators": [{"kind": "platt", "coef": 1.1, "intercept": -0.2},
+                         {"kind": "platt", "coef": 0.8, "intercept": 0.1}],
+        "tau_block": None, "tau_audit": 0.7,
+        "per_language_offsets": {"python": 0.2, "csharp": -0.3, "typescript": 0.1},
+    }
+    (cascade_root / "calibration.json").write_text(json.dumps(cascade_cal))
+    scorer = SE.Model(cascade_root, cascade_root / "calibration.json", cross_loader=lambda m, b: cross)
+    assert scorer.bundle_type == "v2_cascade"
+    out_batch = scorer.score(recs)
+    routed = [i for i, p in enumerate(p1) if p >= tau_mid]
+    unrouted = [i for i, p in enumerate(p1) if p < tau_mid]
+    assert routed and unrouted, p1
+    assert sum(seen) == len(routed) * len(cross["models"]), (seen, routed)
+    for i in unrouted:
+        assert abs(out_batch[i]["defect_probability"] - p1[i]) < 1e-12
+    pairs = [SE.pair_texts_v2(recs[i]) for i in routed]
+    z = SE._v2_cross_margins(cross, pairs)
+    Xr = np.array([SE.v2_vector(recs[i], scorer.feature_names) for i in routed], dtype=np.float32)
+    offs = np.array([scorer.per_language_offsets.get(recs[i]["language"], 0.0) for i in routed], dtype=float)
+    per_fold = []
+    for k in range(len(cross["fusion"])):
+        Xk = np.hstack([z[k][:, None].astype(np.float32), Xr])
+        p_raw = np.clip(cross["fusion"][k].predict_proba(Xk)[:, 1], 1e-6, 1.0 - 1e-6)
+        margin = np.log(p_raw / (1.0 - p_raw)).astype(np.float32)
+        per_fold.append(SE.apply_calibrator(cascade_cal["calibrators"][k], margin, offs))
+    expected_routed = np.mean(per_fold, axis=0)
+    for idx, expected in zip(routed, expected_routed):
+        assert abs(out_batch[idx]["defect_probability"] - float(expected)) < 1e-6
+    for i, rec in enumerate(recs):
+        alone = scorer.score([rec])[0]["defect_probability"]
+        assert abs(alone - out_batch[i]["defect_probability"]) < 1e-6, (i, alone, out_batch[i])
+    seen.clear()
+    scorer.tau_route = max(p1) + 0.5
+    out_zero = scorer.score(recs)
+    assert seen == [], seen
+    for i, row in enumerate(out_zero):
+        assert abs(row["defect_probability"] - p1[i]) < 1e-12
