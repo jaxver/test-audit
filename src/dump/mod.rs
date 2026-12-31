@@ -1,6 +1,7 @@
 #![warn(clippy::all)]
 
 mod csharp;
+pub mod fields;
 mod python;
 mod rust;
 pub mod rollup;
@@ -1655,5 +1656,25 @@ def test_company_not_wildcard(mock_client):
             "assertDefined",
         );
         assert_eq!(to_throw.delegated_helper_assert_count, 0, "{to_throw:?}");
+    }
+
+    #[test]
+    fn v3_return_field_projection_populates_taint_signals() {
+        let root = temp_repo("v3-fields");
+        write_file(
+            &root,
+            "src/summary.rs",
+            "pub struct OrderSummary {\n    pub total: i32,\n    pub tax: i32,\n    pub currency: String,\n}\npub fn build(total: i32, tax: i32) -> OrderSummary {\n    OrderSummary { total, tax, currency: \"USD\".into() }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_summary() {\n        let res = build(1, 2);\n        assert_eq!(res.total, 1);\n        assert_eq!(res.tax, 2);\n    }\n}\n",
+        );
+        let records = build_records(&root, "repo").unwrap();
+        let rec = records
+            .iter()
+            .find(|r| r.test_id == "tests::checks_summary")
+            .expect("summary test");
+        assert_eq!(rec.taint_signals.sut_return_fields, vec!["currency", "tax", "total"]);
+        assert_eq!(rec.taint_signals.observed_return_fields, vec!["tax", "total"]);
+        assert_eq!(rec.schema_version, 2);
+        assert_eq!(rec.extractor_version, CURRENT_EXTRACTOR_VERSION);
+        let _ = fs::remove_dir_all(&root);
     }
 }
