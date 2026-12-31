@@ -2,8 +2,9 @@
 
 use super::{
     cap_callees, collect_node_ranges, extract_callee_tokens, is_skipped_build_dir, is_thin_wrapper,
-    line_span, module_fields, named_noncomment, node_text, read_utf8_strip_bom, slice_without,
-    sut_fields, taint::compute_taint_signals, walk_tree_nodes, DumpRecord, StaticSignals, SutEntry,
+    line_span, module_fields, named_noncomment, node_text, observer_queries, read_utf8_strip_bom,
+    slice_without, sut_fields, taint::compute_taint_signals, take_resolved_observers, walk_tree_nodes,
+    DumpRecord, StaticSignals, SutEntry,
 };
 use crate::rules::ToolError;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1197,7 +1198,7 @@ fn walk_ts_tests(
                             }
                         }
 
-                        let (resolved_sut, sut_counts) = resolve_ts_test(&call_info, bindings, idx);
+                        let (mut resolved_sut, sut_counts) = resolve_ts_test(&call_info, bindings, idx);
                         let raw_test_txt = node_text(&node, src);
                         let is_type_only = (raw_test_txt.contains("expectTypeOf(")
                             || raw_test_txt.contains("expectTypeOf<")
@@ -1246,6 +1247,30 @@ fn walk_ts_tests(
                                         code: sym.code.clone(),
                                         line_span: sym.line_span,
                                     });
+                                }
+                            }
+                        }
+                        let queries = observer_queries(&normalized, &resolved_sut, &raw_callees, &["expect(", "assert"]);
+                        raw_callees.extend(take_resolved_observers(&mut resolved_sut, &queries));
+                        for q in queries {
+                            for entry in &resolved_sut {
+                                let cls = entry.symbol.split_once('.').map(|(c, _)| c);
+                                let mut hit_id = cls
+                                    .and_then(|c| idx.file_methods.get(&(entry.path.clone(), c.to_string())))
+                                    .and_then(|m| m.get(&q).copied());
+                                if hit_id.is_none() {
+                                    hit_id = idx.resolve_export_symbol(&entry.path, &q, 0);
+                                }
+                                if let Some(cid) = hit_id {
+                                    let sym = &idx.symbols[cid];
+                                    if sym.path == entry.path {
+                                        raw_callees.push(SutEntry {
+                                            path: sym.path.clone(),
+                                            symbol: sym.symbol.clone(),
+                                            code: sym.code.clone(),
+                                            line_span: sym.line_span,
+                                        });
+                                    }
                                 }
                             }
                         }

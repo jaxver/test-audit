@@ -7,3 +7,4 @@ pub mod discover;
 pub mod dump;
 pub mod model;
 pub mod verify;
+pub mod native_xgb;
