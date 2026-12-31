@@ -10,7 +10,7 @@ Stage B: 5-fold supervised fitting (StratifiedGroupKFold was fixed in the pool);
 Backbones: gte = Alibaba-NLP/gte-reranker-modernbert-base (149M, Apache 2.0);
            coderank = nomic-ai/CodeRankEmbed (137M, MIT).
 usage: train_cross_student.py --smoke --backbone {gte|coderank} | --pool v2_train_pool.jsonl --out DIR [--skipped PATH]"""
-import argparse, copy, glob, json, math, os, sys, time, types
+import argparse, copy, glob, json, math, os, sys, time
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +25,11 @@ sys.path.insert(0, str(HERE.parent))
 import calibrate  # noqa: E402
 import hillclimb  # noqa: E402
 import v2_features  # noqa: E402
+from backbones.nomic_bert_fast import (  # noqa: E402
+    LengthBucketBatchSampler,
+    NomicBertModel,
+    collate_encoded_batch,
+)
 
 MODELS = {"gte": "Alibaba-NLP/gte-reranker-modernbert-base", "coderank": "nomic-ai/CodeRankEmbed"}
 MAX_LEN = 2048
@@ -38,54 +43,22 @@ def _snapshot(repo_id):
     return p[0]
 
 
-def _sdpa_attention_forward(self, hidden_states, attention_mask=None, position_ids=None, past_key_value=None,
-                            output_attentions=False, use_cache=False, is_padded_inputs=True,
-                            cu_seqlens=None, max_seq_len=None):
-    past_len = past_key_value[1] if past_key_value is not None else 0
-    qkv = self.Wqkv(hidden_states)
-    qkv = qkv.reshape(hidden_states.shape[0], hidden_states.shape[1], 3, self.num_heads, self.head_dim)
-    if self.rotary_emb_dim > 0:
-        if self.rotary_head_dim:
-            qkv = qkv.permute(0, 3, 2, 1, 4)
-        qkv = self.rotary_emb(qkv, seqlen_offset=past_len)
-        if self.rotary_head_dim:
-            qkv = qkv.permute(0, 3, 2, 1, 4)
-    query, key, value = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-    query, key, value = query.permute(0, 2, 1, 3), key.permute(0, 2, 1, 3), value.permute(0, 2, 1, 3)
-    mask = attention_mask
-    if mask is not None and mask.dtype != query.dtype:
-        mask = mask.to(dtype=query.dtype)
-    attn = F.scaled_dot_product_attention(query, key, value, attn_mask=mask,
-                                          dropout_p=self.drop.p if self.training else 0.0,
-                                          is_causal=self.causal)
-    attn = attn.permute(0, 2, 1, 3).reshape(hidden_states.shape[0], hidden_states.shape[1], self.embed_dim)
-    return self.out_proj(attn)
-
-
 def load_backbone(name, device, head_mode="pretrained"):
     path = _snapshot(MODELS[name])
-    trust = name == "coderank"
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=trust)
-    use_reranker_head = name == "gte" and head_mode == "pretrained"
+    if name == "coderank":
+        tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
+        model = NomicBertModel.from_pretrained(path, dtype=dtype, device=device, log_backend=False)
+        model.eval()
+        return tok, model, dtype
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
+    use_reranker_head = head_mode == "pretrained"
     if use_reranker_head:
         model = AutoModelForSequenceClassification.from_pretrained(
             path, num_labels=1, trust_remote_code=False, dtype=dtype,
         ).to(device).eval()
     else:
-        model = AutoModel.from_pretrained(path, trust_remote_code=trust, dtype=dtype).to(device).eval()
-    if trust:
-        if not hasattr(model, "get_extended_attention_mask"):
-            def _geam(self, attention_mask, input_shape, device_=None, dtype_=None):
-                ext = attention_mask[:, None, None, :] if attention_mask.dim() == 2 else attention_mask
-                dt = dtype_ or self.dtype
-                return (1.0 - ext.to(dt)) * torch.finfo(dt).min
-            model.get_extended_attention_mask = types.MethodType(_geam, model)
-        if not hasattr(model, "get_head_mask"):
-            model.get_head_mask = types.MethodType(lambda self, head_mask, n, is_attention_chunked=False: [None] * n, model)
-        for sub in model.modules():
-            if hasattr(sub, "Wqkv") and hasattr(sub, "rotary_emb_dim"):
-                sub.forward = types.MethodType(_sdpa_attention_forward, sub)
+        model = AutoModel.from_pretrained(path, trust_remote_code=False, dtype=dtype).to(device).eval()
     model.eval()
     return tok, model, dtype
 
@@ -136,11 +109,26 @@ def _cap_head_tail(tok, text, cap=768):
     return head + "\n...\n" + tail
 
 
-def encode(tok, recs, max_len=MAX_LEN, test_cap=768):
+def _encode_items(tok, recs, max_len=MAX_LEN, test_cap=768):
     pairs = [v2_features.pair_texts_assertion_first(r) for r in recs]
     firsts = [_cap_head_tail(tok, p[0], cap=test_cap) for p in pairs]
-    return tok(firsts, [p[1] for p in pairs], padding=True, truncation="only_second",
-               max_length=max_len, return_tensors="pt")
+    enc = tok(firsts, [p[1] for p in pairs], truncation="only_second", max_length=max_len)
+    keys = [k for k, v in enc.items() if isinstance(v, list) and len(v) == len(recs)]
+    return [{k: np.asarray(enc[k][i], dtype=np.int32) for k in keys} for i in range(len(recs))]
+
+
+def _pad_multiple(device):
+    return 64 if getattr(device, "type", str(device)) == "cuda" else 1
+
+
+def encode(tok, recs, max_len=MAX_LEN, test_cap=768, pad_to_multiple=1):
+    items = _encode_items(tok, recs, max_len=max_len, test_cap=test_cap)
+    return collate_encoded_batch(items, pad_token_id=tok.pad_token_id or 0,
+                                 pad_to_multiple=pad_to_multiple, max_len=max_len)
+
+
+def _move(enc, device):
+    return {k: (v.to(device) if v is not None else None) for k, v in enc.items()}
 
 
 def margin_of(model, enc):
@@ -195,7 +183,8 @@ def fusion_oof(rows, z_margin, y, fold, params=None, feature_set="v2_43", row_we
     return p
 
 
-def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, seed=0, log_every=1, row_weights=None):
+def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, seed=0, log_every=1,
+                row_weights=None, encoded=None):
     torch.manual_seed(seed)
     if head_only:
         for p in model.parameters():
@@ -212,25 +201,41 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=lr)
     model.train()
-    rng = np.random.default_rng(seed)
+    if encoded is None:
+        encoded = _encode_items(tok, [r["record"] for r in rows])
+    lengths = [len(it["input_ids"]) for it in encoded]
+    sampler = LengthBucketBatchSampler(lengths, batch, seed=seed, shuffle=True, drop_last=False)
+    pad_mult = _pad_multiple(device)
+    pad_id = tok.pad_token_id or 0
     losses = []
-    for step in range(steps):
-        idx = rng.choice(len(rows), min(batch, len(rows)), replace=False)
-        batch_rows = [rows[i] for i in idx]
-        enc = {k: v.to(device) for k, v in encode(tok, [r["record"] for r in batch_rows]).items()}
-        y = torch.tensor([r["y"] for r in batch_rows], dtype=torch.float32, device=device)
-        kr = [r.get("assert_kill_rate", float("nan")) for r in batch_rows]
-        kill = torch.tensor([float("nan") if k is None else float(k) for k in kr], dtype=torch.float32, device=device)
-        opt.zero_grad()
-        bw = None
-        if row_weights is not None:
-            bw = torch.tensor([float(row_weights[i]) for i in idx], dtype=torch.float32, device=device)
-        loss = dual_loss(model(**enc), y, kill, sample_weight=bw)
-        loss.backward()
-        opt.step()
-        losses.append(float(loss.detach()))
-        if log_every and (step % log_every == 0 or step == steps - 1):
-            print(f"  step {step + 1}/{steps} loss {loss:.4f}", flush=True)
+    step = 0
+    epoch = 0
+    while step < steps:
+        sampler.set_epoch(epoch)
+        for idx in sampler:
+            if step >= steps:
+                break
+            idx = np.asarray(idx)
+            batch_rows = [rows[i] for i in idx]
+            enc = collate_encoded_batch([encoded[i] for i in idx], pad_token_id=pad_id,
+                                        pad_to_multiple=pad_mult, max_len=MAX_LEN)
+            enc = _move(enc, device)
+            y = torch.tensor([r["y"] for r in batch_rows], dtype=torch.float32, device=device)
+            kr = [r.get("assert_kill_rate", float("nan")) for r in batch_rows]
+            kill = torch.tensor([float("nan") if k is None else float(k) for k in kr],
+                                dtype=torch.float32, device=device)
+            opt.zero_grad()
+            bw = None
+            if row_weights is not None:
+                bw = torch.tensor([float(row_weights[i]) for i in idx], dtype=torch.float32, device=device)
+            loss = dual_loss(model(**enc), y, kill, sample_weight=bw)
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.detach()))
+            step += 1
+            if log_every and ((step - 1) % log_every == 0 or step == steps):
+                print(f"  step {step}/{steps} loss {loss:.4f}", flush=True)
+        epoch += 1
     return losses
 
 
@@ -275,35 +280,62 @@ def load_skipped(path, exclude_repos=()):
     return rows
 
 
-def stage_a_train(model, tok, rows, device, steps=100, batch=8, lr=3e-5, seed=0):
+def stage_a_train(model, tok, rows, device, steps=100, batch=8, lr=3e-5, seed=0, encoded=None):
     """Pre-finetune sigmoid(logit) toward survival = 1 - assert_kill_rate on repo-disjoint skipped rows."""
     model.train()
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr)
-    rng = np.random.default_rng(seed)
+    if encoded is None:
+        encoded = _encode_items(tok, [r["record"] for r in rows])
+    lengths = [len(it["input_ids"]) for it in encoded]
+    sampler = LengthBucketBatchSampler(lengths, batch, seed=seed, shuffle=True, drop_last=False)
+    pad_mult = _pad_multiple(device)
+    pad_id = tok.pad_token_id or 0
     losses = []
-    for step in range(steps):
-        idx = rng.choice(len(rows), min(batch, len(rows)), replace=False)
-        batch_rows = [rows[i] for i in idx]
-        enc = {k: v.to(device) for k, v in encode(tok, [r["record"] for r in batch_rows]).items()}
-        surv = torch.tensor([1.0 - r["kill_rate"] for r in batch_rows], dtype=torch.float32, device=device)
-        opt.zero_grad()
-        loss = F.smooth_l1_loss(torch.sigmoid(model(**enc).float()), surv)
-        loss.backward()
-        opt.step()
-        losses.append(float(loss))
-        if step % max(1, steps // 5) == 0 or step == steps - 1:
-            print(f"  stageA step {step + 1}/{steps} loss {float(loss):.4f}", flush=True)
+    step = 0
+    epoch = 0
+    while step < steps:
+        sampler.set_epoch(epoch)
+        for idx in sampler:
+            if step >= steps:
+                break
+            idx = np.asarray(idx)
+            batch_rows = [rows[i] for i in idx]
+            enc = collate_encoded_batch([encoded[i] for i in idx], pad_token_id=pad_id,
+                                        pad_to_multiple=pad_mult, max_len=MAX_LEN)
+            enc = _move(enc, device)
+            surv = torch.tensor([1.0 - r["kill_rate"] for r in batch_rows], dtype=torch.float32, device=device)
+            opt.zero_grad()
+            loss = F.smooth_l1_loss(torch.sigmoid(model(**enc).float()), surv)
+            loss.backward()
+            opt.step()
+            losses.append(float(loss))
+            step += 1
+            if (step - 1) % max(1, steps // 5) == 0 or step == steps:
+                print(f"  stageA step {step}/{steps} loss {float(loss):.4f}", flush=True)
+        epoch += 1
     return losses
 
 
-def margins_all(model, tok, records, device, batch=16, max_len=MAX_LEN):
+def margins_all(model, tok, records, device, batch=16, max_len=MAX_LEN, encoded=None):
     model.eval()
-    out = []
+    if not records:
+        return np.zeros(0, np.float32)
+    if encoded is None:
+        encoded = _encode_items(tok, records, max_len=max_len)
+    lengths = [len(it["input_ids"]) for it in encoded]
+    sampler = LengthBucketBatchSampler(lengths, batch, shuffle=False, drop_last=False)
+    pad_mult = _pad_multiple(device)
+    pad_id = tok.pad_token_id or 0
+    out = np.zeros(len(records), np.float32)
     with torch.no_grad():
-        for i in range(0, len(records), batch):
-            enc = {k: v.to(device) for k, v in encode(tok, records[i:i + batch], max_len).items()}
-            out.append(model(**enc).detach().float().cpu().numpy())
-    return np.concatenate(out).astype(np.float32) if out else np.zeros(0, np.float32)
+        for idx in sampler:
+            idx = np.asarray(idx)
+            enc = collate_encoded_batch([encoded[i] for i in idx], pad_token_id=pad_id,
+                                        pad_to_multiple=pad_mult, max_len=max_len)
+            enc = _move(enc, device)
+            vals = model(**enc).detach().float().cpu().numpy().reshape(-1)
+            out[idx] = vals
+    return out
 
 
 def fusion_fold_margins(rows, z_margin, y, fold, params=None, device="cpu", n_folds=5,
@@ -421,6 +453,9 @@ def run_training(args):
             print(f"stage A done in {stage_a_info['seconds']:.1f}s loss {losses[0]:.4f}->{losses[-1]:.4f}", flush=True)
 
     records_all = [r["record"] for r in rows]
+    t0 = time.time()
+    encoded_all = _encode_items(tok, records_all)
+    print(f"pre-tokenized {len(encoded_all)} rows in {time.time() - t0:.1f}s", flush=True)
     z_margins = np.zeros((5, len(rows)), np.float32)
     fold_models, fold_seconds = [], []
     per_fold_train = max(1, int(math.ceil(len(climb_rows) * 4 / 5)))
@@ -428,19 +463,21 @@ def run_training(args):
     for k in range(5):
         train_idx = np.where(fold_climb != k)[0]
         train_rows = [climb_rows[i] for i in train_idx]
+        encoded_train = [encoded_all[climb_idx[j]] for j in train_idx]
         model = copy.deepcopy(base)
         t0 = time.time()
         if args.head_steps:
             train_steps(model, tok, train_rows, device, steps=args.head_steps, batch=args.batch,
                         lr=args.head_lr, head_only=True, seed=args.seed + k,
-                        log_every=max(1, args.head_steps))
+                        log_every=max(1, args.head_steps), encoded=encoded_train)
         tr_weights = row_weights[train_idx] if row_weights is not None else None
         losses = train_steps(model, tok, train_rows, device, steps=steps_full, batch=args.batch,
                              lr=args.lr, seed=args.seed + k, log_every=max(1, steps_full // 4),
-                             row_weights=tr_weights)
+                             row_weights=tr_weights, encoded=encoded_train)
         score_idx = np.unique(np.concatenate([climb_idx[fold_climb == k], canary_idx]))
         score_recs = [records_all[i] for i in score_idx]
-        vals = margins_all(model, tok, score_recs, device, batch=args.eval_batch)
+        score_enc = [encoded_all[i] for i in score_idx]
+        vals = margins_all(model, tok, score_recs, device, batch=args.eval_batch, encoded=score_enc)
         z_margins[k, score_idx] = vals
         fold_models.append(model)
         model.cpu()
