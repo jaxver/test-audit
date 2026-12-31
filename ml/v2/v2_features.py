@@ -75,3 +75,34 @@ def pair_texts_assertion_first(rec):
     second = (f"<|{rec.get('language', '')}|> <|taint_summary|> {taint_summary(rec.get('taint_signals'))}\n"
               f"{sut_block(rec)}")
     return first, second
+
+
+CLEAN_DROP = {
+    "lang_python", "lang_csharp", "lang_typescript", "lang_rust",
+    "al_sut_chars", "al_sut_symbol_hits", "al_shared_ident", "or_test_chars",
+    "taint_sut_branch_count", "taint_test_distinct_sut_calls",
+}
+CLEAN_EXTRA = ["clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio"]
+CLEAN_FEATURE_NAMES = [n for n in FEATURE_NAMES if n not in CLEAN_DROP] + CLEAN_EXTRA
+
+
+def clean_feature_dict(rec):
+    full = {n: float(v) for n, v in zip(FEATURE_NAMES, vector(rec))}
+    taint = rec.get("taint_signals") or {}
+    sut = "\n".join((s.get("code") or "") for s in (rec.get("resolved_sut") or []))
+    sut_lines = sum(1 for line in sut.splitlines() if line.strip())
+    helper = "\n".join(rec.get("inlined_helpers") or [])
+    test_text = rec.get("test_code_normalized", "") + (("\n" + helper) if helper else "")
+    num = lambda k: float(taint.get(k, 0) or 0)
+    assertions = float((rec.get("static_signals") or {}).get("assertions", 0) or 0)
+    out = {n: full[n] for n in CLEAN_FEATURE_NAMES if n in full}
+    out["clean_ret_value_per_sut_branch"] = num("sut_ret_value_assert_count") / max(1.0, num("sut_branch_count"))
+    out["clean_asserts_per_sut_line"] = assertions / max(1.0, float(sut_lines))
+    out["clean_test_to_sut_ratio"] = float(len(test_text)) / max(1.0, float(len(sut)))
+    return out
+
+
+def clean_vector(rec, names=None):
+    names = list(names or CLEAN_FEATURE_NAMES)
+    d = clean_feature_dict(rec)
+    return np.array([float(d[n]) for n in names], dtype=np.float32)

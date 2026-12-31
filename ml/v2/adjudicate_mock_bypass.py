@@ -13,8 +13,26 @@ from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-RULE_VERSION = "strict-whole-production-tree-v1"
+V3 = Path(os.environ.get("TEST_AUDIT_V3_ROOT", str(HERE.parents[2] / ".scanner-validation" / "v3")))
+RULE_VERSION = "m10-mechanical-v2"
 EARLY_WINDOWS_RETURN = re.compile(r"if\s*\(\s*!\s*OperatingSystem\.IsWindows\(\)\s*\)\s*return\s*;")
+EXPLICIT_MOCK_RE = re.compile(
+    r"\b(?:Mock[A-Za-z0-9_]*|MagicMock|AsyncMock|MockServer|MockCamera|MockFileSystem|MockDirectoryInfo|"
+    r"Substitute\.For|MockBehavior|Mockito|Moq|Mock<|new\s+Mock|patch\s*\(|mocker\.|monkeypatch|"
+    r"vi\.mock|jest\.mock|spyOn|when\s*\(|verify\s*\(|Times\.|It\.IsAny|It\.Any)"
+)
+
+
+def has_explicit_mock(rec):
+    text = str(rec.get("test_code_normalized") or "") + "\n" + "\n".join(rec.get("inlined_helpers") or [])
+    return bool(EXPLICIT_MOCK_RE.search(text))
+
+
+def zero_prod_evidence(row):
+    stats = row.get("stats") or {}
+    keys = ("covered_prod_lines", "prod_lines_covered", "covered_sut_lines", "covered_mutant_lines", "valid")
+    present = [stats.get(k) for k in keys if k in stats and stats.get(k) is not None]
+    return bool(present) and all(int(v or 0) == 0 for v in present)
 
 
 def identity(row):
@@ -46,6 +64,10 @@ def classify(row):
     stats = row.get("stats") or {}
     taint = rec.get("taint_signals") or {}
     rationale = ""
+    if bool(taint.get("mock_targets_resolved_sut")):
+        return "keep", "keep_mock_targets_resolved_sut", "taint mock_targets_resolved_sut == 1: test mocks the resolved SUT symbol/path directly (explicit SUT mock bypass)."
+    if has_explicit_mock(rec) and zero_prod_evidence(row):
+        return "keep", "keep_zero_production_explicit_mock", "Test has explicit mock setup and zero production-line coverage evidence (0 prod lines executed repo-wide); keep as genuine MOCK_BYPASS_DEFECT."
     if lang == "csharp":
         if EARLY_WINDOWS_RETURN.search(code):
             return "keep", "keep_zero_production", "Non-Windows early return exits before any production code; test sets up substitutes syntactically but executes 0 production lines on Linux."
@@ -68,7 +90,7 @@ def classify(row):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pool", default=str(HERE.parent.parent / "mined_v2" / "v2_train_pool.jsonl"))
+    ap.add_argument("--pool", default=str(V3 / "mined_v2" / "v2_train_pool.jsonl"))
     ap.add_argument("--audit", default=str(HERE / "mock_bypass_adjudication.jsonl"))
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -119,6 +141,10 @@ def main():
     if missing_audit:
         raise SystemExit(f"audit still missing {len(missing_audit)} identities")
     summary = Counter((e["verdict"], e["reason"]) for e in existing.values())
+    if len(missing_audit) == 0 and not new_entries:
+        print(json.dumps({"pool_rows": len(rows), "targets": len(targets), "new_appended": 0,
+                          "audit_total": len(existing)}, indent=1))
+        return
     for e in new_entries:
         summary[(e["verdict"], e["reason"])] += 1
     if not args.dry_run and new_entries:

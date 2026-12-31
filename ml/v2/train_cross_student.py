@@ -109,17 +109,21 @@ class CrossStudent(nn.Module):
         return self.head(self.dropout(h).to(self.head.weight.dtype)).squeeze(-1).float()
 
 
-def dual_loss(logits, y, kill_rate=None, bce_w=0.7, smooth_w=0.3):
+def dual_loss(logits, y, kill_rate=None, bce_w=0.7, smooth_w=0.3, sample_weight=None):
     y = y.float()
     bce = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
     if kill_rate is None:
-        return bce.mean()
-    k = kill_rate.float()
-    mask = torch.isfinite(k)
-    surv = torch.where(mask, 1.0 - k.clamp(0.0, 1.0), torch.zeros_like(k))
-    smooth = F.smooth_l1_loss(torch.sigmoid(logits), surv, reduction="none")
-    per = torch.where(mask, bce_w * bce + smooth_w * smooth, bce)
-    return per.mean()
+        per = bce
+    else:
+        k = kill_rate.float()
+        mask = torch.isfinite(k)
+        surv = torch.where(mask, 1.0 - k.clamp(0.0, 1.0), torch.zeros_like(k))
+        smooth = F.smooth_l1_loss(torch.sigmoid(logits), surv, reduction="none")
+        per = torch.where(mask, bce_w * bce + smooth_w * smooth, bce)
+    if sample_weight is None:
+        return per.mean()
+    w = sample_weight.float().to(per.device)
+    return (per * w).sum() / w.sum().clamp_min(1e-6)
 
 
 def _cap_head_tail(tok, text, cap=768):
@@ -145,19 +149,35 @@ def margin_of(model, enc):
         return model(**enc).detach().float().cpu().numpy()
 
 
-def fusion_matrix(rows, z_margin):
-    base = np.array([v2_features.vector(r["record"]) for r in rows], dtype=np.float32)
+def fusion_matrix(rows, z_margin, feature_set="v2_43"):
+    vec_fn = v2_features.clean_vector if feature_set == "v21_clean" else v2_features.vector
+    base = np.array([vec_fn(r["record"]) for r in rows], dtype=np.float32)
     return np.hstack([np.asarray(z_margin, np.float32)[:, None], base])
+
+
+def training_row_weights(rows, repo_balanced_weight=False, downweight_vb_ret=False):
+    w = np.ones(len(rows), float)
+    if repo_balanced_weight:
+        repos = np.array([str(r.get("repo_id")) for r in rows])
+        uniq, counts = np.unique(repos, return_counts=True)
+        by_repo = dict(zip(uniq, counts))
+        rw = np.array([1.0 / np.sqrt(float(by_repo[str(r.get("repo_id"))])) for r in rows], float)
+        w *= rw / rw.mean() if rw.mean() > 0 else rw
+    if downweight_vb_ret:
+        for i, r in enumerate(rows):
+            sac = r.get("sac_counts") or {}
+            if int(sac.get("vb_valid", 0) or 0) == 1 and int(sac.get("ret_valid", 0) or 0) == 0:
+                w[i] *= 0.5
+    return w
 
 
 XGB_DEFAULTS = dict(n_estimators=300, max_depth=3, learning_rate=0.03, subsample=0.8, colsample_bytree=0.3,
                     reg_lambda=5.0, tree_method="hist", eval_metric="logloss", random_state=0)
 
 
-def fusion_oof(rows, z_margin, y, fold, params=None):
-    """5-fold GBDT fusion over [z_cross_oof, taint_signals, ast_oracle_features]; returns OOF probabilities."""
+def fusion_oof(rows, z_margin, y, fold, params=None, feature_set="v2_43", row_weight=None):
     from xgboost import XGBClassifier
-    X = fusion_matrix(rows, z_margin)
+    X = fusion_matrix(rows, z_margin, feature_set=feature_set)
     y = np.asarray(y, int)
     fold = np.asarray(fold, int)
     p = np.zeros(len(rows))
@@ -166,12 +186,16 @@ def fusion_oof(rows, z_margin, y, fold, params=None):
         tr, te = fold != k, fold == k
         if not te.any() or tr.sum() == 0 or len(set(y[tr])) < 2:
             continue
-        m = XGBClassifier(**{**XGB_DEFAULTS, "device": device, **(params or {})}).fit(X[tr], y[tr])
+        m = XGBClassifier(**{**XGB_DEFAULTS, "device": device, **(params or {})})
+        if row_weight is not None:
+            m.fit(X[tr], y[tr], sample_weight=np.asarray(row_weight)[tr])
+        else:
+            m.fit(X[tr], y[tr])
         p[te] = m.predict_proba(X[te])[:, 1]
     return p
 
 
-def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, seed=0, log_every=1):
+def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, seed=0, log_every=1, row_weights=None):
     torch.manual_seed(seed)
     if head_only:
         for p in model.parameters():
@@ -198,10 +222,13 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
         kr = [r.get("assert_kill_rate", float("nan")) for r in batch_rows]
         kill = torch.tensor([float("nan") if k is None else float(k) for k in kr], dtype=torch.float32, device=device)
         opt.zero_grad()
-        loss = dual_loss(model(**enc), y, kill)
+        bw = None
+        if row_weights is not None:
+            bw = torch.tensor([float(row_weights[i]) for i in idx], dtype=torch.float32, device=device)
+        loss = dual_loss(model(**enc), y, kill, sample_weight=bw)
         loss.backward()
         opt.step()
-        losses.append(float(loss))
+        losses.append(float(loss.detach()))
         if log_every and (step % log_every == 0 or step == steps - 1):
             print(f"  step {step + 1}/{steps} loss {loss:.4f}", flush=True)
     return losses
@@ -263,11 +290,10 @@ def margins_all(model, tok, records, device, batch=16, max_len=MAX_LEN):
     return np.concatenate(out).astype(np.float32) if out else np.zeros(0, np.float32)
 
 
-def fusion_fold_margins(rows, z_margin, y, fold, params=None, device="cpu", n_folds=5):
-    """Per-fold GBDT fusion models over [z_cross_oof, taint_signals, ast_oracle_features].
-    Returns (margins (n_folds, n), oof probabilities, fitted models)."""
+def fusion_fold_margins(rows, z_margin, y, fold, params=None, device="cpu", n_folds=5,
+                        feature_set="v2_43", row_weight=None):
     from xgboost import XGBClassifier
-    X = fusion_matrix(rows, z_margin)
+    X = fusion_matrix(rows, z_margin, feature_set=feature_set)
     y = np.asarray(y, int)
     fold = np.asarray(fold, int)
     margins = np.zeros((n_folds, len(rows)), np.float32)
@@ -278,7 +304,11 @@ def fusion_fold_margins(rows, z_margin, y, fold, params=None, device="cpu", n_fo
         if not te.any() or tr.sum() == 0 or len(set(y[tr])) < 2:
             models.append(None)
             continue
-        m = XGBClassifier(**{**XGB_DEFAULTS, "device": device, **(params or {})}).fit(X[tr], y[tr])
+        m = XGBClassifier(**{**XGB_DEFAULTS, "device": device, **(params or {})})
+        if row_weight is not None:
+            m.fit(X[tr], y[tr], sample_weight=np.asarray(row_weight)[tr])
+        else:
+            m.fit(X[tr], y[tr])
         p_all = np.clip(m.predict_proba(X)[:, 1], 1e-6, 1.0 - 1e-6)
         margins[k] = np.log(p_all / (1.0 - p_all)).astype(np.float32)
         oof[te] = (1.0 / (1.0 + np.exp(-margins[k][te].astype(np.float64)))).astype(np.float32)
@@ -301,14 +331,13 @@ def build_cpu_ensemble(backbone, state_dicts):
     return tok, models
 
 
-def cpu_scorer(tok, models, fusion_models):
-    """Single-record deterministic CPU scorer: mean fold cross margin -> mean fold fusion probability."""
+def cpu_scorer(tok, models, fusion_models, feature_set="v2_43"):
     def score(records):
         probs = []
         for rec in records:
             enc = encode(tok, [rec])
             z = float(np.mean([float(margin_of(m, enc)[0]) for m in models]))
-            X = fusion_matrix([{"record": rec}], np.array([z], np.float32))
+            X = fusion_matrix([{"record": rec}], np.array([z], np.float32), feature_set=feature_set)
             ps = [float(m.predict_proba(X)[:, 1][0]) for m in fusion_models if m is not None]
             probs.append(float(np.mean(ps)) if ps else 0.5)
         return np.asarray(probs, np.float32)
@@ -350,6 +379,10 @@ def run_training(args):
     canary_repos = {rows[i]["repo_id"] for i in canary_idx}
     fold_climb = hillclimb.assign_folds(climb_rows, seed=args.seed)
     y_climb = np.array([r["y"] for r in climb_rows], int)
+    row_weights = training_row_weights(climb_rows, repo_balanced_weight=args.repo_balanced_weight,
+                                       downweight_vb_ret=args.downweight_vb_ret)
+    if not (args.repo_balanced_weight or args.downweight_vb_ret):
+        row_weights = None
     print(f"pool rows={len(rows)} climb={len(climb_rows)} canary={len(canary_idx)} "
           f"repos={len({r['repo_id'] for r in rows})} pos={int(y_climb.sum())}", flush=True)
 
@@ -385,17 +418,25 @@ def run_training(args):
             train_steps(model, tok, train_rows, device, steps=args.head_steps, batch=args.batch,
                         lr=args.head_lr, head_only=True, seed=args.seed + k,
                         log_every=max(1, args.head_steps))
+        tr_weights = row_weights[train_idx] if row_weights is not None else None
         losses = train_steps(model, tok, train_rows, device, steps=steps_full, batch=args.batch,
-                             lr=args.lr, seed=args.seed + k, log_every=max(1, steps_full // 4))
-        z_margins[k] = margins_all(model, tok, records_all, device, batch=args.eval_batch)
+                             lr=args.lr, seed=args.seed + k, log_every=max(1, steps_full // 4),
+                             row_weights=tr_weights)
+        score_idx = np.unique(np.concatenate([climb_idx[fold_climb == k], canary_idx]))
+        score_recs = [records_all[i] for i in score_idx]
+        vals = margins_all(model, tok, score_recs, device, batch=args.eval_batch)
+        z_margins[k, score_idx] = vals
         fold_models.append(model)
+        model.cpu()
+        torch.cuda.empty_cache()
         fold_seconds.append(time.time() - t0)
         print(f"fold {k}: train={len(train_rows)} steps={steps_full} loss {losses[0]:.4f}->{losses[-1]:.4f} "
               f"elapsed={fold_seconds[-1]:.1f}s", flush=True)
 
     z_oof = np.array([z_margins[fold_climb[j], climb_idx[j]] for j in range(len(climb_rows))], np.float32)
     f_margins, _, fusion_models = fusion_fold_margins(climb_rows, z_oof, y_climb, fold_climb,
-                                                      device=args.fusion_device)
+                                                      device=args.fusion_device, feature_set=args.feature_set,
+                                                      row_weight=row_weights)
     w_climb = hillclimb.propensity_weights(climb_rows)
     pi_mined = float(y_climb.mean()) if len(y_climb) else 0.0
     pi_mined_weighted = calibrate.weighted_prevalence(y_climb, w_climb)
@@ -423,6 +464,9 @@ def run_training(args):
         "pi_random_control_by_language": rc_by_lang,
         "tail_gt_070": tail_check,
         "sample_weighted_platt": bool(args.calibration == "platt"),
+        "feature_set": args.feature_set,
+        "repo_balanced_weight": bool(args.repo_balanced_weight),
+        "downweight_vb_ret": bool(args.downweight_vb_ret),
     })
     metrics = report_block("climb_oof", climb_rows, oof_p, y_climb)
     print(f"thresholds: tau_block={thresholds['tau_block']} tau_audit={thresholds['tau_audit']}", flush=True)
@@ -431,7 +475,7 @@ def run_training(args):
     p_full[climb_idx] = oof_p
     if len(canary_idx):
         z_can = z_margins[:, canary_idx].mean(0)
-        X_can = fusion_matrix([rows[i] for i in canary_idx], z_can)
+        X_can = fusion_matrix([rows[i] for i in canary_idx], z_can, feature_set=args.feature_set)
         preds = [m.predict_proba(X_can)[:, 1] for m in fusion_models if m is not None]
         p_full[canary_idx] = np.mean(preds, axis=0) if preds else 0.0
 
@@ -456,7 +500,7 @@ def run_training(args):
 
     probe = [r["record"] for r in climb_rows[:max(2, min(args.latency_n, len(climb_rows)))]]
     cpu_tok, cpu_models = build_cpu_ensemble(args.backbone, [m.state_dict() for m in fold_models])
-    scorer = cpu_scorer(cpu_tok, cpu_models, fusion_models)
+    scorer = cpu_scorer(cpu_tok, cpu_models, fusion_models, feature_set=args.feature_set)
     g4 = hillclimb.verify_scorer(scorer, rows, bench_n=args.latency_n)
     del cpu_models
     print(f"cpu gate4={g4}", flush=True)
@@ -495,13 +539,22 @@ def run_training(args):
                 "n_eff": thresholds.get("n_eff"),
             }, "gate4": g4, "peak_vram_gb": float(peak_vram_gb),
             "gates": gate_result, "pool_ids": [r["id"] for r in rows],
-            "features": list(v2_features.FEATURE_NAMES)}
+            "feature_set": args.feature_set,
+            "pair_order": "assertion_first", "test_cap": 768,
+            "features": list(v2_features.CLEAN_FEATURE_NAMES if args.feature_set == "v21_clean" else v2_features.FEATURE_NAMES),
+            "repo_balanced_weight": bool(args.repo_balanced_weight),
+            "downweight_vb_ret": bool(args.downweight_vb_ret),
+            "training_weight_sum": float(row_weights.sum()) if row_weights is not None else float(len(climb_rows)),
+            "downweighted_rows": int(sum(1 for r in climb_rows if args.downweight_vb_ret and
+                int((r.get("sac_counts") or {}).get("vb_valid", 0) or 0) == 1 and
+                int((r.get("sac_counts") or {}).get("ret_valid", 0) or 0) == 0))}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     (out / "oof.json").write_text(json.dumps({
         "ids": [r["id"] for r in climb_rows], "p": oof_p.tolist(), "y": y_climb.tolist(),
         "fold": fold_climb.tolist(), "margins": [m.tolist() for m in f_margins], "method": args.calibration,
         "sample_weight": w_climb.tolist(), "pi_mined": pi_mined, "pi_random_control": pi_rc,
-        "prior_shift_bayes_intercept": prior_delta}))
+        "prior_shift_bayes_intercept": prior_delta, "feature_set": args.feature_set,
+        "z_oof": z_oof.tolist()}))
     (out / "score.json").write_text(json.dumps({"p": p_full.tolist()}))
     print(f"saved -> {out}", flush=True)
     return meta
@@ -562,6 +615,9 @@ def main():
     ap.add_argument("--canary-frac", type=float, default=0.2)
     ap.add_argument("--calibration", choices=("platt", "isotonic"), default="platt")
     ap.add_argument("--fusion-device", default="cpu")
+    ap.add_argument("--feature-set", choices=("v2_43", "v21_clean"), default="v2_43")
+    ap.add_argument("--repo-balanced-weight", action="store_true")
+    ap.add_argument("--downweight-vb-ret", action="store_true")
     ap.add_argument("--latency-n", type=int, default=8)
     ap.add_argument("--incumbent")
     ap.add_argument("--bootstrap", type=int, default=300)

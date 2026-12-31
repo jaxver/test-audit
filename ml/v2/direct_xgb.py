@@ -6,7 +6,7 @@ Deployment averages per-fold calibrated probabilities (outside the 5-fold traini
 Calibrators are fitted with propensity/stratum weights plus a Bayes prior-odds shift toward the
 random_control stratum prevalence; tau_block stays null unless the weighted precision/LCB guard passes.
 """
-import argparse, json, os, shutil, sys
+import argparse, json, shutil, sys
 from pathlib import Path
 
 import numpy as np
@@ -14,8 +14,6 @@ from xgboost import XGBClassifier
 
 HERE = Path(__file__).resolve().parent
 ML = HERE.parent
-V3 = Path(os.environ.get("TEST_AUDIT_V3_ROOT", str(ML.parent / ".scanner-validation" / "v3")))
-ART = Path(os.environ.get("TEST_AUDIT_ML_ARTIFACTS", str(V3 / "ml")))
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ML))
 import calibrate
@@ -40,6 +38,28 @@ def language_balance_weights(rows):
     return w / w.mean() if w.mean() > 0 else w
 
 
+def repo_balance_weights(rows):
+    repos = np.array([r.get("repo_id") for r in rows])
+    uniq, counts = np.unique(repos.astype(str), return_counts=True)
+    by_repo = dict(zip(uniq, counts))
+    w = np.array([1.0 / np.sqrt(float(by_repo[str(r.get("repo_id"))])) for r in rows], float)
+    return w / w.mean() if w.mean() > 0 else w
+
+
+def training_sample_weights(rows, lang_balance_weight=False, repo_balanced_weight=False, downweight_vb_ret=False):
+    w = np.ones(len(rows), float)
+    if lang_balance_weight:
+        w *= language_balance_weights(rows)
+    if repo_balanced_weight:
+        w *= repo_balance_weights(rows)
+    if downweight_vb_ret:
+        for i, r in enumerate(rows):
+            sac = r.get("sac_counts") or {}
+            if int(sac.get("vb_valid", 0) or 0) == 1 and int(sac.get("ret_valid", 0) or 0) == 0:
+                w[i] *= 0.5
+    return w
+
+
 def prior_diagnostics(climb_rows, y, sample_weight):
     y = np.asarray(y, int)
     pi_mined = float(y.mean()) if len(y) else 0.0
@@ -58,7 +78,8 @@ def prior_diagnostics(climb_rows, y, sample_weight):
 
 
 def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base_cal_path, canary_frac=0.2, seed=0,
-                     lang_balance_weight=False, include_logit_p4=False):
+                     lang_balance_weight=False, include_logit_p4=False, feature_set="v2_43",
+                     downweight_vb_ret=False, repo_balanced_weight=False):
     out_dir = Path(out_dir)
     rows = hillclimb.load_pool(pool_path)
     climb, canary = hillclimb.partition(rows, canary_frac=canary_frac, seed=seed)
@@ -67,7 +88,9 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     climb_rows = [rows[i] for i in ci]
     y = np.array([r["y"] for r in climb_rows], int)
     fold = hillclimb.assign_folds(climb_rows, seed=seed)
-    X43 = np.array([vf.vector(r["record"]) for r in rows], np.float32)
+    vec_fn = vf.clean_vector if feature_set == "v21_clean" else vf.vector
+    feature_names = list(vf.CLEAN_FEATURE_NAMES if feature_set == "v21_clean" else vf.FEATURE_NAMES)
+    X43 = np.array([vec_fn(r["record"]) for r in rows], np.float32)
     if include_logit_p4:
         inc = json.load(open(incumbent_score_path))
         inc_p = np.asarray(inc["p"], float)
@@ -78,7 +101,11 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     else:
         X = X43.astype(np.float32)
     Xc = X[ci]
-    train_w = language_balance_weights(climb_rows) if lang_balance_weight else None
+    train_w = training_sample_weights(climb_rows, lang_balance_weight=lang_balance_weight,
+                                      repo_balanced_weight=repo_balanced_weight,
+                                      downweight_vb_ret=downweight_vb_ret)
+    if not (lang_balance_weight or repo_balanced_weight or downweight_vb_ret):
+        train_w = None
     margins_climb = np.zeros((5, len(ci)), np.float32)
     margins_can = np.zeros((5, len(cani)), np.float32)
     models = []
@@ -119,6 +146,9 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "tail_gt_070": tail_check,
         "sample_weighted_platt": True,
         "language_balance_weight": bool(lang_balance_weight),
+        "repo_balanced_weight": bool(repo_balanced_weight),
+        "downweight_vb_ret": bool(downweight_vb_ret),
+        "feature_set": feature_set,
         "include_logit_p4": bool(include_logit_p4),
     })
     metrics = tc.report_block("direct_xgb_oof", climb_rows, oof_p, y)
@@ -145,7 +175,8 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         clf.save_model(str(mdir / f"model{k}.ubj"))
     bmeta = {
         "schema_version": 2, "model": "v2_direct_xgb_4m", "backbone": "direct_xgb",
-        "bundle_type": "v2_direct_xgb", "feature_names": list(vf.FEATURE_NAMES), "max_len": 2048,
+        "bundle_type": "v2_direct_xgb", "feature_set": feature_set,
+        "feature_names": feature_names, "max_len": 2048,
         "base_dir": "base_4m" if include_logit_p4 else None,
         "models_dir": "models", "model_glob": "model*.ubj",
         "include_logit_p4": bool(include_logit_p4),
@@ -185,8 +216,11 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "random_control_gap": thresholds.get("random_control_gap"),
         "tail_gt_070": thresholds.get("tail_gt_070"),
         "include_logit_p4": bool(include_logit_p4),
+        "feature_set": feature_set,
+        "repo_balanced_weight": bool(repo_balanced_weight),
+        "downweight_vb_ret": bool(downweight_vb_ret),
         "wilson_only": True,
-        "fitted_on": "climb_cv OOF direct_xgb propensity-weighted Platt + random_control prior shift",
+        "fitted_on": "climb_cv OOF propensity-weighted Platt without extra prior shift",
     }
     (bundle / "calibration.json").write_text(json.dumps(calibration, indent=1))
     (out_dir / "thresholds.json").write_text(json.dumps(thresholds, indent=1))
@@ -205,10 +239,17 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "stage_a": None, "metrics": metrics, "thresholds": thresholds,
         "calibration_diagnostics": calibration,
         "gate4": None, "peak_vram_gb": 0.0, "gates": None,
-        "pool_ids": [r["id"] for r in rows], "features": list(vf.FEATURE_NAMES),
+        "pool_ids": [r["id"] for r in rows], "features": feature_names,
         "direct_xgb": {"incumbent_score": str(incumbent_score_path) if include_logit_p4 else None, "models": 5,
                        "max_depth": XGB_PARAMS["max_depth"],
                        "lang_balance_weight": bool(lang_balance_weight),
+                       "repo_balanced_weight": bool(repo_balanced_weight),
+                       "downweight_vb_ret": bool(downweight_vb_ret),
+                       "feature_set": feature_set,
+                       "training_weight_sum": float(train_w.sum()) if train_w is not None else float(len(climb_rows)),
+                       "downweighted_rows": int(sum(1 for r in climb_rows if downweight_vb_ret and
+                           int((r.get("sac_counts") or {}).get("vb_valid", 0) or 0) == 1 and
+                           int((r.get("sac_counts") or {}).get("ret_valid", 0) or 0) == 0)),
                        "include_logit_p4": bool(include_logit_p4)},
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=1))
@@ -223,13 +264,17 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--canary-frac", type=float, default=0.2)
     ap.add_argument("--lang-balance-weight", action="store_true")
+    ap.add_argument("--repo-balanced-weight", action="store_true")
+    ap.add_argument("--downweight-vb-ret", action="store_true")
+    ap.add_argument("--feature-set", choices=("v2_43", "v21_clean"), default="v2_43")
     ap.add_argument("--include-logit-p4", action="store_true")
     args = ap.parse_args()
     if "holdout" in args.pool.lower():
         raise SystemExit("refusing holdout pool")
-    train_direct_xgb(args.pool, args.incumbent_score, args.out_dir, ART / "final_4m", ART / "calibration.json",
+    train_direct_xgb(args.pool, args.incumbent_score, args.out_dir, ML / "final_4m", ML / "calibration.json",
                      canary_frac=args.canary_frac, lang_balance_weight=args.lang_balance_weight,
-                     include_logit_p4=args.include_logit_p4)
+                     include_logit_p4=args.include_logit_p4, feature_set=args.feature_set,
+                     downweight_vb_ret=args.downweight_vb_ret, repo_balanced_weight=args.repo_balanced_weight)
 
 
 if __name__ == "__main__":

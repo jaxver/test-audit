@@ -309,6 +309,13 @@ TAINT_COLS = [
     "taint_test_distinct_sut_calls",
 ]
 V2_FEATURE_NAMES = list(V2_COLS) + TAINT_COLS
+CLEAN_DROP = {
+    "lang_python", "lang_csharp", "lang_typescript", "lang_rust",
+    "al_sut_chars", "al_sut_symbol_hits", "al_shared_ident", "or_test_chars",
+    "taint_sut_branch_count", "taint_test_distinct_sut_calls",
+}
+CLEAN_EXTRA = ["clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio"]
+V2_CLEAN_FEATURE_NAMES = [n for n in V2_FEATURE_NAMES if n not in CLEAN_DROP] + CLEAN_EXTRA
 
 
 def taint_features(taint):
@@ -332,6 +339,16 @@ def v2_feature_dict(rec):
     f = features(rec)
     out = {name: float(f[name]) for name in V2_COLS}
     out.update(taint_features(rec.get("taint_signals")))
+    taint = rec.get("taint_signals") or {}
+    sut = "\n".join((s.get("code") or "") for s in (rec.get("resolved_sut") or []))
+    sut_lines = sum(1 for line in sut.splitlines() if line.strip())
+    helper = "\n".join(rec.get("inlined_helpers") or [])
+    test_text = rec.get("test_code_normalized", "") + (("\n" + helper) if helper else "")
+    num = lambda k: float(taint.get(k, 0) or 0)
+    assertions = float((rec.get("static_signals") or {}).get("assertions", 0) or 0)
+    out["clean_ret_value_per_sut_branch"] = num("sut_ret_value_assert_count") / max(1.0, num("sut_branch_count"))
+    out["clean_asserts_per_sut_line"] = assertions / max(1.0, float(sut_lines))
+    out["clean_test_to_sut_ratio"] = float(len(test_text)) / max(1.0, float(len(sut)))
     return out
 
 
@@ -369,6 +386,22 @@ def pair_texts_v2(rec):
     left = (f"<|{rec.get('language', '')}|> <|taint_summary|> {taint_summary(rec.get('taint_signals'))}\n"
             f"{sut_block_v2(rec)}")
     return left, right
+
+
+def pair_texts_v2_assertion_first(rec):
+    helper = "\n".join(rec.get("inlined_helpers") or [])
+    first = rec.get("test_code_normalized", "") + (("\n" + helper) if helper else "")
+    second = (f"<|{rec.get('language', '')}|> <|taint_summary|> {taint_summary(rec.get('taint_signals'))}\n"
+              f"{sut_block_v2(rec)}")
+    return first, second
+
+
+def _cap_head_tail_tokens(tok, text, cap=768):
+    ids = tok(text, add_special_tokens=False)["input_ids"]
+    if len(ids) <= cap:
+        return text
+    half = cap // 2
+    return tok.decode(ids[:half], skip_special_tokens=False) + "\n...\n" + tok.decode(ids[-half:], skip_special_tokens=False)
 
 
 class CrossStudent(torch.nn.Module):
@@ -433,14 +466,20 @@ def load_v2_cross_bundle(meta, bundle):
     if len(fusion) != len(models):
         raise SystemExit(f"fusion models {len(fusion)} != fold models {len(models)}")
     return {"tok": tok, "pad": pad, "models": models, "fusion": fusion,
-            "max_len": int(meta.get("max_len", CAP)), "device": device}
+            "max_len": int(meta.get("max_len", CAP)), "device": device,
+            "pair_order": meta.get("pair_order", "legacy"), "test_cap": int(meta.get("test_cap", 768))}
 
 
-def _tokenize_pairs(tok, pairs, max_len):
+def _tokenize_pairs(tok, pairs, max_len, pair_order="legacy", test_cap=768):
     out = []
     for left, right in pairs:
-        enc = tok(left if left.strip() else " ", right if right.strip() else " ",
-                  add_special_tokens=True, truncation=True, max_length=max_len)
+        if pair_order == "assertion_first":
+            left = _cap_head_tail_tokens(tok, left, cap=test_cap)
+            enc = tok(left if left.strip() else " ", right if right.strip() else " ",
+                      add_special_tokens=True, truncation="only_second", max_length=max_len)
+        else:
+            enc = tok(left if left.strip() else " ", right if right.strip() else " ",
+                      add_special_tokens=True, truncation=True, max_length=max_len)
         out.append({k: list(v) for k, v in enc.items() if isinstance(v, list)})
     return out
 
@@ -448,7 +487,9 @@ def _tokenize_pairs(tok, pairs, max_len):
 def _v2_cross_margins(cross, pairs):
     tok, pad, device, max_len, models = (cross["tok"], cross["pad"], cross["device"],
                                          cross["max_len"], cross["models"])
-    encs = _tokenize_pairs(tok, pairs, max_len)
+    encs = _tokenize_pairs(tok, pairs, max_len,
+                            pair_order=cross.get("pair_order", "legacy"),
+                            test_cap=int(cross.get("test_cap", 768)))
     batches = _plan_batches([len(e["input_ids"]) for e in encs], device)
     out_all = []
     for model in models:
@@ -591,7 +632,8 @@ class Model:
         if self.schema_version != 2:
             raise SystemExit(f"unsupported schema_version: {self.schema_version}")
         self.feature_names = list(self.meta.get("feature_names") or V2_FEATURE_NAMES)
-        unknown = [n for n in self.feature_names if n not in set(V2_FEATURE_NAMES)]
+        valid_names = set(V2_FEATURE_NAMES) | set(V2_CLEAN_FEATURE_NAMES)
+        unknown = [n for n in self.feature_names if n not in valid_names]
         if unknown:
             raise SystemExit(f"unknown feature names: {unknown}")
         self.bundle_type = self.meta.get("bundle_type") or (
@@ -697,7 +739,8 @@ class Model:
                            for m, cal in zip(self.direct_models, self.calibrators)]
                     prob = np.mean(per, axis=0)
         else:
-            pairs = [pair_texts_v2(r) for r in recs]
+            pair_fn = pair_texts_v2_assertion_first if self.cross.get("pair_order") == "assertion_first" else pair_texts_v2
+            pairs = [pair_fn(r) for r in recs]
             z = _v2_cross_margins(self.cross, pairs)
             if len(self.cross["fusion"]) != len(z):
                 raise SystemExit(f"fusion models {len(self.cross['fusion'])} != fold margins {len(z)}")
