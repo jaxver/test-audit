@@ -13,7 +13,9 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
+import posixpath
 import shutil
 import signal
 import subprocess
@@ -106,6 +108,209 @@ def order_mutants_xmt(cands: list[Any], lang: str = "python") -> list[Any]:
     return sorted(cands, key=_xmt_tier)
 
 
+def order_mutants_with_site_model(
+    cands: list[Any],
+    rec: dict[str, Any],
+    site_scorer: Any = None,
+    lang: str = "python",
+) -> tuple[list[Any], str]:
+    """Order candidates with an optional site_head scorer, else fall back to XMT."""
+    if site_scorer is not None:
+        try:
+            try:
+                raw = site_scorer(cands, rec)
+            except TypeError:
+                raw = site_scorer(cands)
+            scores = [float(x) for x in raw]
+            if len(scores) == len(cands) and all(math.isfinite(s) for s in scores):
+                order = sorted(
+                    range(len(cands)),
+                    key=lambda i: (scores[i], -_xmt_tier(cands[i])),
+                    reverse=True,
+                )
+                return [cands[i] for i in order], "site_head"
+        except Exception:
+            pass
+    return order_mutants_xmt(cands, lang=lang), "xmt_heuristic"
+
+
+def _load_site_scorer(path: str | None) -> Any:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        _log(f"site model not found: {path}; falling back to xmt_heuristic")
+        return None
+    try:
+        if p.suffix == ".json":
+            data = json.loads(p.read_text(encoding="utf-8"))
+        else:
+            import torch  # type: ignore
+
+            data = torch.load(str(p), map_location="cpu", weights_only=False)
+        if isinstance(data, dict) and isinstance(data.get("scores"), dict):
+            data = data["scores"]
+        if not isinstance(data, dict):
+            raise ValueError("unsupported site model payload")
+        scores = {str(k): float(v) for k, v in data.items()}
+
+        def scorer(cands: list[Any], rec: dict[str, Any]) -> list[float]:
+            out: list[float] = []
+            for m in cands:
+                if isinstance(m, (tuple, list)) and len(m) > 2:
+                    line = m[2]
+                elif isinstance(m, dict):
+                    line = m.get("line")
+                else:
+                    line = getattr(m, "line", None)
+                op = _mutant_op(m)
+                out.append(scores.get(f"{op}:{line}", scores.get(str(line), 0.0)))
+            return out
+
+        return scorer
+    except Exception as exc:
+        _log(f"failed to load site model {path}: {exc}; falling back to xmt_heuristic")
+        return None
+
+
+def _norm_sut_path(p: Any) -> str:
+    s = posixpath.normpath(str(p or "").replace("\\", "/"))
+    while s.startswith("./"):
+        s = s[2:]
+    return "" if s == "." else s
+
+
+def _diff_site_id(d: dict[str, Any]) -> str:
+    if d.get("site_id"):
+        return str(d["site_id"])
+    return f"{_norm_sut_path(d.get('file') or '')}:{int(d.get('line') or 0)}:{str(d.get('op') or 'mutation')}"
+
+
+def _is_guard_diff(d: dict[str, Any]) -> bool:
+    if d.get("is_guard_fallthrough") or d.get("guard_fallthrough"):
+        return True
+    op = str(d.get("op") or "").lower()
+    return "guard" in op or "fallthrough" in op
+
+
+def aggregate_sut_matrix(
+    verified_items: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    matrix_enabled: bool = True,
+) -> dict[str, Any]:
+    """Build per-SUT tests x mutant-site matrices and evaluate redundancy/unchecked sites."""
+    from schemata_v3 import (  # noqa: E402
+        OUTCOME_ASSERT_KILL,
+        OUTCOME_CRASH_KILL,
+        OUTCOME_NOT_REACHED,
+        OUTCOME_SURVIVED,
+        FaultMatrix,
+        MutantSite,
+        evaluate_matrix,
+    )
+
+    rec_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in records or []:
+        if isinstance(rec, dict):
+            rec_by_key[(str(rec.get("file_path") or ""), str(rec.get("test_id") or ""))] = rec
+
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in verified_items or []:
+        if not isinstance(item, dict):
+            continue
+        rec = rec_by_key.get((str(item.get("file_path") or ""), str(item.get("test_id") or "")), {})
+        sut_path = _norm_sut_path(item.get("sut_file_path") or rec.get("sut_file_path") or "")
+        resolved = item.get("resolved_sut") or rec.get("resolved_sut") or []
+        symbol = ""
+        if isinstance(resolved, list) and resolved and isinstance(resolved[0], dict):
+            symbol = str(resolved[0].get("symbol") or "")
+        if not symbol:
+            symbol = str(item.get("sut_symbol") or rec.get("sut_symbol") or "")
+        groups.setdefault((sut_path, symbol), []).append(item)
+
+    all_redundant: list[str] = []
+    all_unchecked: list[str] = []
+    summaries: list[dict[str, Any]] = []
+    for (sut_path, symbol), items in groups.items():
+        tests = [str(it.get("test_id") or it.get("test_selector") or "") for it in items]
+        if not matrix_enabled or len(items) < 2:
+            summaries.append({
+                "sut_file_path": sut_path, "symbol": symbol, "tests": tests, "evaluated": False,
+                "redundant_tests": [], "unchecked_outcomes": [],
+            })
+            continue
+        site_diffs: dict[str, dict[str, Any]] = {}
+        surviving_sets: list[set[str]] = []
+        for it in items:
+            surv: set[str] = set()
+            for d in it.get("surviving_diffs") or []:
+                if not isinstance(d, dict):
+                    continue
+                sid = _diff_site_id(d)
+                surv.add(sid)
+                site_diffs.setdefault(sid, d)
+            for d in it.get("mutant_sites") or it.get("sites") or []:
+                if isinstance(d, dict):
+                    site_diffs.setdefault(_diff_site_id(d), d)
+            surviving_sets.append(surv)
+
+        return_sites = [
+            sid for sid, d in site_diffs.items() if "return" in str(d.get("op") or "").lower()
+        ]
+        guard_returns: dict[str, str | None] = {}
+        for sid, d in site_diffs.items():
+            if not _is_guard_diff(d):
+                continue
+            explicit = d.get("guard_return_site_id")
+            if explicit:
+                guard_returns[sid] = str(explicit)
+            else:
+                f = _norm_sut_path(d.get("file") or "")
+                same = [r for r in return_sites if _norm_sut_path(site_diffs[r].get("file") or "") == f]
+                guard_returns[sid] = same[0] if same else None
+
+        sites = [
+            MutantSite(
+                site_id=sid,
+                file=_norm_sut_path(d.get("file") or ""),
+                line=int(d.get("line") or 0),
+                op=str(d.get("op") or "mutation"),
+                is_guard_fallthrough=sid in guard_returns,
+                guard_return_site_id=guard_returns.get(sid),
+            )
+            for sid, d in site_diffs.items()
+        ]
+        matrix = FaultMatrix(sites)
+        for idx, it in enumerate(items):
+            test_key = tests[idx] or f"item_{idx}"
+            if test_key in matrix.tests():
+                test_key = f"{test_key}#{idx}"
+            counts = it.get("sac_counts") or it.get("stats") or {}
+            a_cnt = int(counts.get("A") or 0)
+            c_cnt = int(counts.get("C") or 0)
+            surv = surviving_sets[idx]
+            for sid in site_diffs:
+                if sid in surv:
+                    outc = OUTCOME_SURVIVED
+                elif sid in guard_returns:
+                    outc = OUTCOME_CRASH_KILL if c_cnt > 0 else OUTCOME_NOT_REACHED
+                elif a_cnt > 0:
+                    outc = OUTCOME_ASSERT_KILL
+                else:
+                    outc = OUTCOME_NOT_REACHED
+                matrix.record(test_key, sid, outc)
+        result = evaluate_matrix(matrix)
+        summaries.append({
+            "sut_file_path": sut_path, "symbol": symbol, "tests": tests, "evaluated": True,
+            "redundant_tests": result["redundant_tests"],
+            "unchecked_outcomes": result["unchecked_outcomes"],
+            "marginal_unique_assert_kills": result["marginal_unique_assert_kills"],
+        })
+        all_redundant.extend(result["redundant_tests"])
+        all_unchecked.extend(result["unchecked_outcomes"])
+    return {"redundant_tests": all_redundant, "unchecked_outcomes": all_unchecked, "groups": summaries}
+
+
 def _copy_isolated(root: Path, prefix: str = "testaudit-verify-") -> Path:
     tmp = Path(tempfile.mkdtemp(prefix=prefix))
     dest = tmp / "repo"
@@ -129,7 +334,7 @@ def _python_bin(root: Path) -> str:
     return sys.executable
 
 
-def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int, max_mutants: int, fail_fast: bool = True) -> dict[str, Any] | str:
+def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int, max_mutants: int, fail_fast: bool = True, site_scorer: Any = None) -> dict[str, Any] | str:
     import py_mutator as pm
 
     py = _python_bin(root)
@@ -185,7 +390,8 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
     blines = pm.body_lines(tree) & covered
     cands = pm.candidates(tree, blines)
     # Extreme-first: coarsest return replacements first, deletions last
-    chosen = order_mutants_xmt(cands)[:max_mutants]
+    ordered, order_source = order_mutants_with_site_model(cands, rec, site_scorer=site_scorer)
+    chosen = ordered[:max_mutants]
     if not chosen:
         return "no_covered_mutants"
 
@@ -266,6 +472,7 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
     stats["mutants_run"] = mutants_run
     stats["mutants_skipped_early"] = len(chosen) - mutants_run
     stats["early_exit"] = early_exit
+    stats["probe_order_source"] = order_source
     if early_exit:
         label, reason = "OK", "FAST_ASSERT_KILL"
     return {"label": label, "reason": reason, "stats": stats}
@@ -478,7 +685,11 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=60)
     ap.add_argument("--max-mutants", type=int, default=5)
     ap.add_argument("--fail-fast", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--site-model", default=None, help="Optional site_head checkpoint for probe ordering")
+    ap.add_argument("--matrix-mode", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--base-ref", default=None, help="Optional git base ref for downstream differential context")
     args = ap.parse_args()
+    site_scorer = _load_site_scorer(args.site_model)
 
     t0 = time.monotonic()
     root = Path(args.root).resolve()
@@ -531,7 +742,7 @@ def main() -> int:
                     if res is not None:
                         pass
                     elif lang == "python":
-                        res = _verify_python(r, root, work, args.timeout, args.max_mutants, fail_fast=args.fail_fast)
+                        res = _verify_python(r, root, work, args.timeout, args.max_mutants, fail_fast=args.fail_fast, site_scorer=site_scorer)
                     elif lang == "rust":
                         res = _verify_rust(r, work, args.timeout, args.max_mutants)
                     elif lang in ("csharp", "c#"):
@@ -550,6 +761,10 @@ def main() -> int:
                 stats = res.get("stats") or {}
                 diffs = _normalize_diffs(stats.get("surviving_diffs") or [], work)
                 span = r.get("span") or [1, 1]
+                resolved_sut = r.get("resolved_sut") or []
+                sut_symbol = ""
+                if isinstance(resolved_sut, list) and resolved_sut and isinstance(resolved_sut[0], dict):
+                    sut_symbol = str(resolved_sut[0].get("symbol") or "")
                 verified.append({
                     "file_path": fp,
                     "test_id": tid,
@@ -572,6 +787,10 @@ def main() -> int:
                     "mutants_run": int(stats.get("mutants_run") or 0),
                     "early_exit": bool(stats.get("early_exit", False)),
                     "elapsed_s": dt,
+                    "probe_order_source": str(stats.get("probe_order_source") or "xmt_heuristic"),
+                    "unchecked_outcomes": [],
+                    "sut_file_path": str(r.get("sut_file_path") or ""),
+                    "sut_symbol": sut_symbol,
                 })
     finally:
         signal.signal(signal.SIGINT, old_int)
@@ -579,11 +798,25 @@ def main() -> int:
         if tmp_root and tmp_root.exists():
             shutil.rmtree(tmp_root, ignore_errors=True)
 
-    print(json.dumps({
+    matrix_summary = aggregate_sut_matrix(verified, records, matrix_enabled=args.matrix_mode)
+    unchecked_by_test: dict[str, list[str]] = {}
+    for grp in matrix_summary["groups"]:
+        for tid in grp["tests"]:
+            unchecked_by_test[tid] = list(grp["unchecked_outcomes"])
+    for item in verified:
+        tid = str(item.get("test_id") or "")
+        item["unchecked_outcomes"] = list(unchecked_by_test.get(tid, []))
+
+    out_obj: dict[str, Any] = {
         "verified": verified,
         "skipped": skipped,
         "elapsed_s": round(time.monotonic() - t0, 3),
-    }))
+        "redundant_tests": matrix_summary["redundant_tests"],
+        "unchecked_outcomes": matrix_summary["unchecked_outcomes"],
+    }
+    if args.base_ref:
+        out_obj["metadata"] = {"base_ref": args.base_ref}
+    print(json.dumps(out_obj))
     return 0
 
 
