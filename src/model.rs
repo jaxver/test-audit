@@ -91,6 +91,8 @@ mod tests {
             span: [1, 2],
             test_code_normalized: "def test_fn():\n    assert x == 1".into(),
             inlined_helpers: vec![],
+            helper_line_spans: vec![],
+            diff_reason: None,
             resolved_sut: vec![],
             resolved_sut_callees: vec![],
             module_ids: vec![format!("tests/test_{}.py", i)],

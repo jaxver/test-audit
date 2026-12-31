@@ -8,3 +8,6 @@ pub mod dump;
 pub mod model;
 pub mod verify;
 pub mod native_xgb;
+pub mod referee;
+pub mod verify_cache;
+pub mod diff;

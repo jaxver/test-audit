@@ -8,7 +8,7 @@ use test_audit::discover::discover;
 use test_audit::dump;
 use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding};
 use test_audit::rules::*;
-use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyResponse};
+use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyItem, VerifyResponse};
 use rayon::prelude::*;
 
 #[derive(Default)]
@@ -31,6 +31,13 @@ struct Args {
     verify_timeout: u64,
     verify_max_mutants: usize,
     verify_scores: Option<PathBuf>,
+    verify_max_blocks: usize,
+    strict_unverified: bool,
+    verify_best_effort: bool,
+    verify_cache: Option<PathBuf>,
+    diff: Option<String>,
+    diff_committed_only: bool,
+    diff_strict_sut: bool,
 }
 
 fn usage_error(msg: &str) -> ! {
@@ -48,6 +55,7 @@ fn parse_args() -> Args {
         verify_top_k: 10,
         verify_timeout: 60,
         verify_max_mutants: 5,
+        verify_max_blocks: 32,
         ..Default::default()
     };
     let mut i = 0;
@@ -122,6 +130,27 @@ fn parse_args() -> Args {
             args.verify_scores = Some(PathBuf::from(take_val("--verify-scores")));
         } else if let Some(v) = a.strip_prefix("--verify-scores=") {
             args.verify_scores = Some(PathBuf::from(v));
+        } else if a == "--verify-max-blocks" {
+            let v = take_val("--verify-max-blocks");
+            args.verify_max_blocks = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-max-blocks"));
+        } else if let Some(v) = a.strip_prefix("--verify-max-blocks=") {
+            args.verify_max_blocks = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --verify-max-blocks"));
+        } else if a == "--strict-unverified" {
+            args.strict_unverified = true;
+        } else if a == "--verify-best-effort" {
+            args.verify_best_effort = true;
+        } else if a == "--verify-cache" {
+            args.verify_cache = Some(PathBuf::from(take_val("--verify-cache")));
+        } else if let Some(v) = a.strip_prefix("--verify-cache=") {
+            args.verify_cache = Some(PathBuf::from(v));
+        } else if a == "--diff" {
+            args.diff = Some(take_val("--diff"));
+        } else if let Some(v) = a.strip_prefix("--diff=") {
+            args.diff = Some(v.to_string());
+        } else if a == "--diff-committed-only" {
+            args.diff_committed_only = true;
+        } else if a == "--diff-strict-sut" {
+            args.diff_strict_sut = true;
         } else if a.starts_with('-') {
             usage_error(&format!("unrecognized arguments: {}", a));
         } else {
@@ -320,6 +349,97 @@ struct Failure {
     line: Option<usize>,
 }
 
+struct DiffState {
+    records: Vec<dump::DumpRecord>,
+    impacted_files: Vec<String>,
+    touched_test_files: std::collections::HashSet<String>,
+    sut_modified_keys: Vec<(String, String)>,
+    strict_sut: bool,
+}
+
+fn compute_diff_select(
+    root: &Path,
+    changed: &BTreeMap<String, Vec<[u32; 2]>>,
+    strict_sut: bool,
+) -> Result<Option<DiffState>, ToolError> {
+    use std::collections::HashSet;
+    let changed_test: HashSet<String> = changed.keys().cloned().collect();
+    let changed_prod: Vec<String> = changed
+        .keys()
+        .filter(|p| test_audit::diff::is_source_file(p) && !in_scope(p))
+        .cloned()
+        .collect();
+    let mut tokens: Vec<String> = Vec::new();
+    for p in &changed_prod {
+        let abs = root.join(p);
+        tokens.extend(test_audit::diff::changed_symbols(&abs, &changed[p]));
+    }
+    tokens.sort();
+    tokens.dedup();
+    let rid = default_repo_id(root);
+    let all = dump::build_records(root, &rid)?;
+    let mut selected: Vec<dump::DumpRecord> = Vec::new();
+    for mut rec in all {
+        let mut reason: Option<&str> = None;
+        if changed_test.contains(&rec.file_path) {
+            let hunks = &changed[&rec.file_path];
+            if test_audit::diff::path_overlaps_hunks(&rec.file_path, hunks, rec.span) {
+                reason = Some("test_modified");
+            } else if rec
+                .helper_line_spans
+                .iter()
+                .any(|hs| test_audit::diff::path_overlaps_hunks(&rec.file_path, hunks, *hs))
+            {
+                reason = Some("helper_modified");
+            }
+        }
+        if reason.is_none() {
+            if let (Some(sut), Some(sut_span)) = (rec.sut_file_path.as_deref(), rec.sut_line_span) {
+                if let Some(hunks) = changed.get(sut) {
+                    if changed_prod.iter().any(|p| p == sut)
+                        && test_audit::diff::path_overlaps_hunks(sut, hunks, sut_span)
+                    {
+                        let hay = format!(
+                            "{}\n{}\n{}",
+                            rec.test_code_normalized,
+                            rec.resolved_sut.iter().map(|s| s.code.as_str()).collect::<Vec<_>>().join("\n"),
+                            rec.resolved_sut_callees.iter().map(|s| s.code.as_str()).collect::<Vec<_>>().join("\n")
+                        );
+                        if tokens.is_empty() || tokens.iter().any(|t| hay.contains(t.as_str())) {
+                            reason = Some("sut_modified");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r) = reason {
+            rec.diff_reason = Some(r.to_string());
+            selected.push(rec);
+        }
+    }
+    let mut impacted_set: std::collections::BTreeSet<String> = selected.iter().map(|r| r.file_path.clone()).collect();
+    for p in changed.keys() {
+        if in_scope(p) && root.join(p).is_file() {
+            impacted_set.insert(p.clone());
+        }
+    }
+    if impacted_set.is_empty() {
+        return Ok(None);
+    }
+    let impacted_files: Vec<String> = impacted_set.into_iter().collect();
+    let touched_test_files: HashSet<String> = selected
+        .iter()
+        .filter(|r| matches!(r.diff_reason.as_deref(), Some("test_modified") | Some("helper_modified")))
+        .map(|r| r.file_path.clone())
+        .collect();
+    let sut_modified_keys: Vec<(String, String)> = selected
+        .iter()
+        .filter(|r| r.diff_reason.as_deref() == Some("sut_modified"))
+        .map(|r| (r.file_path.clone(), r.test_id.clone()))
+        .collect();
+    Ok(Some(DiffState { records: selected, impacted_files, touched_test_files, sut_modified_keys, strict_sut }))
+}
+
 fn check_mode(
     root: &Path,
     paths: Option<&[String]>,
@@ -328,9 +448,14 @@ fn check_mode(
     model_endpoint: Option<&str>,
     native_model: Option<&test_audit::native_xgb::NativeModel>,
     verify_cfg: Option<&VerifyConfig>,
+    ref_cfg: Option<&test_audit::referee::RefereeConfig>,
+    cache_path: Option<&Path>,
+    diff_state: Option<&DiffState>,
 ) -> Result<i32, ToolError> {
-    let scoped = paths.is_some();
-    let candidates: Vec<String> = if let Some(ps) = paths {
+    let scoped = paths.is_some() || diff_state.is_some();
+    let candidates: Vec<String> = if let Some(ds) = diff_state {
+        ds.impacted_files.iter().filter(|p| in_scope(p) && root.join(p).is_file()).cloned().collect()
+    } else if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p) && root.join(p).is_file()).cloned().collect()
     } else {
         discover(root)?
@@ -340,7 +465,11 @@ fn check_mode(
     let baseline = load_baseline(baseline_path)?;
     let mut failures: Vec<Failure> = Vec::new();
     for (key, &count) in counts.iter() {
-        let allowed = *baseline.get(key).unwrap_or(&0);
+        let path_part = key.rsplit_once("::").map(|(p, _)| p).unwrap_or(key.as_str());
+        let exempt_suspended = diff_state
+            .map(|ds| ds.touched_test_files.contains(path_part))
+            .unwrap_or(false);
+        let allowed = if exempt_suspended { 0 } else { *baseline.get(key).unwrap_or(&0) };
         if count > allowed {
             let finding = &first[key];
             let rule = key.rsplit("::").next().unwrap_or("");
@@ -377,11 +506,109 @@ fn check_mode(
     }
     let mut audit: Vec<ModelFinding> = Vec::new();
     let mut verify_resp: Option<VerifyResponse> = None;
-    let mut model_records: Option<Vec<dump::DumpRecord>> = None;
+    let mut referee_outcome: Option<test_audit::referee::RefereeOutcome> = None;
+    let force_tier2 = diff_state
+        .map(|ds| ds.strict_sut && !ds.sut_modified_keys.is_empty())
+        .unwrap_or(false)
+        && verify_cfg.is_some();
+    let tier2_active = model_endpoint.is_some() || native_model.is_some() || force_tier2;
+    let diff_eligible: Option<Vec<dump::DumpRecord>> = diff_state.map(|ds| {
+        ds.records
+            .iter()
+            .filter(|r| r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule)))
+            .cloned()
+            .collect()
+    });
     let mut model_results: Vec<ModelFinding> = Vec::new();
-    if model_endpoint.is_some() || native_model.is_some() {
-        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model)?;
-        for f in &mfs {
+    let mut model_records: Vec<dump::DumpRecord> = Vec::new();
+    if tier2_active {
+        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model, diff_eligible.as_deref())?;
+        model_records = recs;
+        model_results = mfs;
+        if let Some(ds) = diff_state {
+            if force_tier2 {
+                for (f, t) in &ds.sut_modified_keys {
+                    if !model_results.iter().any(|m| &m.file_path == f && &m.test_id == t) {
+                        model_results.push(ModelFinding {
+                            file_path: f.clone(),
+                            test_id: t.clone(),
+                            defect_probability: 1.0,
+                            category: "sut-modified".into(),
+                            tier: "block".into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if tier2_active && verify_cfg.is_some() && ref_cfg.is_some() {
+        let vcfg = verify_cfg.unwrap();
+        let rcfg = ref_cfg.unwrap();
+        let recs = &model_records;
+        let mut rcfg_eff = rcfg.clone();
+        if rcfg_eff.exclude_keys.is_empty() {
+            rcfg_eff.exclude_keys = baseline_exempt_keys(&first, &counts, &baseline, recs);
+        }
+        let shortlist = test_audit::referee::build_shortlist(recs, &model_results, &rcfg_eff);
+        let mut cache = cache_path.map(test_audit::verify_cache::VerifyCache::load).unwrap_or_default();
+        let mut cached_items: Vec<VerifyItem> = Vec::new();
+        let mut miss_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        let mut key_by_test: HashMap<(String, String), String> = HashMap::new();
+        let pre_skipped_keys: std::collections::HashSet<(String, String)> = shortlist
+            .pre_skipped
+            .iter()
+            .map(|s| (s.file_path.clone(), s.test_id.clone()))
+            .collect();
+        for e in &shortlist.entries {
+            let k = (e.file_path.clone(), e.test_id.clone());
+            if pre_skipped_keys.contains(&k) {
+                continue;
+            }
+            if let Some(rec) = recs.iter().find(|r| r.file_path == e.file_path && r.test_id == e.test_id) {
+                let key = test_audit::verify_cache::pair_cache_key(rec);
+                key_by_test.insert(k.clone(), key.clone());
+                if cache_path.is_some() {
+                    if let Some(mut item) = cache.get(&key) {
+                        item.cached = true;
+                        cached_items.push(item);
+                        continue;
+                    }
+                }
+            }
+            miss_keys.insert(k);
+        }
+        let miss_records: Vec<dump::DumpRecord> = recs.iter().filter(|r| miss_keys.contains(&(r.file_path.clone(), r.test_id.clone()))).cloned().collect();
+        let mut fresh = VerifyResponse::default();
+        if !miss_records.is_empty() {
+            let miss_findings: Vec<ModelFinding> = model_results.iter().filter(|f| miss_keys.contains(&(f.file_path.clone(), f.test_id.clone()))).cloned().collect();
+            fresh = run_verify(root, &miss_records, &miss_findings, vcfg)?;
+            if let Some(cp) = cache_path {
+                for item in &fresh.verified {
+                    if let Some(key) = key_by_test.get(&(item.file_path.clone(), item.test_id.clone())) {
+                        cache.insert(key.clone(), item);
+                    }
+                }
+                cache.version = 1;
+                cache.save(cp)?;
+            }
+        }
+        let mut combined = VerifyResponse { verified: Vec::new(), skipped: fresh.skipped.clone(), elapsed_s: fresh.elapsed_s };
+        combined.verified.extend(cached_items);
+        combined.verified.extend(fresh.verified);
+        let outcome = test_audit::referee::adjudicate(&shortlist, &model_results, &combined, &rcfg_eff)?;
+        for f in &outcome.failures {
+            failures.push(Failure {
+                path: f.file_path.clone(),
+                message: f.message.clone(),
+                remedy: hint_for("verified-defect").to_string(),
+                line: if f.line > 0 { Some(f.line) } else { None },
+            });
+        }
+        audit = outcome.audits.clone();
+        referee_outcome = Some(outcome);
+        verify_resp = Some(combined);
+    } else if tier2_active {
+        for f in &model_results {
             match f.tier.as_str() {
                 "block" => failures.push(Failure {
                     path: f.file_path.clone(),
@@ -393,12 +620,9 @@ fn check_mode(
                 _ => {}
             }
         }
-        model_records = Some(recs);
-        model_results = mfs;
-    }
-    if let Some(vcfg) = verify_cfg {
-        let recs = match model_records {
-            Some(r) => r,
+    } else if let Some(vcfg) = verify_cfg {
+        let recs = match &diff_eligible {
+            Some(r) => r.clone(),
             None => eligible_records_for(root, &candidates)?,
         };
         let resp = run_verify(root, &recs, &model_results, vcfg)?;
@@ -423,14 +647,51 @@ fn check_mode(
     for f in &audit {
         println!("WARN {} {} [model-audit] probability {:.3} {}", f.file_path, f.test_id, f.defect_probability, f.category);
     }
-    if model_endpoint.is_some() || native_model.is_some() {
+    if let Some(ds) = diff_state {
+        if !ds.strict_sut || !force_tier2 {
+            for (f, t) in &ds.sut_modified_keys {
+                println!("WARN {} {} [sut-modified-weak-oracle] production SUT changed on diff; verify assertions or rerun with --verify --diff-strict-sut", f, t);
+            }
+        }
+    }
+    if tier2_active {
         println!("{}: {} model audit warning(s)", CHECK, audit.len());
+    }
+    if let Some(o) = &referee_outcome {
+        if o.unverified_downgraded > 0 {
+            println!("WARN {} test(s) unverified (inconclusive) -> kept as non-blocking [model-audit]", o.unverified_downgraded);
+        }
+        let refuted = o.refuted_blocks + o.refuted_audits;
+        if refuted > 0 {
+            println!("INFO {} model-flagged test(s) refuted by assertion kills ({} block->ok, {} audit->ok)", refuted, o.refuted_blocks, o.refuted_audits);
+        }
     }
     if let Some(resp) = &verify_resp {
         println!("{}", summary_line(resp));
     }
     println!("{}: scanned {} tests in {} files, violations {}", CHECK, tests, scanned, failures.len());
     Ok(if failures.is_empty() { 0 } else { 1 })
+}
+
+fn baseline_exempt_keys(
+    first: &HashMap<String, Finding>,
+    counts: &BTreeMap<String, usize>,
+    baseline: &BTreeMap<String, usize>,
+    _recs: &[dump::DumpRecord],
+) -> std::collections::HashSet<(String, String)> {
+    let mut out = std::collections::HashSet::new();
+    for (key, f) in first {
+        let rule = key.rsplit("::").next().unwrap_or("");
+        if !is_blocking_rule(rule) {
+            continue;
+        }
+        let actual = *counts.get(key).unwrap_or(&0);
+        let allowed = *baseline.get(key).unwrap_or(&0);
+        if actual <= allowed {
+            out.insert((f.path.clone(), f.test.clone()));
+        }
+    }
+    out
 }
 
 fn json_findings(found: &[Finding], verify_by_key: &HashMap<(String, String), test_audit::verify::VerifyItem>) -> String {
@@ -553,7 +814,7 @@ fn run() -> i32 {
         usage_error(&format!("no such file or directory: {}", missing.join(", ")));
     }
     let has_dir_arg = args.files.iter().any(|path| root.join(path).is_dir());
-    let expanded = match expand_paths(&root, &args.files) {
+    let mut expanded = match expand_paths(&root, &args.files) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ERROR {}", e);
@@ -603,6 +864,9 @@ fn run() -> i32 {
     if args.verify_max_mutants == 0 {
         usage_error("--verify-max-mutants must be >= 1");
     }
+    if args.verify_max_blocks == 0 {
+        usage_error("--verify-max-blocks must be >= 1");
+    }
     if let Some(sp) = &args.verify_scores {
         if !sp.is_file() {
             usage_error(&format!("--verify-scores file not found: {}", sp.display()));
@@ -618,6 +882,50 @@ fn run() -> i32 {
     } else {
         None
     };
+    let ref_cfg = if args.verify {
+        Some(test_audit::referee::RefereeConfig {
+            top_k: args.verify_top_k,
+            max_blocks: args.verify_max_blocks,
+            strict_unverified: args.strict_unverified,
+            best_effort: args.verify_best_effort,
+            exclude_keys: std::collections::HashSet::new(),
+        })
+    } else {
+        None
+    };
+    let mut diff_state: Option<DiffState> = None;
+    if let Some(diff_ref) = args.diff.as_deref() {
+        if args.diff_committed_only && diff_ref == "staged" {
+            usage_error("--diff-committed-only cannot be combined with --diff staged");
+        }
+        let staged = diff_ref == "staged";
+        let changed = match test_audit::diff::collect_changed(&root, diff_ref, staged, args.diff_committed_only) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ERROR {}", e);
+                return 2;
+            }
+        };
+        let any_source = changed.keys().any(|p| in_scope(p) || test_audit::diff::is_source_file(p));
+        if !any_source {
+            println!("0 impacted tests");
+            return 0;
+        }
+        match compute_diff_select(&root, &changed, args.diff_strict_sut) {
+            Ok(Some(ds)) => diff_state = Some(ds),
+            Ok(None) => {
+                println!("0 impacted tests");
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("ERROR {}", e);
+                return 2;
+            }
+        }
+    }
+    if let Some(ds) = &diff_state {
+        expanded = Some(ds.impacted_files.clone());
+    }
     let result: Result<i32, ToolError> = if args.dump_pairs {
         dump_mode(&root, args.repo_id.as_deref(), expanded.as_deref())
     } else if args.update_baseline {
@@ -637,7 +945,7 @@ fn run() -> i32 {
             report_mode(&root, expanded.as_deref(), args.json)
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, args.files.is_empty() || has_dir_arg, args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref())
+        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verify_cache.as_deref(), diff_state.as_ref())
     };
     match result {
         Ok(code) => code,
@@ -714,8 +1022,12 @@ fn model_findings_for(
     candidates: &[String],
     url: Option<&str>,
     native: Option<&test_audit::native_xgb::NativeModel>,
+    override_recs: Option<&[dump::DumpRecord]>,
 ) -> Result<(Vec<dump::DumpRecord>, Vec<ModelFinding>), ToolError> {
-    let eligible = eligible_records_for(root, candidates)?;
+    let eligible = match override_recs {
+        Some(r) => r.to_vec(),
+        None => eligible_records_for(root, candidates)?,
+    };
     let findings = match native {
         Some(model) => model.evaluate(&eligible),
         None => match url {
@@ -742,7 +1054,7 @@ fn run_report_with_model(
     };
     let (mut found, tests) = scan_paths(root, &candidates)?;
     let (records, results) = if url.is_some() || native.is_some() {
-        model_findings_for(root, &candidates, url, native)?
+        model_findings_for(root, &candidates, url, native, None)?
     } else {
         (eligible_records_for(root, &candidates)?, Vec::new())
     };
