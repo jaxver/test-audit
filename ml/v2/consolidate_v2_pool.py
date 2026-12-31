@@ -5,7 +5,7 @@ Enforces HoldoutGuard (v1 + sealed v2 holdout), dedups across shards and existin
 normalizes the v2 Stage A/B row contract, and reports positive counts.
 """
 import argparse, glob, hashlib, json, os, re, sys, tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -275,6 +275,57 @@ def hygiene_reason(row):
     return None
 
 
+def _row_sort_key(r):
+    rec = r.get("record") or {}
+    return (rec.get("repo_id", ""), rec.get("file_path", ""), rec.get("test_id", ""), rec.get("test_selector", ""))
+
+
+def _round_robin_by_file(items, limit):
+    by_file = defaultdict(list)
+    for r in sorted(items, key=_row_sort_key):
+        by_file[r["record"].get("file_path", "")].append(r)
+    out = []
+    files = sorted(by_file)
+    while len(out) < limit:
+        added = False
+        for fp in files:
+            if len(out) >= limit:
+                break
+            if by_file[fp]:
+                out.append(by_file[fp].pop(0))
+                added = True
+        if not added:
+            break
+    return out
+
+
+def cap_pool_rows(rows, cap):
+    if not cap or cap <= 0:
+        return list(rows), [], {}
+    by_repo = defaultdict(list)
+    for r in rows:
+        by_repo[r["record"].get("repo_id", "")].append(r)
+    kept, capped, info = [], [], {}
+    for repo in sorted(by_repo):
+        items = by_repo[repo]
+        if len(items) <= cap:
+            kept.extend(items)
+            continue
+        rc = [r for r in items if r.get("sampling_slice") == "random_control"]
+        rest = [r for r in items if r.get("sampling_slice") != "random_control"]
+        selected = _round_robin_by_file(rc, cap)
+        if len(selected) < cap:
+            have = {id(r) for r in selected}
+            selected += _round_robin_by_file([r for r in rest if id(r) not in have], cap - len(selected))
+        chosen = {id(r) for r in selected}
+        dropped = [r for r in items if id(r) not in chosen]
+        kept.extend(selected)
+        capped.extend(dropped)
+        info[repo] = {"before": len(items), "kept": len(selected), "dropped": len(dropped),
+                      "random_control_before": len(rc), "random_control_kept": sum(1 for r in selected if r.get("sampling_slice") == "random_control")}
+    return sorted(kept, key=_row_sort_key), sorted(capped, key=_row_sort_key), info
+
+
 def _self_test():
     assert classify({"label": "DEFECT", "defect_subtype": "VACUOUS_ZERO_KILL"})[0] == "pool"
     assert classify({"defect_subtype": "OK"})[:2] == ("pool", "OK")
@@ -304,6 +355,11 @@ def _self_test():
     assert hygiene_reason(rust_high_vb) is None
     rust_ok_repl = {**rust_bad, "stats": {"surviving_diffs": [{"replacement": "Ok(())"}]}}
     assert hygiene_reason(rust_ok_repl) is None
+    rows = [{"sampling_slice": "suspicious" if i % 2 else "random_control", "record": {"repo_id": "r", "file_path": f"f{i % 4}", "test_id": f"t{i}"}} for i in range(10)]
+    kept, dropped, info = cap_pool_rows(rows, 6)
+    assert len(kept) == 6 and len(dropped) == 4
+    assert sum(1 for r in kept if r["sampling_slice"] == "random_control") == 5
+    assert info["r"]["before"] == 10 and info["r"]["kept"] == 6
     print("self-test OK")
 
 
@@ -327,6 +383,8 @@ def main():
     ap.add_argument("--out-pool", default="v2_train_pool.jsonl")
     ap.add_argument("--out-skipped", default="v2_train_skipped.jsonl")
     ap.add_argument("--out-quarantined", default="v2_train_quarantined.jsonl")
+    ap.add_argument("--out-repo-capped", default="v2_train_repo_capped.jsonl")
+    ap.add_argument("--max-rows-per-repo", type=int, default=60)
     ap.add_argument("--summary", default="consolidate_summary.json")
     ap.add_argument("--rebuild", action="store_true", help="ignore existing outputs")
     ap.add_argument("--holdout-v2-dir", default=str(V3 / "holdout_v2"))
@@ -345,6 +403,7 @@ def main():
     out_pool = out_dir / args.out_pool
     out_skip = out_dir / args.out_skipped
     out_q = out_dir / args.out_quarantined
+    out_capped = out_dir / args.out_repo_capped
     guard, manifest, repos_v2 = make_guard(args)
     adjudication = load_adjudication(args.adjudication)
 
@@ -356,12 +415,12 @@ def main():
     if args.inputs:
         for pat in args.inputs:
             for p in sorted(glob.glob(pat)):
-                if Path(p).resolve() in (out_pool.resolve(), out_skip.resolve(), out_q.resolve()):
+                if Path(p).resolve() in (out_pool.resolve(), out_skip.resolve(), out_q.resolve(), out_capped.resolve()):
                     continue
                 inputs.append(Path(p))
     else:
         for p in sorted(MINING.glob("*.jsonl")):
-            if p.resolve() in (out_pool.resolve(), out_skip.resolve(), out_q.resolve()):
+            if p.resolve() in (out_pool.resolve(), out_skip.resolve(), out_q.resolve(), out_capped.resolve()):
                 continue
             inputs.append(p)
     inputs = [p for p in inputs if p.exists()]
@@ -512,10 +571,16 @@ def main():
     pool_rows = sorted(pool.values(), key=lambda r: (r["record"].get("language", ""), r["record"].get("repo_id", ""), r["record"].get("file_path", ""), r["record"].get("test_id", "")))
     skip_rows = sorted(skipped.values(), key=lambda r: (r["record"].get("language", ""), r["record"].get("repo_id", ""), r["record"].get("file_path", ""), r["record"].get("test_id", "")))
     q_rows = sorted(quarantined.values(), key=lambda r: (r["record"].get("language", ""), r["record"].get("repo_id", ""), r["record"].get("file_path", ""), r["record"].get("test_id", "")))
+    pool_rows_before_cap = len(pool_rows)
+    pool_rows, cap_rows, cap_info = cap_pool_rows(pool_rows, args.max_rows_per_repo)
     if not args.summary_only:
         write_rows_atomic(out_pool, pool_rows)
         write_rows_atomic(out_skip, skip_rows)
         write_rows_atomic(out_q, q_rows)
+        if cap_rows:
+            write_rows_atomic(out_capped, cap_rows)
+        elif out_capped.exists():
+            out_capped.unlink()
 
     by_lang = {}
     by_sub = Counter()
@@ -543,6 +608,10 @@ def main():
         "manifest": str(manifest) if manifest else None,
         "holdout_repos_v2": str(repos_v2) if repos_v2 else None,
         "pool_rows": len(pool_rows),
+        "pool_rows_before_repo_cap": pool_rows_before_cap,
+        "max_rows_per_repo": args.max_rows_per_repo,
+        "repo_cap_dropped": len(cap_rows),
+        "repo_cap_repos": cap_info,
         "positives": pos,
         "negative_rate": round(1.0 - pos / len(pool_rows), 4) if pool_rows else None,
         "by_language": by_lang,
@@ -569,9 +638,10 @@ def main():
         "out_pool": str(out_pool),
         "out_skipped": str(out_skip),
         "out_quarantined": str(out_q),
+        "out_repo_capped": str(out_capped),
     }
     (out_dir / args.summary).write_text(json.dumps(summary, indent=2))
-    print(json.dumps({k: summary[k] for k in ("pool_rows", "positives", "negative_rate", "by_language", "skipped_rows", "skipped_with_assert_kill_rate", "duplicate_identity", "duplicate_code", "promoted_skip_to_pool", "pool_conflicts_kept_existing", "invalid_record", "skipped_without_record", "quarantined_rows", "quarantine_by_reason", "quarantine_by_language")}, indent=2))
+    print(json.dumps({k: summary[k] for k in ("pool_rows", "pool_rows_before_repo_cap", "repo_cap_dropped", "positives", "negative_rate", "by_language", "skipped_rows", "skipped_with_assert_kill_rate", "duplicate_identity", "duplicate_code", "promoted_skip_to_pool", "pool_conflicts_kept_existing", "invalid_record", "skipped_without_record", "quarantined_rows", "quarantine_by_reason", "quarantine_by_language")}, indent=2))
     if args.fail_under_positives and pos < args.fail_under_positives:
         sys.exit(1)
 

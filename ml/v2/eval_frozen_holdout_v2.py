@@ -8,6 +8,8 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -147,6 +149,30 @@ def load_holdout(path, require_v2=True):
     return rows, skipped_non_v2
 
 
+def reextract_records(rows, binary=None):
+    binary = binary or os.environ.get("TEST_AUDIT_BIN") or shutil.which("test-audit")
+    if not binary or not Path(binary).is_file():
+        raise SystemExit("reextract binary missing; set TEST_AUDIT_BIN or --reextract-bin")
+    if not rows:
+        return []
+    payload = "".join(json.dumps(r["record"], separators=(",", ":"), ensure_ascii=False) + "\n" for r in rows)
+    proc = subprocess.run([binary, "--reextract-records"], input=payload, text=True, capture_output=True)
+    if proc.returncode != 0:
+        raise SystemExit(f"reextract failed rc={proc.returncode}: {proc.stderr[:500]}")
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if len(lines) != len(rows):
+        raise SystemExit(f"reextract output rows {len(lines)} != input rows {len(rows)}")
+    out = []
+    for row, line in zip(rows, lines):
+        rec = json.loads(line)
+        if not isinstance(rec, dict) or rec.get("schema_version") != 2:
+            raise SystemExit("reextract returned non-schema2 record")
+        nr = dict(row)
+        nr["record"] = rec
+        out.append(nr)
+    return out
+
+
 def make_scorer(artifacts, calibration, encoder=None):
     model = se.Model(Path(artifacts), Path(calibration), encoder=encoder)
 
@@ -267,6 +293,7 @@ def main():
     ap_parser.add_argument("--bench-n", type=int, default=16)
     ap_parser.add_argument("--bootstrap", type=int, default=2000)
     ap_parser.add_argument("--chunk", type=int, default=16)
+    ap_parser.add_argument("--reextract-bin", default=None)
     args = ap_parser.parse_args()
     if not args.confirm_frozen:
         raise SystemExit("refusing to open sealed holdout_v2 without --confirm-frozen")
@@ -282,11 +309,13 @@ def main():
     sealed_dir = Path(args.sealed_dir)
     sealed_sha = verify_sealed(sealed_dir)
     v2_rows, v2_skipped = load_holdout(sealed_dir / "v2_holdout_pairs.jsonl")
+    v2_rows = reextract_records(v2_rows, args.reextract_bin)
     if v2_skipped:
         raise SystemExit(f"v2 holdout unexpectedly contained {v2_skipped} non-schema2 rows")
     if len(v2_rows) != EXPECTED_V2["rows"] or sum(r["y"] for r in v2_rows) != EXPECTED_V2["pos"]:
         raise SystemExit("v2 holdout row/positive count does not match sealed manifest")
     v1_rows, v1_skipped = load_holdout(sealed_dir / "holdout_v1_v2schema.jsonl", require_v2=False)
+    v1_rows = reextract_records(v1_rows, args.reextract_bin)
     fingerprint = bundle_fingerprint(bundle)
     receipt = {
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -298,6 +327,9 @@ def main():
         "holdout_v2_rows": len(v2_rows),
         "holdout_v1_v2schema_rows": len(v1_rows),
         "holdout_v1_skipped_non_v2": v1_skipped,
+        "reextract_in_memory": True,
+        "reextract_v2_rows": len(v2_rows),
+        "reextract_v1_rows": len(v1_rows),
     }
     receipt_path.write_text(json.dumps(receipt, indent=1) + "\n")
     print(f"frozen bundle digest={fingerprint['digest']}; v2 rows={len(v2_rows)}; v1 rows={len(v1_rows)}", flush=True)
