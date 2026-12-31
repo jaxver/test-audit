@@ -29,10 +29,12 @@ for _p in (str(HERE), str(V2_DIR), str(HERE.parent)):
         sys.path.insert(0, _p)
 
 import hillclimb  # noqa: E402
+from extract_site_pool import audit_provenance_parity  # noqa: E402
 from site_head import (  # noqa: E402
     aggregate_metrics,
     assign_repo_folds,
     canonical_op,
+    compute_regime_metrics,
     ranking_metrics,
     xmt_priority,
 )
@@ -71,6 +73,26 @@ SITE_GBDT_FEATURE_NAMES: tuple[str, ...] = (
     "mock_passthrough_ratio",
     "guarded_or_unawaited_assert_count",
     "delegated_helper_assert_count",
+    "sut_branch_count",
+    "test_distinct_sut_calls",
+    "sut_stateful_observer_assert_count",
+    "skel_cond_to_const",
+    "skel_cmp_to_cmp",
+    "stmt_is_if",
+    "stmt_is_loop",
+    "stmt_is_assign",
+    "stmt_is_return",
+    "stmt_is_call",
+    "parent_is_branch",
+    "parent_is_loop",
+    "parent_is_try",
+    "assertions_per_sut_loc",
+    "assertions_per_branch",
+    "is_outside_method_site",
+    "is_early_guard_line",
+    "hits_number",
+    "mut_feeds_passthrough_field",
+    "has_field_slice_hit",
 )
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|==|!=|<=|>=|&&|\|\||[^\s]")
@@ -443,6 +465,214 @@ def _references_any(text: str, fields: set[str]) -> bool:
     return False
 
 
+_IF_RE = re.compile(r"^(?:if|elif|else\s+if)\b")
+_LOOP_RE = re.compile(r"^(?:for|while|foreach|loop|do)\b")
+_TRY_RE = re.compile(r"^(?:try|except|catch|finally)\b")
+_BRANCH_RE = re.compile(r"^(?:if|elif|else\s+if|else|switch|match|case)\b")
+_ASSIGN_STMT_RE = re.compile(r"(?<![=!<>])(?:[+\-*/%&|^]?=)(?!=)")
+_CALL_STMT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\(")
+_DECL_RE = re.compile(
+    r"^(?:@|def\b|async\s+def\b|class\b|function\b|fn\b|func\b|interface\b|struct\b|"
+    r"enum\b|public\b|private\b|protected\b|internal\b|static\b|async\b|export\b|let\b|var\b|const\b)"
+)
+_CONTROL_RE = re.compile(
+    r"^(?:if|elif|else|for|while|switch|match|case|catch|foreach|using|return|throw|raise|assert|await|new)\b"
+)
+_CMP_OPS = _BOUNDARY_OPS | frozenset({"==", "!=", "===", "!=="})
+_FUNC_DECL_RE = re.compile(
+    r"\b(?:def|function|fn|func)\b|\b(?:public|private|protected|internal|static|async|virtual|override)\b[^;{}]*\("
+)
+_BOOL_CONSTS = ("true", "false", "True", "False")
+
+
+def _classify_keyword(text: str) -> tuple[bool, bool, bool]:
+    stripped = text.strip().lstrip("}").strip()
+    if not stripped:
+        return False, False, False
+    branch = bool(_BRANCH_RE.match(stripped)) or bool(re.search(r"\?(?![.?])[^:?]*:", stripped))
+    loop = bool(_LOOP_RE.match(stripped))
+    is_try = bool(_TRY_RE.match(stripped))
+    return branch, loop, is_try
+
+
+def _python_structural(lines: list[str], indents: list[int], rel: int) -> tuple[bool, bool, bool, bool, bool]:
+    stripped = lines[rel].strip()
+    rel_indent = indents[rel]
+    parent_text = ""
+    for j in range(rel - 1, -1, -1):
+        if not lines[j].strip():
+            continue
+        if indents[j] < rel_indent:
+            parent_text = lines[j]
+            break
+    branch, loop, is_try = _classify_keyword(stripped)
+    pb, pl, pt = _classify_keyword(parent_text)
+    branch, loop, is_try = branch or pb, loop or pl, is_try or pt
+    func_start = None
+    for j in range(rel, -1, -1):
+        if not lines[j].strip():
+            continue
+        if re.match(r"^\s*(?:async\s+)?def\b", lines[j]) and indents[j] < rel_indent:
+            func_start = j
+            break
+    own_def = bool(re.match(r"^\s*(?:async\s+)?def\b", stripped))
+    outside = own_def or stripped.startswith("@") or bool(re.match(r"^class\b", stripped))
+    if not outside and func_start is None:
+        outside = True
+    early = False
+    if func_start is not None:
+        body = func_start + 1
+        while body < len(lines) and not lines[body].strip():
+            body += 1
+        if body <= rel <= body + 5:
+            prev = ""
+            for j in range(rel - 1, func_start, -1):
+                if lines[j].strip():
+                    prev = lines[j]
+                    break
+            nxt = ""
+            for j in range(rel + 1, len(lines)):
+                if lines[j].strip():
+                    nxt = lines[j]
+                    break
+            exited = bool(re.search(r"\b(?:return|throw|raise)\b", stripped))
+            prev_if = bool(re.match(r"^(?:if|elif|else\s+if)\b", prev.strip()))
+            own_if = bool(_IF_RE.match(stripped))
+            next_exits = bool(re.search(r"\b(?:return|throw|raise)\b", nxt))
+            if (exited and (prev_if or own_if)) or (own_if and next_exits):
+                early = True
+    return branch, loop, is_try, outside, early
+
+
+def _brace_function_ranges(lines: list[str], depths: list[int]) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _BRANCH_RE.match(stripped) or _LOOP_RE.match(stripped) or _TRY_RE.match(stripped):
+            continue
+        if not _FUNC_DECL_RE.search(stripped):
+            continue
+        j = i
+        while j < len(lines) and j <= i + 3 and "{" not in lines[j]:
+            if ";" in lines[j] and "(" not in lines[j]:
+                break
+            j += 1
+        if j >= len(lines) or "{" not in lines[j]:
+            continue
+        start_depth = depths[i]
+        end = j
+        for k in range(j + 1, len(lines)):
+            end = k
+            clean = re.sub(r"\"[^\"\n]*\"|'[^'\n]*'", "", lines[k])
+            if depths[k] <= start_depth and "}" in clean:
+                break
+        ranges.append((i, end))
+    return ranges
+
+
+def _brace_structural(lines: list[str], depths: list[int], rel: int) -> tuple[bool, bool, bool, bool, bool]:
+    stripped = lines[rel].strip()
+    branch, loop, is_try = _classify_keyword(stripped)
+    rel_depth = depths[rel] if rel < len(depths) else 0
+    parent_text = ""
+    for j in range(rel - 1, -1, -1):
+        if not lines[j].strip():
+            continue
+        clean = re.sub(r"\"[^\"\n]*\"|'[^'\n]*'", "", lines[j])
+        if clean.count("{") > clean.count("}") and depths[j] <= rel_depth:
+            parent_text = lines[j]
+            if lines[j].strip() == "{":
+                for k in range(j - 1, -1, -1):
+                    if lines[k].strip():
+                        parent_text = lines[k]
+                        break
+            break
+    pb, pl, pt = _classify_keyword(parent_text)
+    branch, loop, is_try = branch or pb, loop or pl, is_try or pt
+    ranges = _brace_function_ranges(lines, depths)
+    func_start = None
+    for start, end in ranges:
+        if start < rel <= end:
+            func_start = start
+            break
+    outside = func_start is None or stripped.startswith("@") or (
+        bool(_FUNC_DECL_RE.search(stripped)) and "{" in stripped
+    )
+    early = False
+    if func_start is not None and rel - func_start <= 6:
+        prev = ""
+        for j in range(rel - 1, func_start - 1, -1):
+            if lines[j].strip():
+                prev = lines[j]
+                break
+        nxt = ""
+        for j in range(rel + 1, len(lines)):
+            if lines[j].strip():
+                nxt = lines[j]
+                break
+        exited = bool(re.search(r"\b(?:return|throw|raise)\b", stripped))
+        prev_if = bool(re.match(r"^(?:if|elif|else\s+if)\b", prev.strip()))
+        own_if = bool(_IF_RE.match(stripped))
+        next_exits = bool(re.search(r"\b(?:return|throw|raise)\b", nxt))
+        if (exited and (prev_if or own_if)) or (own_if and next_exits):
+            early = True
+    return branch, loop, is_try, outside, early
+
+
+def _structural_features(
+    language: str, sut_code: str, lines: list[str], rel: int | None, mut_line: str, before_text: str
+) -> dict[str, float]:
+    out = {
+        "stmt_is_if": 0.0,
+        "stmt_is_loop": 0.0,
+        "stmt_is_assign": 0.0,
+        "stmt_is_return": 0.0,
+        "stmt_is_call": 0.0,
+        "parent_is_branch": 0.0,
+        "parent_is_loop": 0.0,
+        "parent_is_try": 0.0,
+        "is_outside_method_site": 0.0,
+        "is_early_guard_line": 0.0,
+    }
+    stmt = (mut_line or "").strip() or (before_text or "").strip()
+    if stmt:
+        out["stmt_is_if"] = 1.0 if _IF_RE.match(stmt) else 0.0
+        out["stmt_is_loop"] = 1.0 if _LOOP_RE.match(stmt) else 0.0
+        out["stmt_is_return"] = 1.0 if _RETURN_RE.search(stmt) else 0.0
+        out["stmt_is_assign"] = (
+            1.0
+            if _ASSIGN_STMT_RE.search(stmt) and not out["stmt_is_if"] and not out["stmt_is_loop"]
+            else 0.0
+        )
+        out["stmt_is_call"] = (
+            1.0
+            if (not _DECL_RE.match(stmt) and not _CONTROL_RE.match(stmt)
+                and _CALL_STMT_RE.search(stmt) and not stmt.endswith("{"))
+            else 0.0
+        )
+    if rel is None or not lines or not (0 <= rel < len(lines)):
+        return out
+    if _is_python(language, sut_code):
+        indents = [_indent_cols(line) for line in lines]
+        branch, loop, is_try, outside, early = _python_structural(lines, indents, rel)
+    else:
+        depths: list[int] = []
+        depth = 0
+        for line in lines:
+            clean = re.sub(r"\"[^\"\n]*\"|'[^'\n]*'", "", line)
+            depths.append(depth)
+            depth += clean.count("{") - clean.count("}")
+        branch, loop, is_try, outside, early = _brace_structural(lines, depths, rel)
+    out["parent_is_branch"] = 1.0 if branch else 0.0
+    out["parent_is_loop"] = 1.0 if loop else 0.0
+    out["parent_is_try"] = 1.0 if is_try else 0.0
+    out["is_outside_method_site"] = 1.0 if outside else 0.0
+    out["is_early_guard_line"] = 1.0 if early else 0.0
+    return out
+
+
 def extract_site_features(
     site: dict[str, Any], rec: dict[str, Any], sut_code: str | None = None
 ) -> dict[str, float]:
@@ -457,13 +687,14 @@ def extract_site_features(
 
     lines = sut_code.splitlines() if sut_code else []
     mut_line = ""
-    if lines:
-        try:
-            rel_idx = int(site.get("mut_rel_line"))
-            if 0 <= rel_idx < len(lines):
-                mut_line = lines[rel_idx]
-        except (TypeError, ValueError):
-            mut_line = ""
+    rel_idx: int | None = None
+    try:
+        cand_rel = int(site.get("mut_rel_line"))
+    except (TypeError, ValueError):
+        cand_rel = None
+    if cand_rel is not None and 0 <= cand_rel < len(lines):
+        rel_idx = cand_rel
+        mut_line = lines[rel_idx]
 
     tok_b = _tokens(before_text)
     tok_a = _tokens(after_text)
@@ -537,6 +768,55 @@ def extract_site_features(
     sut_ratio = (len(obs & sut_ret) / max(1, len(sut_ret))) if sut_ret else 0.0
     has_sut_ret = 1.0 if sut_ret else 0.0
 
+    language = str(site.get("language") or rec.get("language") or "")
+    structural = _structural_features(language, sut_code or "", lines, rel_idx, mut_line, before_text)
+    structural["stmt_is_return"] = max(
+        structural["stmt_is_return"], block.get("in_return_stmt", 0.0)
+    )
+
+    skel_b, skel_a = before_text.strip(), after_text.strip()
+    skel_cond_to_const = (
+        1.0
+        if (
+            skel_a in _BOOL_CONSTS
+            and skel_b
+            and skel_b not in _BOOL_CONSTS
+            and (bool(bnd_b) or bool(pol_b) or bool(ari_b) or len(tok_b) >= 2)
+        )
+        else 0.0
+    )
+    cmp_b = _ops_set(tok_b, _CMP_OPS)
+    cmp_a = _ops_set(tok_a, _CMP_OPS)
+    skel_cmp_to_cmp = 1.0 if (cmp_b and cmp_a and skel_b != skel_a) else 0.0
+
+    sut_branch_count = _num(ts.get("sut_branch_count"))
+    ret_asserts = _num(ts.get("sut_ret_value_assert_count"))
+    sut_loc = _num(ts.get("sut_loc"))
+    if sut_loc <= 0.0:
+        sut_loc = float(sum(1 for line in lines if line.strip()))
+    assertions_per_sut_loc = ret_asserts / max(1.0, sut_loc)
+    assertions_per_branch = ret_asserts / max(1.0, sut_branch_count)
+    passthrough = _field_set(ts.get("passthrough_return_fields"))
+    feeds_passthrough = 1.0 if (passthrough and _references_any(ref_text, passthrough)) else 0.0
+    has_field_slice_hit = 0.0
+    field_slices = ts.get("sut_field_slice_lines")
+    if rel_idx is not None and isinstance(field_slices, dict):
+        targets = {int(rel_idx)}
+        for field in obs:
+            raw_lines = field_slices.get(field)
+            if not isinstance(raw_lines, list | tuple | set):
+                continue
+            for ln in raw_lines:
+                try:
+                    if int(ln) in targets:
+                        has_field_slice_hit = 1.0
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if has_field_slice_hit:
+                break
+    hits_number = _num(site.get("hits_number"))
+
     feats: dict[str, Any] = {}
     feats.update(op_flags)
     feats.update(
@@ -568,8 +848,21 @@ def extract_site_features(
                 ts.get("guarded_or_unawaited_assert_count")
             ),
             "delegated_helper_assert_count": _num(ts.get("delegated_helper_assert_count")),
+            "sut_branch_count": sut_branch_count,
+            "test_distinct_sut_calls": _num(ts.get("test_distinct_sut_calls")),
+            "sut_stateful_observer_assert_count": _num(
+                ts.get("sut_stateful_observer_assert_count")
+            ),
+            "skel_cond_to_const": skel_cond_to_const,
+            "skel_cmp_to_cmp": skel_cmp_to_cmp,
+            "assertions_per_sut_loc": assertions_per_sut_loc,
+            "assertions_per_branch": assertions_per_branch,
+            "hits_number": hits_number,
+            "mut_feeds_passthrough_field": feeds_passthrough,
+            "has_field_slice_hit": has_field_slice_hit,
         }
     )
+    feats.update(structural)
     return {name: _finite(feats.get(name, 0.0)) for name in SITE_GBDT_FEATURE_NAMES}
 
 
@@ -831,6 +1124,499 @@ def rank_candidate_sites_gbdt(
     return [float(p) for p in probs]
 
 
+RECORD_TAINT_FEATURE_NAMES: tuple[str, ...] = (
+    "sut_branch_count",
+    "test_distinct_sut_calls",
+    "sut_stateful_observer_assert_count",
+    "sut_ret_value_assert_count",
+    "sut_ret_smoke_assert_count",
+    "mock_verify_only_oracle",
+    "mock_passthrough_ratio",
+    "guarded_or_unawaited_assert_count",
+    "delegated_helper_assert_count",
+    "assertions_per_branch",
+    "sut_field_obs_ratio",
+    "has_sut_return_fields",
+)
+
+_REAL_OUTCOME_PROVENANCES = frozenset({"real_survivor", "real_assert_kill"})
+
+
+def _is_real_e1_pool(site_rows: list[dict[str, Any]]) -> bool:
+    provs = {
+        str(s.get("provenance") or "").strip()
+        for s in site_rows
+        if isinstance(s, dict)
+    }
+    return bool(provs) and provs <= _REAL_OUTCOME_PROVENANCES
+
+
+def record_level_features(ts: Any) -> dict[str, float]:
+    if not isinstance(ts, dict):
+        ts = {}
+    sut_ret = _field_set(ts.get("sut_return_fields"))
+    obs = _field_set(ts.get("observed_return_fields"))
+    ret_asserts = _num(ts.get("sut_ret_value_assert_count"))
+    branch = _num(ts.get("sut_branch_count"))
+    ratio = (len(obs & sut_ret) / max(1, len(sut_ret))) if sut_ret else 0.0
+    return {
+        "sut_branch_count": branch,
+        "test_distinct_sut_calls": _num(ts.get("test_distinct_sut_calls")),
+        "sut_stateful_observer_assert_count": _num(
+            ts.get("sut_stateful_observer_assert_count")
+        ),
+        "sut_ret_value_assert_count": ret_asserts,
+        "sut_ret_smoke_assert_count": _num(ts.get("sut_ret_smoke_assert_count")),
+        "mock_verify_only_oracle": _num(ts.get("mock_verify_only_oracle")),
+        "mock_passthrough_ratio": _num(ts.get("mock_passthrough_ratio")),
+        "guarded_or_unawaited_assert_count": _num(
+            ts.get("guarded_or_unawaited_assert_count")
+        ),
+        "delegated_helper_assert_count": _num(ts.get("delegated_helper_assert_count")),
+        "assertions_per_branch": ret_asserts / max(1.0, branch),
+        "sut_field_obs_ratio": ratio,
+        "has_sut_return_fields": 1.0 if sut_ret else 0.0,
+    }
+
+
+def _shallow_gbdt_oof_scores(fold_items: list[dict[str, Any]], feature_fn: Any, seed: int) -> list[float]:
+    scores = [0.0] * len(fold_items)
+    for k in sorted({it["fold"] for it in fold_items}):
+        tr = [it for it in fold_items if it["fold"] != k]
+        va_idx = [i for i, it in enumerate(fold_items) if it["fold"] == k]
+        if not va_idx:
+            continue
+        if not tr:
+            continue
+        train_y = [it["y"] for it in tr]
+        mean_y = float(np.mean(train_y))
+        if len(set(train_y)) < 2:
+            for i in va_idx:
+                scores[i] = mean_y
+            continue
+        X_tr = np.asarray([feature_fn(it) for it in tr], dtype=np.float32)
+        X_va = np.asarray([feature_fn(fold_items[i]) for i in va_idx], dtype=np.float32)
+        try:
+            import xgboost as xgb
+
+            dtr = xgb.DMatrix(X_tr, label=np.asarray(train_y, dtype=np.float32), nthread=1)
+            params = {
+                "objective": "binary:logistic",
+                "max_depth": 2,
+                "eta": 0.1,
+                "subsample": 0.9,
+                "colsample_bytree": 1.0,
+                "min_child_weight": 1,
+                "seed": int(seed),
+                "nthread": 1,
+                "verbosity": 0,
+            }
+            bst = xgb.train(params, dtr, num_boost_round=20)
+            pred = bst.predict(xgb.DMatrix(X_va, nthread=1))
+            for i, p in zip(va_idx, np.asarray(pred, dtype=np.float64).reshape(-1)):
+                scores[i] = float(p)
+        except Exception:
+            for i in va_idx:
+                scores[i] = mean_y
+    return scores
+
+
+def evaluate_negative_controls(
+    fold_items: list[dict[str, Any]], seed: int = 0
+) -> dict[str, Any]:
+    """OOF negative controls + provenance-leak gate on the same mixed SUTs."""
+    items: list[dict[str, Any]] = []
+    for raw in fold_items or []:
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("y") is None:
+            y = 1 if str(raw.get("verdict") or "").strip().upper() == "SURVIVED" else 0
+        else:
+            y = 1 if int(raw.get("y", 0)) == 1 else 0
+        row_id = str(raw.get("row_id") or "")
+        fold = int(raw.get("fold", 0))
+        op = str(raw.get("op") or "")
+        before = str(raw.get("before") if "before" in raw else raw.get("before_raw") or "")
+        after = str(raw.get("after") if "after" in raw else raw.get("after_raw") or "")
+        span = raw.get("mut_char_span")
+        if raw.get("span_len") is not None:
+            span_len = _num(raw.get("span_len"))
+        elif isinstance(span, list | tuple) and len(span) == 2:
+            span_len = _finite(abs(int(span[1]) - int(span[0])))
+        else:
+            span_len = 0.0
+        rec_feats = raw.get("record_feats")
+        if not isinstance(rec_feats, dict):
+            rec_feats = record_level_features(raw.get("taint_signals"))
+        rec_vec = [_finite(rec_feats.get(n, 0.0)) for n in RECORD_TAINT_FEATURE_NAMES]
+        site = raw.get("site")
+        if not isinstance(site, dict):
+            site = {
+                "row_id": row_id,
+                "verdict": "SURVIVED" if y == 1 else "KILLED",
+                "op": op,
+                "mut_char_span": span,
+                "scrub_tag": raw.get("scrub_tag"),
+                "language": raw.get("language"),
+            }
+        items.append(
+            {
+                "_idx": len(items),
+                "row_id": row_id,
+                "fold": fold,
+                "y": y,
+                "op": op,
+                "before": before,
+                "span_len": span_len,
+                "before_token_count": float(len(_tokens(before))),
+                "after_token_count": float(len(_tokens(after))),
+                "record_vec": rec_vec,
+                "site": site,
+            }
+        )
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        grouped.setdefault(it["row_id"], []).append(it)
+    mixed_groups = [
+        (rid, grp)
+        for rid, grp in grouped.items()
+        if 0 in {it["y"] for it in grp} and 1 in {it["y"] for it in grp}
+    ]
+
+    def _aggregate(scores: list[float]) -> dict[str, float]:
+        per_row = []
+        for _rid, grp in mixed_groups:
+            labels = [it["y"] for it in grp]
+            s = [float(scores[it["_idx"]]) for it in grp]
+            per_row.append(ranking_metrics(labels, s))
+        return aggregate_metrics(per_row)
+
+    def _random_expectation(n: int, k: int) -> dict[str, float]:
+        total = math.comb(n, k)
+        hit1 = k / n
+        if n <= 3:
+            hit3 = 1.0
+        else:
+            hit3 = 1.0 - (math.comb(n - k, 3) / math.comb(n, 3) if n - k >= 3 else 0.0)
+        mrr = 0.0
+        probes = 0.0
+        for r in range(1, n + 1):
+            if n - r < k - 1:
+                break
+            p = math.comb(n - r, k - 1) / total
+            mrr += p / r
+            probes += p * r
+        return {
+            "hit@1": hit1,
+            "hit@3": hit3,
+            "mrr": mrr,
+            "probes_to_first_survivor": probes,
+        }
+
+    if mixed_groups:
+        per_row_random = [
+            _random_expectation(len(grp), sum(it["y"] for it in grp))
+            for _rid, grp in mixed_groups
+        ]
+        random_metrics = {
+            k: float(np.mean([row[k] for row in per_row_random]))
+            for k in ("hit@1", "hit@3", "mrr", "probes_to_first_survivor")
+        }
+    else:
+        random_metrics = aggregate_metrics([])
+
+    xmt_scores = [-float(xmt_priority(it["op"])) for it in items]
+
+    op_scores = [0.0] * len(items)
+    be_scores = [0.0] * len(items)
+    for k in sorted({it["fold"] for it in items}):
+        tr = [it for it in items if it["fold"] != k]
+        global_mean = float(np.mean([it["y"] for it in tr])) if tr else 0.0
+        op_sum: dict[str, float] = {}
+        op_cnt: dict[str, int] = {}
+        buckets: dict[bool, list[float]] = {True: [0.0, 0], False: [0.0, 0]}
+        for it in tr:
+            op_sum[it["op"]] = op_sum.get(it["op"], 0.0) + it["y"]
+            op_cnt[it["op"]] = op_cnt.get(it["op"], 0) + 1
+            key = not it["before"].strip()
+            buckets[key][0] += it["y"]
+            buckets[key][1] += 1
+        for it in items:
+            if it["fold"] != k:
+                continue
+            op_scores[it["_idx"]] = (op_sum.get(it["op"], 0.0) + global_mean) / (
+                op_cnt.get(it["op"], 0) + 1.0
+            )
+            key = not it["before"].strip()
+            s, c = buckets[key]
+            be_scores[it["_idx"]] = (s + global_mean) / (c + 1.0)
+
+    span_scores = _shallow_gbdt_oof_scores(
+        items,
+        lambda it: [it["span_len"], it["before_token_count"], it["after_token_count"]],
+        seed,
+    )
+    record_scores = _shallow_gbdt_oof_scores(
+        items, lambda it: list(it["record_vec"]), seed
+    )
+
+    results: dict[str, Any] = {
+        "random": random_metrics,
+        "xmt_heuristic": _aggregate(xmt_scores),
+        "op_freq_only": _aggregate(op_scores),
+        "span_len_only": _aggregate(span_scores),
+        "before_empty_only": _aggregate(be_scores),
+        "record_only": _aggregate(record_scores),
+    }
+
+    parity = audit_provenance_parity([it["site"] for it in items])
+    failures: list[str] = []
+    op_j = float(parity.get("op_jaccard", 0.0))
+    if op_j < 0.70:
+        failures.append(f"op_jaccard={op_j:.4f} < 0.70")
+    ratio = float(parity.get("span_len_ratio", 0.0))
+    if not (0.7 <= ratio <= 1.4):
+        failures.append(f"span_len_ratio={ratio:.4f} outside [0.7, 1.4]")
+    be_mrr = float(results["before_empty_only"]["mrr"])
+    rand_mrr = float(results["random"]["mrr"])
+    if be_mrr > rand_mrr + 0.02:
+        failures.append(
+            f"before_empty_only_mrr={be_mrr:.4f} > random_mrr={rand_mrr:.4f} + 0.02"
+        )
+    gate: dict[str, Any] = {
+        "passed": not failures,
+        "failures": failures,
+        "parity": parity,
+        "random_mrr": rand_mrr,
+        "before_empty_only_mrr": be_mrr,
+    }
+    if failures:
+        gate["warning"] = "PROVENANCE LEAK WARNING: " + "; ".join(failures)
+    results["provenance_gate"] = gate
+    results["n_mixed_suts"] = len(mixed_groups)
+    results["n_sites"] = len(items)
+    return results
+
+
+def _auroc(labels: list[int], probs: list[float]) -> float:
+    n_pos = sum(1 for y in labels if y == 1)
+    n_neg = len(labels) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    order = sorted(range(len(probs)), key=lambda i: probs[i])
+    ranks = [0.0] * len(probs)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and probs[order[j + 1]] == probs[order[i]]:
+            j += 1
+        avg_rank = (i + 1 + j + 1) / 2.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg_rank
+        i = j + 1
+    rank_sum_pos = sum(r for r, y in zip(ranks, labels) if y == 1)
+    return float((rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
+def _normalize_calibration_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            y = 1 if int(r.get("y", 0)) == 1 else 0
+        except (TypeError, ValueError):
+            continue
+        p = r.get("prob") if r.get("prob") is not None else r.get("pred")
+        items.append({"row_id": str(r.get("row_id") or ""), "y": y, "prob": _finite(p)})
+    return items
+
+
+def all_regime_calibration(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    items = _normalize_calibration_rows(rows)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        grouped.setdefault(it["row_id"], []).append(it)
+    n_mixed = n_all_kill = n_all_survive = 0
+    for grp in grouped.values():
+        labels = {it["y"] for it in grp}
+        if 0 in labels and 1 in labels:
+            n_mixed += 1
+        elif 1 in labels:
+            n_all_survive += 1
+        else:
+            n_all_kill += 1
+    labels_all = [it["y"] for it in items]
+    probs_all = [it["prob"] for it in items]
+    brier = (
+        float(np.mean([(p - y) ** 2 for p, y in zip(probs_all, labels_all)]))
+        if items
+        else 0.0
+    )
+    return {
+        "n_sites": len(items),
+        "n_rows": len(grouped),
+        "n_mixed": n_mixed,
+        "n_all_kill": n_all_kill,
+        "n_all_survive": n_all_survive,
+        "auroc": _auroc(labels_all, probs_all),
+        "brier": brier,
+        "mean_pred": float(np.mean(probs_all)) if items else 0.0,
+        "mean_y": float(np.mean(labels_all)) if items else 0.0,
+    }
+
+
+def cross_regime_calibration(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    items = _normalize_calibration_rows(rows)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        grouped.setdefault(it["row_id"], []).append(it)
+    regime_of: dict[str, str] = {}
+    for rid, grp in grouped.items():
+        labels = {it["y"] for it in grp}
+        if 0 in labels and 1 in labels:
+            regime_of[rid] = "mixed"
+        elif 1 in labels:
+            regime_of[rid] = "all_survive"
+        else:
+            regime_of[rid] = "all_kill"
+    return {
+        regime: all_regime_calibration([it for it in items if regime_of[it["row_id"]] == regime])
+        for regime in ("mixed", "all_kill", "all_survive")
+    }
+
+
+def _first_kill_rank(order: list[int], test_ids: list[str], killer_ids: set[str]) -> int:
+    for rank, idx in enumerate(order, start=1):
+        if test_ids[idx] in killer_ids:
+            return rank
+    return len(test_ids) + 1
+
+
+def evaluate_sibling_test_ordering(
+    bundle: dict[str, Any],
+    site_records_by_mutant: dict[str, Any],
+    test_records: dict[str, Any],
+    affinity_fn: Any = None,
+) -> dict[str, Any]:
+    """Compare site_gbdt_native vs SAPIENT affinity sibling-test kill ordering."""
+    if not callable(affinity_fn):
+        def affinity_fn(test_rec: dict[str, Any], site: dict[str, Any]) -> float:
+            return 0.0
+
+    killer_keys = ("assert_kill_test_ids", "kill_test_ids", "assert_killed_by", "killed_by")
+    per_mutant: list[dict[str, Any]] = []
+    gbdt_probes: list[float] = []
+    aff_probes: list[float] = []
+    gbdt_mrr: list[float] = []
+    aff_mrr: list[float] = []
+    tests = test_records or {}
+
+    def _is_kill(sub: dict[str, Any]) -> bool:
+        if sub.get("y") is not None:
+            try:
+                return int(sub.get("y")) == 0
+            except (TypeError, ValueError):
+                return False
+        return str(sub.get("verdict") or "").strip().upper() == "KILLED"
+
+    for mutant_id, entry in (site_records_by_mutant or {}).items():
+        killer_ids: set[str] = set()
+        site: Any = None
+        sibling_ids: Any = None
+        if isinstance(entry, dict):
+            for key in killer_keys:
+                raw = entry.get(key)
+                if isinstance(raw, list | tuple | set):
+                    killer_ids |= {str(x) for x in raw}
+            site = entry.get("site") if isinstance(entry.get("site"), dict) else entry
+            sibling_ids = entry.get("sibling_test_ids")
+            if not killer_ids and tests and all(
+                isinstance(v, dict) and k in tests for k, v in entry.items()
+            ) and entry:
+                sibling_ids = list(entry.keys())
+                for tid, sub in entry.items():
+                    if _is_kill(sub):
+                        killer_ids.add(str(tid))
+                site = next(iter(entry.values()))
+        elif isinstance(entry, list | tuple):
+            site = next((e for e in entry if isinstance(e, dict)), None)
+            for sub in entry:
+                if isinstance(sub, dict) and _is_kill(sub):
+                    tid = sub.get("test_id") or sub.get("row_id") or sub.get("id")
+                    if tid is not None:
+                        killer_ids.add(str(tid))
+        if not isinstance(site, dict):
+            continue
+        if isinstance(sibling_ids, list | tuple) and sibling_ids:
+            test_ids = [str(t) for t in sibling_ids if str(t) in tests]
+        else:
+            test_ids = [str(t) for t in tests]
+        test_ids = [t for t in test_ids if t in tests]
+        killer_ids &= set(test_ids)
+        if not test_ids or not killer_ids:
+            continue
+        gbdt_scores: list[float] = []
+        aff_scores: list[float] = []
+        for tid in test_ids:
+            trec = tests[tid]
+            try:
+                surv = float(rank_candidate_sites_gbdt(bundle, trec, [site])[0])
+            except Exception:
+                surv = 0.5
+            gbdt_scores.append(surv)
+            try:
+                aff = float(affinity_fn(trec, site))
+            except Exception:
+                aff = 0.0
+            aff_scores.append(aff if math.isfinite(aff) else 0.0)
+        gbdt_order = sorted(range(len(test_ids)), key=lambda i: (gbdt_scores[i], i))
+        aff_order = sorted(range(len(test_ids)), key=lambda i: (-aff_scores[i], i))
+        g_probe = _first_kill_rank(gbdt_order, test_ids, killer_ids)
+        a_probe = _first_kill_rank(aff_order, test_ids, killer_ids)
+        g_mrr = 1.0 / g_probe if g_probe <= len(test_ids) else 0.0
+        a_mrr = 1.0 / a_probe if a_probe <= len(test_ids) else 0.0
+        gbdt_probes.append(float(g_probe))
+        aff_probes.append(float(a_probe))
+        gbdt_mrr.append(g_mrr)
+        aff_mrr.append(a_mrr)
+        per_mutant.append(
+            {
+                "mutant_id": str(mutant_id),
+                "n_tests": len(test_ids),
+                "site_gbdt_native": {
+                    "probes_to_first_assert_kill": float(g_probe),
+                    "mrr": g_mrr,
+                },
+                "sapient_affinity": {
+                    "probes_to_first_assert_kill": float(a_probe),
+                    "mrr": a_mrr,
+                },
+            }
+        )
+
+    def _mean(xs: list[float]) -> float:
+        return float(np.mean(xs)) if xs else 0.0
+
+    return {
+        "n_mutants": len(per_mutant),
+        "site_gbdt_native": {
+            "probes_to_first_assert_kill": _mean(gbdt_probes),
+            "mrr": _mean(gbdt_mrr),
+        },
+        "sapient_affinity": {
+            "probes_to_first_assert_kill": _mean(aff_probes),
+            "mrr": _mean(aff_mrr),
+        },
+        "affinity_baseline": {
+            "probes_to_first_assert_kill": _mean(aff_probes),
+            "mrr": _mean(aff_mrr),
+        },
+        "per_mutant": per_mutant,
+    }
+
+
 def _load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with open(path, encoding="utf-8") as fh:
@@ -955,6 +1741,7 @@ def _train_candidate(
                         "logit": float(margin),
                         "prob": float(1.0 / (1.0 + math.exp(-max(min(margin, 50.0), -50.0)))),
                         "mixed_row": bool(mixed),
+                        "scrub_tag": r.get("scrub_tag"),
                     }
                 )
         folds[str(k)] = {
@@ -1014,6 +1801,9 @@ def train(args: argparse.Namespace) -> int:
     )
 
     exclude_oos = not args.include_oos
+    keep_real_e1 = bool(getattr(args, "keep_real_e1", False)) or (
+        (not args.include_oos) and _is_real_e1_pool(site_rows)
+    )
     before_stats = {"log": 0, "char_span": 0, "rel_line": 0, "empty": 0}
     dataset: list[dict[str, Any]] = []
     for site in site_rows:
@@ -1021,10 +1811,11 @@ def train(args: argparse.Namespace) -> int:
         if verdict not in ("SURVIVED", "KILLED"):
             continue
         tag = str(site.get("scrub_tag") or "").strip().upper()
-        if tag == "EQUIVALENT_OR_BENIGN":
-            continue
-        if exclude_oos and tag == "OUT_OF_SCOPE_FOCUSED_TEST":
-            continue
+        if not keep_real_e1:
+            if tag == "EQUIVALENT_OR_BENIGN":
+                continue
+            if exclude_oos and tag == "OUT_OF_SCOPE_FOCUSED_TEST":
+                continue
         row_id = str(site.get("row_id") or "")
         pool_row = by_id.get(row_id)
         if pool_row is None:
@@ -1048,6 +1839,19 @@ def train(args: argparse.Namespace) -> int:
                 "mut_rel_line": site.get("mut_rel_line"),
                 "x": x,
                 "before_source": source,
+                "scrub_tag": str(site.get("scrub_tag") or ""),
+                "provenance": str(site.get("provenance") or ""),
+                "before_raw": str(site.get("before") or ""),
+                "after_raw": str(site.get("after") or ""),
+                "record_feats": record_level_features(rec.get("taint_signals")),
+                "site_stub": {
+                    "row_id": row_id,
+                    "verdict": verdict,
+                    "op": str(site.get("op") or ""),
+                    "mut_char_span": site.get("mut_char_span"),
+                    "scrub_tag": str(site.get("scrub_tag") or ""),
+                    "language": language,
+                },
             }
         )
     assert dataset, "no site rows available for training"
@@ -1114,10 +1918,41 @@ def train(args: argparse.Namespace) -> int:
         "by_language": summary["by_language"],
         "before_recovery_stats": before_stats,
         "exclude_oos": bool(exclude_oos),
+        "keep_real_e1": bool(keep_real_e1),
         "latency_ms_per_site": latency_ms_per_site,
         "folds": chosen["folds"],
         "candidates": candidates_metrics,
+        "all_regime_calibration": all_regime_calibration(chosen["oof"]),
     }
+    if keep_real_e1:
+        metrics["regime_metrics"] = compute_regime_metrics(chosen["oof"])
+    if getattr(args, "eval_all_regimes", False):
+        metrics["cross_regime"] = cross_regime_calibration(chosen["oof"])
+    gate_passed = True
+    if getattr(args, "controls", True):
+        fold_items = [
+            {
+                "row_id": r["row_id"],
+                "fold": int(r["fold"]),
+                "y": int(r["y"]),
+                "op": r.get("op") or "",
+                "before": r.get("before_raw", ""),
+                "after": r.get("after_raw", ""),
+                "mut_char_span": r.get("mut_char_span"),
+                "record_feats": r.get("record_feats") or {},
+                "scrub_tag": r.get("scrub_tag"),
+                "language": r.get("language"),
+                "site": r.get("site_stub"),
+            }
+            for r in dataset
+        ]
+        controls = evaluate_negative_controls(fold_items, seed=args.seed)
+        gate = controls.pop("provenance_gate", {})
+        gate_passed = bool(gate.get("passed", False))
+        metrics["negative_controls"] = controls
+        metrics["provenance_gate"] = gate
+        if gate.get("warning"):
+            print(gate["warning"], file=sys.stderr, flush=True)
     (out_dir / "site_gbdt_metrics.json").write_text(
         json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
     )
@@ -1133,6 +1968,9 @@ def train(args: argparse.Namespace) -> int:
         f"mrr={summary['model']['mrr']:.4f}",
         flush=True,
     )
+    if getattr(args, "enforce_parity_gate", False) and not gate_passed:
+        print("ERROR: provenance parity gate failed", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 
@@ -1146,6 +1984,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--objective", choices=("binary", "rank_pairwise", "both"), default="both"
     )
     ap.add_argument("--include-oos", action="store_true")
+    ap.add_argument("--keep-real-e1", action="store_true")
+    ap.add_argument("--controls", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--enforce-parity-gate", action="store_true")
+    ap.add_argument("--eval-all-regimes", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--canary-frac", type=float, default=0.2)
     ap.add_argument("--n-estimators", type=int, default=250)
