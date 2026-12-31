@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import calibrate  # noqa: E402
+import contrastive_loss  # noqa: E402
 import hillclimb  # noqa: E402
 import v2_features  # noqa: E402
 from backbones.nomic_bert_fast import (  # noqa: E402
@@ -138,8 +139,7 @@ def margin_of(model, enc):
 
 
 def fusion_matrix(rows, z_margin, feature_set="v2_43"):
-    vec_fn = v2_features.clean_vector if feature_set == "v21_clean" else v2_features.vector
-    base = np.array([vec_fn(r["record"]) for r in rows], dtype=np.float32)
+    base = np.array([v2_features.vector_for(r["record"], feature_set) for r in rows], dtype=np.float32)
     return np.hstack([np.asarray(z_margin, np.float32)[:, None], base])
 
 
@@ -183,8 +183,32 @@ def fusion_oof(rows, z_margin, y, fold, params=None, feature_set="v2_43", row_we
     return p
 
 
+def load_contrastive_twins(path):
+    low = str(path).lower()
+    if "holdout" in low or "canary" in low:
+        raise SystemExit(f"refusing forbidden contrastive twins path: {path}")
+    twins = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            r = json.loads(line)
+            rec = r.get("record") or r
+            twins.append({
+                "id": str(r.get("id")),
+                "parent_id": str(r.get("parent_id")),
+                "repo_id": str(r.get("repo_id") or rec.get("repo_id") or ""),
+                "record": rec,
+                "y": int(r.get("y", 1)),
+                "assert_kill_rate": r.get("assert_kill_rate", 0.0),
+            })
+    return twins
+
+
 def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, seed=0, log_every=1,
-                row_weights=None, encoded=None):
+                row_weights=None, encoded=None, freeze_bottom_layers=0, fold_twins=None,
+                twin_encoded=None, margin_weight=0.2, pairs_per_batch=1):
     torch.manual_seed(seed)
     if head_only:
         for p in model.parameters():
@@ -198,18 +222,69 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
     else:
         for p in model.parameters():
             p.requires_grad_(True)
+        if freeze_bottom_layers > 0:
+            stats = contrastive_loss.freeze_bottom_layers(model.backbone, num_frozen_layers=freeze_bottom_layers)
+            print(f"  frozen bottom {stats['frozen_layers']}/{stats['total_layers']} layers "
+                  f"(frozen={stats['frozen_params']:,} trainable={stats['trainable_params']:,})", flush=True)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=lr)
     model.train()
     if encoded is None:
         encoded = _encode_items(tok, [r["record"] for r in rows])
-    lengths = [len(it["input_ids"]) for it in encoded]
-    sampler = LengthBucketBatchSampler(lengths, batch, seed=seed, shuffle=True, drop_last=False)
     pad_mult = _pad_multiple(device)
     pad_id = tok.pad_token_id or 0
     losses = []
     step = 0
     epoch = 0
+
+    if fold_twins:
+        enc_by_id = {str(r["id"]): e for r, e in zip(rows, encoded)}
+        if twin_encoded is None:
+            twin_encoded = _encode_items(tok, [t["record"] for t in fold_twins])
+        for t, te in zip(fold_twins, twin_encoded):
+            enc_by_id[str(t["id"])] = te
+        w_by_id = {str(r["id"]): float(row_weights[i]) for i, r in enumerate(rows)} if row_weights is not None else {}
+        sampler = contrastive_loss.ContrastivePairSampler(
+            rows, fold_twins, batch_size=batch, seed=seed, pairs_per_batch=pairs_per_batch,
+        )
+        while step < steps:
+            sampler.set_epoch(epoch)
+            for bdict in sampler:
+                if step >= steps:
+                    break
+                batch_rows = bdict["rows"]
+                enc = collate_encoded_batch([enc_by_id[str(r["id"])] for r in batch_rows],
+                                            pad_token_id=pad_id, pad_to_multiple=pad_mult, max_len=MAX_LEN)
+                enc = _move(enc, device)
+                y = torch.tensor([r["y"] for r in batch_rows], dtype=torch.float32, device=device)
+                kr = [r.get("assert_kill_rate", float("nan")) for r in batch_rows]
+                kill = torch.tensor([float("nan") if k is None else float(k) for k in kr],
+                                    dtype=torch.float32, device=device)
+                opt.zero_grad()
+                bw = None
+                if row_weights is not None:
+                    bw = torch.tensor([w_by_id.get(str(r["id"]), 1.0) for r in batch_rows],
+                                      dtype=torch.float32, device=device)
+                logits = model(**enc)
+                loss = dual_loss(logits, y, kill, sample_weight=bw)
+                pairs = bdict["pair_positions"]
+                if pairs and margin_weight > 0.0:
+                    sp = torch.tensor([p[0] for p in pairs], dtype=torch.long, device=device)
+                    wp = torch.tensor([p[1] for p in pairs], dtype=torch.long, device=device)
+                    loss = loss + float(margin_weight) * contrastive_loss.pairwise_margin_loss(
+                        logits[wp], logits[sp], margin=1.0,
+                    )
+                loss.backward()
+                opt.step()
+                losses.append(float(loss.detach()))
+                step += 1
+                if log_every and ((step - 1) % log_every == 0 or step == steps):
+                    print(f"  step {step}/{steps} loss {loss:.4f}", flush=True)
+            epoch += 1
+        return losses
+
+    lengths = [len(it["input_ids"]) for it in encoded]
+    sampler = LengthBucketBatchSampler(lengths, batch, seed=seed, shuffle=True, drop_last=False)
     while step < steps:
         sampler.set_epoch(epoch)
         for idx in sampler:
@@ -456,14 +531,30 @@ def run_training(args):
     t0 = time.time()
     encoded_all = _encode_items(tok, records_all)
     print(f"pre-tokenized {len(encoded_all)} rows in {time.time() - t0:.1f}s", flush=True)
+    all_twins = []
+    twin_enc_by_id = {}
+    if args.contrastive_twins:
+        all_twins = load_contrastive_twins(args.contrastive_twins)
+        t0 = time.time()
+        enc_tw = _encode_items(tok, [t["record"] for t in all_twins])
+        twin_enc_by_id = {str(t["id"]): e for t, e in zip(all_twins, enc_tw)}
+        print(f"pre-tokenized {len(all_twins)} contrastive twins in {time.time() - t0:.1f}s", flush=True)
     z_margins = np.zeros((5, len(rows)), np.float32)
     fold_models, fold_seconds = [], []
     per_fold_train = max(1, int(math.ceil(len(climb_rows) * 4 / 5)))
     steps_full = args.steps or (args.epochs * max(1, math.ceil(per_fold_train / args.batch)))
     for k in range(5):
         train_idx = np.where(fold_climb != k)[0]
+        val_idx = np.where(fold_climb == k)[0]
         train_rows = [climb_rows[i] for i in train_idx]
         encoded_train = [encoded_all[climb_idx[j]] for j in train_idx]
+        fold_twins = None
+        fold_twin_enc = None
+        if all_twins:
+            val_repos = {climb_rows[i]["repo_id"] for i in val_idx} | canary_repos
+            fold_twins = contrastive_loss.select_train_twins_for_fold(train_rows, all_twins, val_repos)
+            fold_twin_enc = [twin_enc_by_id[str(t["id"])] for t in fold_twins]
+            print(f"fold {k}: selected {len(fold_twins)} leak-free contrastive twins", flush=True)
         model = copy.deepcopy(base)
         t0 = time.time()
         if args.head_steps:
@@ -473,7 +564,10 @@ def run_training(args):
         tr_weights = row_weights[train_idx] if row_weights is not None else None
         losses = train_steps(model, tok, train_rows, device, steps=steps_full, batch=args.batch,
                              lr=args.lr, seed=args.seed + k, log_every=max(1, steps_full // 4),
-                             row_weights=tr_weights, encoded=encoded_train)
+                             row_weights=tr_weights, encoded=encoded_train,
+                             freeze_bottom_layers=args.freeze_bottom_layers,
+                             fold_twins=fold_twins, twin_encoded=fold_twin_enc,
+                             margin_weight=args.margin_weight, pairs_per_batch=args.pairs_per_batch)
         score_idx = np.unique(np.concatenate([climb_idx[fold_climb == k], canary_idx]))
         score_recs = [records_all[i] for i in score_idx]
         score_enc = [encoded_all[i] for i in score_idx]
@@ -594,7 +688,11 @@ def run_training(args):
             "gates": gate_result, "pool_ids": [r["id"] for r in rows],
             "feature_set": args.feature_set,
             "pair_order": "assertion_first", "test_cap": 768,
-            "features": list(v2_features.CLEAN_FEATURE_NAMES if args.feature_set == "v21_clean" else v2_features.FEATURE_NAMES),
+            "features": v2_features.feature_names_for(args.feature_set),
+            "freeze_bottom_layers": int(args.freeze_bottom_layers),
+            "contrastive_twins": str(args.contrastive_twins) if args.contrastive_twins else None,
+            "margin_weight": float(args.margin_weight) if args.contrastive_twins else 0.0,
+            "pairs_per_batch": int(args.pairs_per_batch) if args.contrastive_twins else 0,
             "repo_balanced_weight": bool(args.repo_balanced_weight),
             "downweight_vb_ret": bool(args.downweight_vb_ret),
             "training_weight_sum": float(row_weights.sum()) if row_weights is not None else float(len(climb_rows)),
@@ -668,7 +766,11 @@ def main():
     ap.add_argument("--canary-frac", type=float, default=0.2)
     ap.add_argument("--calibration", choices=("platt", "isotonic"), default="platt")
     ap.add_argument("--fusion-device", default="cpu")
-    ap.add_argument("--feature-set", choices=("v2_43", "v21_clean"), default="v2_43")
+    ap.add_argument("--feature-set", choices=("v2_43", "v21_clean", "v22_clean"), default="v2_43")
+    ap.add_argument("--freeze-bottom-layers", type=int, default=0)
+    ap.add_argument("--contrastive-twins", default=None)
+    ap.add_argument("--margin-weight", type=float, default=0.2)
+    ap.add_argument("--pairs-per-batch", type=int, default=1)
     ap.add_argument("--repo-balanced-weight", action="store_true")
     ap.add_argument("--downweight-vb-ret", action="store_true")
     ap.add_argument("--latency-n", type=int, default=8)

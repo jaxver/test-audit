@@ -106,3 +106,51 @@ def clean_vector(rec, names=None):
     names = list(names or CLEAN_FEATURE_NAMES)
     d = clean_feature_dict(rec)
     return np.array([float(d[n]) for n in names], dtype=np.float32)
+
+
+V22_EXTRA = [
+    "v22_wildcard_mock_verify",
+    "v22_stateful_observer_assert",
+    "v22_guarded_or_unawaited_assert",
+    "v22_delegated_helper_assert",
+    "v22_read_mock_verify",
+    "v22_reflection_metadata_only",
+    "v22_constructor_getter_tautology",
+]
+V22_CLEAN_FEATURE_NAMES = list(CLEAN_FEATURE_NAMES) + V22_EXTRA
+
+
+def v22_clean_feature_dict(rec):
+    out = clean_feature_dict(rec)
+    taint = rec.get("taint_signals") or {}
+    num = lambda k: float(taint.get(k, 0) or 0)
+    out["v22_wildcard_mock_verify"] = math.log1p(num("wildcard_mock_verify_count"))
+    out["v22_stateful_observer_assert"] = math.log1p(num("sut_stateful_observer_assert_count"))
+    out["v22_guarded_or_unawaited_assert"] = math.log1p(num("guarded_or_unawaited_assert_count"))
+    out["v22_delegated_helper_assert"] = math.log1p(num("delegated_helper_assert_count"))
+    out["v22_read_mock_verify"] = math.log1p(num("read_mock_verify_count"))
+    out["v22_reflection_metadata_only"] = float(bool(taint.get("reflection_metadata_only")))
+    out["v22_constructor_getter_tautology"] = float(bool(taint.get("constructor_getter_tautology")))
+    return out
+
+
+def v22_clean_vector(rec, names=None):
+    names = list(names or V22_CLEAN_FEATURE_NAMES)
+    d = v22_clean_feature_dict(rec)
+    return np.array([float(d[n]) for n in names], dtype=np.float32)
+
+
+def feature_names_for(feature_set):
+    if feature_set == "v22_clean":
+        return list(V22_CLEAN_FEATURE_NAMES)
+    if feature_set == "v21_clean":
+        return list(CLEAN_FEATURE_NAMES)
+    return list(FEATURE_NAMES)
+
+
+def vector_for(rec, feature_set):
+    if feature_set == "v22_clean":
+        return v22_clean_vector(rec)
+    if feature_set == "v21_clean":
+        return clean_vector(rec)
+    return vector(rec)

@@ -88,8 +88,8 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     climb_rows = [rows[i] for i in ci]
     y = np.array([r["y"] for r in climb_rows], int)
     fold = hillclimb.assign_folds(climb_rows, seed=seed)
-    vec_fn = vf.clean_vector if feature_set == "v21_clean" else vf.vector
-    feature_names = list(vf.CLEAN_FEATURE_NAMES if feature_set == "v21_clean" else vf.FEATURE_NAMES)
+    vec_fn = lambda rec: vf.vector_for(rec, feature_set)
+    feature_names = vf.feature_names_for(feature_set)
     X43 = np.array([vec_fn(r["record"]) for r in rows], np.float32)
     if include_logit_p4:
         inc = json.load(open(incumbent_score_path))
@@ -260,17 +260,19 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pool", required=True)
-    ap.add_argument("--incumbent-score", required=True)
+    ap.add_argument("--incumbent-score", default=None)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--canary-frac", type=float, default=0.2)
     ap.add_argument("--lang-balance-weight", action="store_true")
     ap.add_argument("--repo-balanced-weight", action="store_true")
     ap.add_argument("--downweight-vb-ret", action="store_true")
-    ap.add_argument("--feature-set", choices=("v2_43", "v21_clean"), default="v2_43")
+    ap.add_argument("--feature-set", choices=("v2_43", "v21_clean", "v22_clean"), default="v2_43")
     ap.add_argument("--include-logit-p4", action="store_true")
     args = ap.parse_args()
     if "holdout" in args.pool.lower():
         raise SystemExit("refusing holdout pool")
+    if args.include_logit_p4 and not args.incumbent_score:
+        raise SystemExit("--incumbent-score required when --include-logit-p4 is set")
     train_direct_xgb(args.pool, args.incumbent_score, args.out_dir, ML / "final_4m", ML / "calibration.json",
                      canary_frac=args.canary_frac, lang_balance_weight=args.lang_balance_weight,
                      include_logit_p4=args.include_logit_p4, feature_set=args.feature_set,
