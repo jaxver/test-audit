@@ -338,13 +338,36 @@ class FaultMatrixTests(unittest.TestCase):
         for key in ("checked_sites", "unchecked_outcomes", "marginal_unique_assert_kills", "redundant_tests"):
             self.assertEqual(ev2[key], evfull[key], key)
         self.assertEqual(ev2["redundant_tests"], ["T1", "T4", "T5"])
-        self.assertIn(["T4", "T5"], ev2["symmetric_duplicate_clusters"])
+        self.assertIsNone(ev2["symmetric_duplicate_clusters"])
+        self.assertIn(["T4", "T5"], evfull["symmetric_duplicate_clusters"])
         self.assertIn("T1", ev2["strictly_subsumed_tests"])
         self.assertEqual(ev2["marginal_unique_assert_kills"]["T3"], 1)
         self.assertGreaterEqual(stats2["probes_saved"], 3)
         self.assertEqual(stats2["unprobed_probes"], 3)
         self.assertEqual(matrix2.outcome("T5", "s_hot"), sv.OUTCOME_UNPROBED)
         self.assertEqual(stats_full["probes_saved"], 0)
+
+    def test_partial_strict_subsumption_excludes_nonreaching_and_uncovered_unprobed(self):
+        sites = [
+            sv.MutantSite("s1", "src/m.py", 1, "op"),
+            sv.MutantSite("s2", "src/m.py", 2, "op"),
+        ]
+        matrix = sv.FaultMatrix(
+            sites,
+            outcomes={
+                "T_a_sub": {"s1": "ASSERT_KILL", "s2": "NOT_REACHED"},
+                "T_aa_other1": {"s1": "NOT_REACHED", "s2": "ASSERT_KILL"},
+                "T_ab_other2": {"s1": "NOT_REACHED", "s2": "ASSERT_KILL"},
+                "T_z_partial": {"s1": "ASSERT_KILL", "s2": "UNPROBED"},
+                "T_empty": {"s1": "NOT_REACHED", "s2": "NOT_REACHED"},
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        self.assertTrue(res["redundancy_valid"])
+        self.assertFalse(res["complete"])
+        self.assertNotIn("T_empty", res["strictly_subsumed_tests"])
+        self.assertNotIn("T_z_partial", res["strictly_subsumed_tests"])
+        self.assertIsNone(res["symmetric_duplicate_clusters"])
 
     def test_fast_survivor_is_incomplete_and_on_demand_restores_guard_credit(self):
         sites = [

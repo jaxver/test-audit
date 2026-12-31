@@ -97,6 +97,68 @@ class AggregateSutMatrixTests(unittest.TestCase):
         self.assertEqual(res["groups"][0]["redundancy_status"], "verified")
         self.assertEqual(res["unchecked_outcomes"], [])
 
+    def test_fail_fast_covered_sites_are_unprobed_not_falsely_redundant(self):
+        sid1 = "src/mod.py:5:return-constant"
+        sid2 = "src/mod.py:9:return-constant"
+        items = []
+        for name in ("test_a", "test_b"):
+            item = self._item(name, [], a=1)
+            item["early_exit"] = True
+            item["covered_sites"] = [sid1, sid2]
+            item["mutant_outcomes"] = [
+                {"site_id": sid1, "file": "src/mod.py", "line": 5, "op": "return-constant", "outcome": "ASSERT_KILL"}
+            ]
+            items.append(item)
+        res = vtk.aggregate_sut_matrix(items, self._records("test_a", "test_b"), matrix_enabled=True)
+        self.assertFalse(res["redundancy_valid"])
+        self.assertFalse(res["matrix_complete"])
+        self.assertEqual(res["redundant_tests"], [])
+        self.assertEqual(res["redundancy_status"], "suppressed_incomplete")
+        self.assertEqual(res["groups"][0]["redundant_tests"], [])
+        self.assertEqual(res["groups"][0]["redundancy_status"], "suppressed_incomplete")
+        self.assertIn(sid2, res["unchecked_outcomes"])
+
+    def test_fail_fast_without_covered_sites_and_del_assert_kills_force_incomplete(self):
+        sid = "src/mod.py:5:return-constant"
+        site = {"site_id": sid, "file": "src/mod.py", "line": 5, "op": "return-constant", "outcome": "ASSERT_KILL"}
+        item_a = self._item("test_a", [], a=1)
+        item_a["early_exit"] = True
+        item_a["mutant_outcomes"] = [site]
+        item_b = self._item("test_b", [], a=1)
+        item_b["early_exit"] = True
+        item_b["mutant_outcomes"] = [site]
+        res = vtk.aggregate_sut_matrix([item_a, item_b], self._records("test_a", "test_b"), matrix_enabled=True)
+        self.assertFalse(res["redundancy_valid"])
+        self.assertFalse(res["matrix_complete"])
+        self.assertEqual(res["redundant_tests"], [])
+
+        del_a = self._item("t1", [], a=0)
+        del_a["sac_counts"]["del_assert_kills"] = 1
+        del_b = self._item("t2", [], a=0)
+        res_del = vtk.aggregate_sut_matrix([del_a, del_b], self._records("t1", "t2"), matrix_enabled=True)
+        self.assertFalse(res_del["redundancy_valid"])
+        self.assertFalse(res_del["matrix_complete"])
+        self.assertEqual(res_del["redundancy_status"], "suppressed_incomplete")
+
+    def test_stats_fallback_fields_are_read(self):
+        s2 = {"file": "src/mod.py", "line": 9, "op": "return-constant"}
+        sid1 = "src/mod.py:5:return-constant"
+        sid2 = "src/mod.py:9:return-constant"
+        item = self._item("t1", [], a=1)
+        item.pop("sac_counts")
+        item["stats"] = {
+            "A": 1, "C": 0, "del_assert_kills": 0,
+            "early_exit": True,
+            "covered_sites": [sid1, sid2],
+            "all_mutant_outcomes": [
+                {"site_id": sid1, "file": "src/mod.py", "line": 5, "op": "return-constant", "outcome": "ASSERT_KILL"}
+            ],
+        }
+        other = self._item("t2", [s2], a=0)
+        res = vtk.aggregate_sut_matrix([item, other], self._records("t1", "t2"), matrix_enabled=True)
+        self.assertFalse(res["redundancy_valid"])
+        self.assertIn(sid2, res["unchecked_outcomes"])
+
     def test_aggregate_never_fabricates_assert_kill_from_a_cnt(self):
         site = {"file": "src/mod.py", "line": 5, "op": "return-constant", "before": "return x", "after": "return 1"}
         items = [
