@@ -384,6 +384,11 @@ fn join_logical_statements(src: &str) -> Vec<LogicalStmt> {
             brace_depth += scan_brace_delta(t);
             continue;
         }
+        if buf.is_empty() && t == "{" {
+            depth = 0;
+            brace_depth = (brace_depth + scan_brace_delta(t)).max(0);
+            continue;
+        }
         if buf.is_empty() && matches!(t, "}" | "})" | "});") {
             depth = 0;
             brace_depth = (brace_depth + scan_brace_delta(t)).max(0);
@@ -2059,7 +2064,7 @@ fn parse_brace_control(t: &str) -> Option<ControlHeader> {
         trimmed
     };
     let (kind, keyword_len) = if s.starts_with("else if ") || s.starts_with("else if(") {
-        (ControlKind::If, 5usize)
+        (ControlKind::If, 7usize)
     } else if s.starts_with("if ") || s.starts_with("if(") {
         (ControlKind::If, 2)
     } else if s.starts_with("match ") || s.starts_with("match(") {
@@ -2378,8 +2383,82 @@ fn expression_segment_before(s: &str, end: usize) -> &str {
     &s[start..end]
 }
 
-fn collect_mutated_idents(code: &str) -> HashSet<String> {
+fn collect_mutable_ref_idents(language: &str, code: &str, out: &mut HashSet<String>) {
+    let bytes = code.as_bytes();
+    if language == "rust" {
+        let mut pos = 0usize;
+        while let Some(rel) = code[pos..].find("&mut") {
+            let idx = pos + rel;
+            let after = idx + 4;
+            if after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                let mut k = after;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let mut p = idx;
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                if p > 0 && bytes[p - 1] == b':' {
+                    let mut end = p - 1;
+                    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                        end -= 1;
+                    }
+                    let mut start = end;
+                    while start > 0 && is_ident_char(bytes[start - 1]) {
+                        start -= 1;
+                    }
+                    if start < end {
+                        let name = &code[start..end];
+                        if !is_self_like(name) {
+                            out.insert(name.to_string());
+                        }
+                    }
+                } else if k < bytes.len() && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                    let mut e = k + 1;
+                    while e < bytes.len() && is_ident_char(bytes[e]) {
+                        e += 1;
+                    }
+                    let name = &code[k..e];
+                    if !is_self_like(name) {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+            pos = idx + 4;
+        }
+    } else if language == "csharp" {
+        for word in ["ref", "out"] {
+            let mut pos = 0usize;
+            while let Some(rel) = code[pos..].find(word) {
+                let idx = pos + rel;
+                let before_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+                let after_idx = idx + word.len();
+                let after_ok = after_idx < bytes.len()
+                    && bytes[after_idx].is_ascii_whitespace();
+                if before_ok && after_ok {
+                    let mut e = after_idx;
+                    while e < bytes.len()
+                        && !matches!(bytes[e], b',' | b')' | b';' | b'\n' | b'{' | b'}')
+                    {
+                        e += 1;
+                    }
+                    let seg = &code[after_idx..e];
+                    if let Some(name) = last_ident_token(seg) {
+                        if !is_self_like(&name) {
+                            out.insert(name);
+                        }
+                    }
+                }
+                pos = idx + word.len();
+            }
+        }
+    }
+}
+
+fn collect_mutated_idents(language: &str, code: &str) -> HashSet<String> {
     let mut out = HashSet::new();
+    collect_mutable_ref_idents(language, code, &mut out);
     for line in code.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
@@ -2466,21 +2545,13 @@ fn collect_mutated_idents(code: &str) -> HashSet<String> {
                         lhs = lhs[colon + 1..].trim();
                     }
                 }
-                let lhs_trim = lhs.trim_start();
-                let is_decl = [
-                    "let ",
-                    "let mut ",
-                    "var ",
-                    "const ",
-                    "final ",
-                    "readonly ",
-                ]
-                .iter()
-                .any(|p| lhs_trim.starts_with(p))
-                    && !lhs_trim.contains('.')
-                    && !lhs_trim.contains('[');
-                if !is_decl {
-                    if let Some(base) = first_ident_token(lhs) {
+                let lhs_trim = lhs.trim();
+                let mutation_shape = lhs_trim.contains('.')
+                    || lhs_trim.contains('[')
+                    || lhs_trim.trim_start().starts_with('*')
+                    || lhs_trim.contains("(*");
+                if mutation_shape {
+                    if let Some(base) = first_ident_token(lhs_trim) {
                         if !is_self_like(&base) {
                             out.insert(base);
                         }
@@ -2560,9 +2631,9 @@ fn parse_signature_params(language: &str, raw: &str) -> Vec<String> {
     out
 }
 
-fn extract_signature_params(language: &str, code: &str, short: &str) -> Vec<String> {
+fn extract_signature_params(language: &str, code: &str, short: &str) -> Option<Vec<String>> {
     if short.is_empty() {
-        return Vec::new();
+        return None;
     }
     let bytes = code.as_bytes();
     let mut search = 0usize;
@@ -2582,36 +2653,41 @@ fn extract_signature_params(language: &str, code: &str, short: &str) -> Vec<Stri
         }
         if before_ok && j < bytes.len() && bytes[j] == b'(' {
             if let Some(close) = matching_close(code, j, b'(', b')') {
-                return parse_signature_params(language, &code[j + 1..close]);
+                return Some(parse_signature_params(language, &code[j + 1..close]));
             }
         }
         search = idx + short.len();
     }
-    Vec::new()
+    None
 }
 
 #[derive(Default)]
 struct SutMutationInfo {
-    functions: Vec<(String, Vec<String>)>,
+    functions: Vec<(String, Option<Vec<String>>)>,
     mutated_idents: HashSet<String>,
 }
 
 impl SutMutationInfo {
     fn arg_is_mutated(&self, sut_fn: &str, idx: usize, arg_id: &str) -> bool {
-        if self.mutated_idents.is_empty() {
+        if self.mutated_idents.is_empty() || arg_id.is_empty() {
             return false;
         }
-        if !arg_id.is_empty() && self.mutated_idents.contains(arg_id) {
+        if let Some((_, params)) = self.functions.iter().find(|(name, _)| name == sut_fn) {
+            return match params {
+                Some(params) => params
+                    .get(idx)
+                    .is_some_and(|p| self.mutated_idents.contains(p)),
+                None => self.mutated_idents.contains(arg_id),
+            };
+        }
+        if self.mutated_idents.contains(arg_id) {
             return true;
         }
-        if let Some((_, params)) = self.functions.iter().find(|(name, _)| name == sut_fn) {
-            if let Some(param) = params.get(idx) {
-                return self.mutated_idents.contains(param);
-            }
-        }
-        self.functions
-            .iter()
-            .any(|(_, params)| params.get(idx).is_some_and(|p| self.mutated_idents.contains(p)))
+        self.functions.iter().any(|(_, params)| {
+            params
+                .as_ref()
+                .is_some_and(|ps| ps.get(idx).is_some_and(|p| self.mutated_idents.contains(p)))
+        })
     }
 }
 
@@ -2619,7 +2695,7 @@ fn build_sut_mutation_info(language: &str, resolved_sut: &[SutEntry]) -> SutMuta
     let mut info = SutMutationInfo::default();
     for entry in resolved_sut {
         info.mutated_idents
-            .extend(collect_mutated_idents(&entry.code));
+            .extend(collect_mutated_idents(language, &entry.code));
         let short = entry
             .symbol
             .rsplit('.')
@@ -2652,7 +2728,7 @@ fn mark_sut_call_targets(
         .into_iter()
         .enumerate()
     {
-        if info.arg_is_mutated(sut_fn, idx, &arg_id) {
+        if !arg_id.is_empty() && info.arg_is_mutated(sut_fn, idx, &arg_id) {
             *env.entry(arg_id).or_insert(0) |= TAINT_SUT_MUTATED_ARG;
         }
     }
@@ -2781,23 +2857,85 @@ fn has_relational_operator(stmt: &str) -> bool {
     let bytes = stmt.as_bytes();
     let mut in_str: u8 = 0;
     let mut prev = 0u8;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if in_str != 0 {
             if b == in_str && prev != b'\\' {
                 in_str = 0;
             }
-        } else if matches!(b, b'"' | b'\'') {
+            prev = b;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
             in_str = b;
-        } else if b == b'<' || b == b'>' {
+            prev = b;
+            i += 1;
+            continue;
+        }
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            prev = b'>';
+            i += 2;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            prev = b'>';
+            i += 2;
+            continue;
+        }
+        if b == b'<' || b == b'>' {
             let next = bytes.get(i + 1).copied().unwrap_or(0);
-            if !(b == b'>' && next == b'>')
-                && !(b == b'<' && next == b'<')
-                && !(b == b'<' && prev == b'-')
-            {
+            let next_is_ident = next != 0 && is_ident_char(next);
+            if i > 0 && is_ident_char(bytes[i - 1]) {
+                let mut start = i;
+                while start > 0 && is_ident_char(bytes[start - 1]) {
+                    start -= 1;
+                }
+                let prev_upper = bytes[start].is_ascii_uppercase();
+                if b == b'<' && next_is_ident && (prev_upper || next.is_ascii_uppercase()) {
+                    let mut depth = 1usize;
+                    let mut j = i + 1;
+                    let mut valid = true;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'<' => depth += 1,
+                            b'>' => depth -= 1,
+                            b'&' if bytes.get(j + 1) == Some(&b'&') => {
+                                valid = false;
+                                break;
+                            }
+                            b'|' if bytes.get(j + 1) == Some(&b'|') => {
+                                valid = false;
+                                break;
+                            }
+                            b'=' if bytes.get(j + 1) == Some(&b'=') => {
+                                valid = false;
+                                break;
+                            }
+                            b'\n' | b';' | b'{' | b'}' => {
+                                valid = false;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if valid && depth == 0 {
+                        i = j;
+                        prev = b'>';
+                        continue;
+                    }
+                }
+            }
+            let double = (b == b'>' && next == b'>') || (b == b'<' && next == b'<');
+            let arrow_tail = b == b'<' && prev == b'-';
+            if !double && !arrow_tail {
                 return true;
             }
         }
         prev = b;
+        i += 1;
     }
     false
 }
@@ -2806,22 +2944,14 @@ fn classify_assertion_tier(stmt: &str) -> AssertionTier {
     let lower = stmt.to_ascii_lowercase();
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
     let presence = lower.contains("is not none")
-        || lower.contains("is none")
         || lower.contains(".tobedefined(")
         || lower.contains(".tobetruthy(")
         || lower.contains(".tobefalsy(")
-        || lower.contains(".tobenull(")
         || lower.contains(".tobeundefined(")
-        || lower.contains(".not.tobenull(")
         || lower.contains(".not.tobeundefined(")
         || lower.contains("assert.notnull(")
-        || lower.contains("assert.null(")
-        || lower.contains("assert.isnull(")
         || lower.contains("assert.isnotnull(")
-        || lower.contains(".notbenull(")
-        || lower.contains(".benull(")
         || lower.contains(".is_some()")
-        || lower.contains(".is_none()")
         || lower.contains(".is_ok()")
         || lower.contains(".is_err()")
         || (compact.contains("len(")
@@ -2829,14 +2959,35 @@ fn classify_assertion_tier(stmt: &str) -> AssertionTier {
     if presence {
         return AssertionTier::Presence;
     }
+    let tobe_exact = {
+        let needle = ".tobe(";
+        let mut found = false;
+        let mut search = 0usize;
+        while let Some(rel) = lower[search..].find(needle) {
+            let idx = search + rel;
+            if !lower[..idx].ends_with(".not") {
+                found = true;
+                break;
+            }
+            search = idx + needle.len();
+        }
+        found
+    };
     let exact = lower.contains("assert_eq!(")
-        || lower.contains("assert_ne!(")
         || lower.contains("assertequal(")
         || lower.contains("assert.areequal(")
         || lower.contains("assert.equal(")
-        || lower.contains(".tobe(")
+        || tobe_exact
         || lower.contains(".toequal(")
         || lower.contains(".tostrictequal(")
+        || lower.contains("is none")
+        || lower.contains(".tobenull(")
+        || lower.contains(".not.tobenull(")
+        || lower.contains("assert.null(")
+        || lower.contains("assert.isnull(")
+        || lower.contains(".notbenull(")
+        || lower.contains(".benull(")
+        || lower.contains(".is_none()")
         || compact.contains("should().be(")
         || has_equality_operator(stmt);
     if exact {
@@ -2867,6 +3018,10 @@ fn mock_tokens(lower: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_generic_entrypoint_stem(stem: &str) -> bool {
+    matches!(stem, "lib" | "mod" | "index" | "main" | "__init__") || stem.len() < 3
+}
+
 fn classify_mock_target(
     target: &str,
     resolved_sut: &[SutEntry],
@@ -2890,24 +3045,25 @@ fn classify_mock_target(
                 | "close" | "start" | "stop" | "next" | "map" | "filter" | "parse"
                 | "format" | "main" | "init" | "default" | "from" | "clone" | "apply"
                 | "build" | "create" | "exec" | "execute" | "process" | "handle"
+                | "lib" | "mod" | "index" | "__init__"
         );
-        if !generic && short.len() >= 3 && lower.contains(&short) {
+        if !generic && short.len() >= 3 && contains_ident(&lower, &short) {
             return Some(2);
         }
         let sym = entry.symbol.to_ascii_lowercase();
-        if sym.len() >= 3 && lower.contains(&sym) {
+        if sym.len() >= 3 && contains_ident(&lower, &sym) {
             return Some(2);
         }
         if let Some(stem) = Path::new(&entry.path).file_stem().and_then(|s| s.to_str()) {
             let st = stem.to_ascii_lowercase();
-            if st.len() >= 3 && lower.contains(&st) {
+            if !is_generic_entrypoint_stem(&st) && contains_ident(&lower, &st) {
                 return Some(2);
             }
         }
     }
     if let Some(stem) = sut_file_stem {
         let st = stem.to_ascii_lowercase();
-        if st.len() >= 3 && lower.contains(&st) {
+        if !is_generic_entrypoint_stem(&st) && contains_ident(&lower, &st) {
             return Some(2);
         }
     }
@@ -3136,6 +3292,43 @@ fn has_any_assertion_text(text: &str) -> bool {
         || text.contains("should")
 }
 
+fn has_bang_equals(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut in_str: u8 = 0;
+    let mut prev = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str != 0 {
+            if b == in_str && prev != b'\\' {
+                in_str = 0;
+            }
+            prev = b;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
+            in_str = b;
+            prev = b;
+            i += 1;
+            continue;
+        }
+        if b == b'!' && bytes.get(i + 1) == Some(&b'=') {
+            return true;
+        }
+        prev = b;
+        i += 1;
+    }
+    false
+}
+
+fn has_fc_predicate_assertion(content: &str) -> bool {
+    has_any_assertion_text(content)
+        || has_equality_operator(content)
+        || has_relational_operator(content)
+        || has_bang_equals(content)
+}
+
 fn count_empty_pbt(test_code: &str, inlined_helpers: &[String]) -> usize {
     let mut count = 0usize;
     for code in std::iter::once(test_code).chain(inlined_helpers.iter().map(String::as_str)) {
@@ -3144,9 +3337,11 @@ fn count_empty_pbt(test_code: &str, inlined_helpers: &[String]) -> usize {
             let open = idx + marker.len() - 1;
             let Some(close) = matching_close(code, open, b'(', b')') else { continue };
             let content = &code[open + 1..close];
-            if (content.contains("fc.property(") || content.contains("property("))
-                && !has_any_assertion_text(content)
-            {
+            let has_property = content.contains("fc.property(")
+                || content.contains("fc.asyncProperty(")
+                || content.contains("property(")
+                || content.contains("asyncProperty(");
+            if has_property && !has_fc_predicate_assertion(content) {
                 count += 1;
             }
         }
@@ -3479,12 +3674,6 @@ pub(super) fn compute_taint_signals(
         if phantom_this_stmt {
             continue;
         }
-        match classify_assertion_tier(stmt) {
-            AssertionTier::Exact => exact_value_assert_count += 1,
-            AssertionTier::Relational => relational_assert_count += 1,
-            AssertionTier::Presence => presence_only_assert_count += 1,
-            AssertionTier::Other => {}
-        }
         if env.iter().any(|(v, &f)| (f & TAINT_SUT_MUTATED_ARG) != 0 && contains_member_access(stmt, v))
             && !is_smoke_assertion(stmt)
             && !is_mock_verify_stmt(stmt)
@@ -3531,6 +3720,12 @@ pub(super) fn compute_taint_signals(
         if is_verify_stmt && !has_sut {
             // Pure mock call verification (tracked by mock_verify_only_oracle)
             continue;
+        }
+        match classify_assertion_tier(stmt) {
+            AssertionTier::Exact => exact_value_assert_count += 1,
+            AssertionTier::Relational => relational_assert_count += 1,
+            AssertionTier::Presence => presence_only_assert_count += 1,
+            AssertionTier::Other => {}
         }
 
         if (has_mock && (taint & TAINT_SUT_RET) == 0 && !is_env_roundtrip)
@@ -3888,5 +4083,126 @@ mod tests {
         assert_eq!(ts.exact_value_assert_count, 0);
         assert_eq!(ts.mock_scope_logic, 0);
         assert_eq!(ts.pbt_empty_property_count, 0);
+    }
+    #[test]
+    fn empty_call_arg_id_does_not_poison_dotted_assertions() {
+        let code = "def test():\n    process([1, 2])\n    assert other.value == 1\n";
+        let sut = "def process(items):\n    items.append(1)\n    return items\n";
+        let ts = taint_with("python", code, "process", sut, &[]);
+        assert_eq!(ts.sut_stateful_observer_assert_count, 0, "{:?}", ts);
+    }
+
+    #[test]
+    fn readonly_named_arg_not_marked_by_unrelated_local_mutation() {
+        let code = "def test():\n    total = make()\n    process(total)\n    assert total.currency == \"USD\"\n";
+        let sut = "def process(input_fixture):\n    total = input_fixture.currency\n    return total\n";
+        let ts = taint_with("python", code, "process", sut, &[]);
+        assert_eq!(ts.sut_stateful_observer_assert_count, 0, "{:?}", ts);
+
+        let code2 = "def test():\n    input_fixture = []\n    process(input_fixture)\n    assert input_fixture.currency == \"USD\"\n";
+        let sut2 = "def process(items):\n    input_fixture = items.copy()\n    input_fixture.append(1)\n    return input_fixture\n";
+        let ts2 = taint_with("python", code2, "process", sut2, &[]);
+        assert_eq!(ts2.sut_stateful_observer_assert_count, 0, "{:?}", ts2);
+    }
+
+    #[test]
+    fn collect_mutated_idents_only_tracks_actual_mutations() {
+        let muts = collect_mutated_idents(
+            "python",
+            "def process(total, data):\n    total = total + 1\n    data['x'] = total\n",
+        );
+        assert!(!muts.contains("total"), "{:?}", muts);
+        assert!(muts.contains("data"), "{:?}", muts);
+
+        let muts = collect_mutated_idents(
+            "rust",
+            "pub fn process(items: &mut Vec<i32>) {\n    let mut total = 0;\n    total = 1;\n    items.push(1);\n}\n",
+        );
+        assert!(muts.contains("items"), "{:?}", muts);
+        assert!(!muts.contains("total"), "{:?}", muts);
+
+        let muts = collect_mutated_idents(
+            "csharp",
+            "public void Process(ref Foo input, out Bar bar, int readonlyVal) {\n    input.X = 1;\n}\n",
+        );
+        assert!(muts.contains("input"), "{:?}", muts);
+        assert!(muts.contains("bar"), "{:?}", muts);
+        assert!(!muts.contains("readonlyVal"), "{:?}", muts);
+    }
+
+    #[test]
+    fn assertion_tier_ignores_arrows_and_generics_and_null_checks_are_exact() {
+        assert!(!has_relational_operator("const f = (x) => x"));
+        assert!(!has_relational_operator("fn f() -> bool { true }"));
+        assert!(!has_relational_operator("let x: Option<Vec<String>> = None;"));
+        assert!(has_relational_operator("assert x > 5"));
+        assert_eq!(classify_assertion_tier("assert_ne!(a, b)"), AssertionTier::Other);
+        assert_eq!(classify_assertion_tier("expect(x).not.toBe(1)"), AssertionTier::Other);
+        assert_eq!(classify_assertion_tier("assert x is None"), AssertionTier::Exact);
+        assert_eq!(classify_assertion_tier("expect(x).toBeNull()"), AssertionTier::Exact);
+        assert_eq!(classify_assertion_tier("Assert.Null(x);"), AssertionTier::Exact);
+        assert_eq!(classify_assertion_tier("x.Should().BeNull();"), AssertionTier::Exact);
+        assert_eq!(classify_assertion_tier("assert!(x.is_none());"), AssertionTier::Exact);
+        assert_eq!(classify_assertion_tier("assert x is not None"), AssertionTier::Presence);
+    }
+
+    #[test]
+    fn mock_verify_skip_happens_before_assertion_tier_classification() {
+        let code = "it('t', () => { expect(mockFn).toHaveBeenCalledWith(1 === 1); });";
+        let ts = taint_with("typescript", code, "sut", "", &[]);
+        assert_eq!(ts.exact_value_assert_count, 0, "{:?}", ts);
+        assert_eq!(ts.relational_assert_count, 0, "{:?}", ts);
+    }
+
+    #[test]
+    fn classify_mock_target_skips_generic_stems_and_matches_token_boundaries() {
+        let lib_sut = vec![SutEntry {
+            path: "src/lib.rs".into(),
+            symbol: "pathlib::Read".into(),
+            code: "pub fn read() {}".into(),
+            line_span: [1, 1],
+        }];
+        assert_eq!(
+            classify_mock_target("pathlib.Path.read_text", &lib_sut, Some("lib")),
+            Some(0)
+        );
+        let calc_sut = vec![sut_entry("Calc", "def Calc():\n    return 1\n")];
+        assert_eq!(
+            classify_mock_target("myproj.recalculate.reader", &calc_sut, None),
+            None
+        );
+        assert_eq!(
+            classify_mock_target("myproj.calc.compute", &calc_sut, None),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn fast_check_comparison_predicates_are_not_empty() {
+        let pred = "it('pred', () => { fc.assert(fc.property(fc.integer(), (x) => decode(encode(x)) === x)); });";
+        let ts = taint_with("typescript", pred, "sut", "", &[]);
+        assert_eq!(ts.pbt_empty_property_count, 0, "{:?}", ts);
+
+        let async_pred = "it('pred', () => { fc.assert(fc.asyncProperty(fc.integer(), async (x) => x >= 0)); });";
+        let ts = taint_with("typescript", async_pred, "sut", "", &[]);
+        assert_eq!(ts.pbt_empty_property_count, 0, "{:?}", ts);
+
+        let bang = "it('pred', () => { fc.assert(fc.property(fc.integer(), (x) => x !== 0)); });";
+        let ts = taint_with("typescript", bang, "sut", "", &[]);
+        assert_eq!(ts.pbt_empty_property_count, 0, "{:?}", ts);
+
+        let empty = "it('empty', () => { fc.assert(fc.property(fc.integer(), (x) => { return x; })); });";
+        let ts = taint_with("typescript", empty, "sut", "", &[]);
+        assert_eq!(ts.pbt_empty_property_count, 1, "{:?}", ts);
+    }
+
+    #[test]
+    fn join_logical_statements_skips_allman_brace_and_else_if_condition_is_correct() {
+        let stmts = join_logical_statements("if (flag)\n{\n    run();\n}\n");
+        assert!(!stmts.iter().any(|s| s.text == "{"), "{:?}", stmts);
+        assert!(stmts.iter().any(|s| s.text == "if (flag)"), "{:?}", stmts);
+        let hdr = parse_brace_control("} else if (x) {").expect("else-if header");
+        assert!(matches!(hdr.kind, ControlKind::If));
+        assert_eq!(hdr.cond, "x");
     }
 }

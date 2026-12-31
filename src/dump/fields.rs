@@ -169,7 +169,7 @@ pub fn extract_sut_return_fields(language: &str, sut_code: &str) -> BTreeSet<Str
                     if let Some(last) = n.named_child((count - 1) as u32) {
                         if matches!(
                             last.kind(),
-                            "struct_expression" | "call_expression" | "parenthesized_expression" | "if_expression" | "match_expression"
+                            "struct_expression" | "call_expression" | "parenthesized_expression" | "if_expression" | "match_expression" | "identifier"
                         ) {
                             collect_rust_value(last, sut_code, &mut out);
                         }
@@ -417,7 +417,7 @@ fn mutated_fields_for_var(lang: Lang, at_node: Node, var: &str, src: &str) -> BT
             }
         }
         Lang::TypeScript => {
-            if n.kind() == "assignment_expression" {
+            if matches!(n.kind(), "assignment_expression" | "augmented_assignment_expression") {
                 if let Some(left) = n.child_by_field_name("left") {
                     if let Some((base, key)) = ts_lvalue_field(left, src) {
                         if base == var {
@@ -880,35 +880,51 @@ pub fn identify_sut_ret_vars(language: &str, test_code: &str, sut_symbols: &Hash
 fn assignment_parts<'t>(lang: Lang, n: Node<'t>, src: &str) -> Option<(String, Node<'t>)> {
     match lang {
         Lang::Rust => {
-            if n.kind() != "let_declaration" {
-                return None;
-            }
-            let pattern = n.child_by_field_name("pattern")?;
-            let value = n.child_by_field_name("value")?;
-            let name = match pattern.kind() {
-                "identifier" => text(pattern, src).trim().to_string(),
-                "mut_pattern" => named_vec(pattern)
-                    .into_iter()
-                    .find(|c| c.kind() == "identifier")
-                    .map(|c| text(c, src).trim().to_string())?,
-                _ => return None,
-            };
-            if name.is_empty() {
-                None
+            if n.kind() == "let_declaration" {
+                let pattern = n.child_by_field_name("pattern")?;
+                let value = n.child_by_field_name("value")?;
+                let name = match pattern.kind() {
+                    "identifier" => text(pattern, src).trim().to_string(),
+                    "mut_pattern" => named_vec(pattern)
+                        .into_iter()
+                        .find(|c| c.kind() == "identifier")
+                        .map(|c| text(c, src).trim().to_string())?,
+                    _ => return None,
+                };
+                if name.is_empty() {
+                    None
+                } else {
+                    Some((name, value))
+                }
+            } else if n.kind() == "assignment_expression" {
+                let left = n.child_by_field_name("left")?;
+                if left.kind() != "identifier" {
+                    return None;
+                }
+                let right = n.child_by_field_name("right")?;
+                Some((text(left, src).trim().to_string(), right))
             } else {
-                Some((name, value))
+                None
             }
         }
         Lang::TypeScript => {
-            if n.kind() != "variable_declarator" {
-                return None;
+            if n.kind() == "variable_declarator" {
+                let name_node = n.child_by_field_name("name")?;
+                if name_node.kind() != "identifier" {
+                    return None;
+                }
+                let value = n.child_by_field_name("value")?;
+                Some((text(name_node, src).trim().to_string(), value))
+            } else if n.kind() == "assignment_expression" {
+                let left = n.child_by_field_name("left")?;
+                if left.kind() != "identifier" {
+                    return None;
+                }
+                let right = n.child_by_field_name("right")?;
+                Some((text(left, src).trim().to_string(), right))
+            } else {
+                None
             }
-            let name_node = n.child_by_field_name("name")?;
-            if name_node.kind() != "identifier" {
-                return None;
-            }
-            let value = n.child_by_field_name("value")?;
-            Some((text(name_node, src).trim().to_string(), value))
         }
         Lang::Python => {
             if n.kind() != "assignment" {
@@ -1977,27 +1993,30 @@ fn extract_param_names(lang: Lang, scope: Node, src: &str) -> HashSet<String> {
     match lang {
         Lang::Python => {
             for p in named_vec(pn) {
-                match p.kind() {
-                    "identifier" => {
-                        out.insert(text(p, src).trim().to_string());
+                let name = match p.kind() {
+                    "identifier" => Some(text(p, src).trim().to_string()),
+                    "default_parameter" | "typed_default_parameter" => p
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                        .map(|n| text(n, src).trim().to_string()),
+                    "typed_parameter" => named_vec(p).into_iter().find_map(|c| match c.kind() {
+                        "identifier" => Some(text(c, src).trim().to_string()),
+                        "list_splat_pattern" | "dictionary_splat_pattern" => named_vec(c)
+                            .into_iter()
+                            .find(|x| x.kind() == "identifier")
+                            .map(|x| text(x, src).trim().to_string()),
+                        _ => None,
+                    }),
+                    "list_splat_pattern" | "dictionary_splat_pattern" => named_vec(p)
+                        .into_iter()
+                        .find(|c| c.kind() == "identifier")
+                        .map(|c| text(c, src).trim().to_string()),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    if !matches!(name.as_str(), "self" | "cls") {
+                        out.insert(name);
                     }
-                    "default_parameter" => {
-                        if let Some(n) = p.child_by_field_name("name") {
-                            if n.kind() == "identifier" {
-                                out.insert(text(n, src).trim().to_string());
-                            }
-                        }
-                    }
-                    "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => {
-                        let mut ids = HashSet::new();
-                        collect_pattern_idents(p, src, &mut ids);
-                        for id in ids {
-                            if !matches!(id.as_str(), "self" | "cls") {
-                                out.insert(id);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -2058,6 +2077,52 @@ fn unwrap_parenthesized<'t>(mut node: Node<'t>) -> Node<'t> {
     node
 }
 
+fn unwrap_return_wrapper<'t>(lang: Lang, node: Node<'t>, src: &str) -> Option<Node<'t>> {
+    match lang {
+        Lang::Rust => {
+            if node.kind() == "parenthesized_expression" {
+                return node.named_child(0);
+            }
+            if node.kind() == "call_expression" {
+                let func = node.child_by_field_name("function")?;
+                let func = if func.kind() == "generic_function" {
+                    func.child_by_field_name("function").unwrap_or(func)
+                } else {
+                    func
+                };
+                let fname = text(func, src).trim();
+                let base = fname.rsplit("::").next().unwrap_or(fname);
+                if matches!(base, "Ok" | "Some") {
+                    let args = node.child_by_field_name("arguments")?;
+                    return args.named_child(0);
+                }
+            }
+            None
+        }
+        Lang::TypeScript => match node.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => node.named_child(0),
+            _ => None,
+        },
+        Lang::CSharp => match node.kind() {
+            "parenthesized_expression" => node.named_child(0),
+            "cast_expression" => node
+                .child_by_field_name("value")
+                .or_else(|| named_vec(node).last().copied()),
+            _ => None,
+        },
+        Lang::Python => {
+            if node.kind() == "parenthesized_expression" {
+                node.named_child(0)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn record_return_expr<'t>(
     lang: Lang,
     expr: Node<'t>,
@@ -2067,24 +2132,44 @@ fn record_return_expr<'t>(
     classes: &HashSet<String>,
     data: &mut ScopeData<'t>,
 ) {
-    let expr = unwrap_parenthesized(expr);
-    if let Some(var) = identifier_text(lang, expr, src) {
-        data.var_returns.push((var, return_line, control));
-        return;
+    let mut work = vec![expr];
+    let mut terminals: Vec<Node<'t>> = Vec::new();
+    while let Some(mut node) = work.pop() {
+        while let Some(inner) = unwrap_return_wrapper(lang, node, src) {
+            node = inner;
+        }
+        if lang == Lang::TypeScript
+            && matches!(node.kind(), "ternary_expression" | "conditional_expression")
+        {
+            if let Some(cons) = node.child_by_field_name("consequence") {
+                work.push(cons);
+            }
+            if let Some(alt) = node.child_by_field_name("alternative") {
+                work.push(alt);
+            }
+            continue;
+        }
+        terminals.push(node);
     }
-    let mut fields = Vec::new();
-    match lang {
-        Lang::Python => collect_python_field_nodes(expr, src, classes, &mut fields),
-        Lang::Rust => collect_rust_field_nodes(expr, src, &mut fields),
-        Lang::TypeScript => collect_ts_field_nodes(expr, src, &mut fields),
-        Lang::CSharp => collect_cs_field_nodes(expr, src, &mut fields),
-    }
-    for (field, rhs) in fields {
-        data.sources.entry(field).or_default().push(FieldSourceInfo {
-            lines: vec![return_line, line_index(src, rhs.start_byte())],
-            rhs: Some(rhs),
-            control_lines: control.clone(),
-        });
+    for node in terminals {
+        if let Some(var) = identifier_text(lang, node, src) {
+            data.var_returns.push((var, return_line, control.clone()));
+            continue;
+        }
+        let mut fields = Vec::new();
+        match lang {
+            Lang::Python => collect_python_field_nodes(node, src, classes, &mut fields),
+            Lang::Rust => collect_rust_field_nodes(node, src, &mut fields),
+            Lang::TypeScript => collect_ts_field_nodes(node, src, &mut fields),
+            Lang::CSharp => collect_cs_field_nodes(node, src, &mut fields),
+        }
+        for (field, rhs) in fields {
+            data.sources.entry(field).or_default().push(FieldSourceInfo {
+                lines: vec![return_line, line_index(src, rhs.start_byte())],
+                rhs: Some(rhs),
+                control_lines: control.clone(),
+            });
+        }
     }
 }
 
@@ -2177,9 +2262,6 @@ fn compute_field_slice(
         let mut ids = HashSet::new();
         collect_expr_identifiers(lang, node, src, &mut ids);
         for id in ids {
-            if params.contains(&id) {
-                continue;
-            }
             let Some(def_list) = defs.get(&id) else { continue };
             for d in def_list {
                 let key = (d.line, d.rhs.map(|r| r.id()).unwrap_or(0));
@@ -2250,22 +2332,29 @@ pub fn extract_sut_field_slices(
                         let Some(left) = left else { return };
                         if left.kind() == "identifier" {
                             let name = text(left, sut_code).trim().to_string();
-                            if let Some(right) = right {
+                            let rhs_node = if n.kind() == "assignment" {
+                                right
+                            } else {
+                                Some(n)
+                            };
+                            if let Some(rhs_node) = rhs_node {
                                 data.defs.entry(name.clone()).or_default().push(DefRecord {
                                     line,
-                                    rhs: Some(right),
+                                    rhs: Some(rhs_node),
                                     control_lines: control.clone(),
                                 });
-                                push_local_field_defs(
-                                    lang,
-                                    right,
-                                    line,
-                                    &control,
-                                    sut_code,
-                                    &classes,
-                                    &name,
-                                    &mut data,
-                                );
+                                if n.kind() == "assignment" {
+                                    push_local_field_defs(
+                                        lang,
+                                        rhs_node,
+                                        line,
+                                        &control,
+                                        sut_code,
+                                        &classes,
+                                        &name,
+                                        &mut data,
+                                    );
+                                }
                             }
                         } else if let Some((base, key)) = python_lvalue_field(left, sut_code) {
                             let rhs = if n.kind() == "assignment" {
@@ -2349,10 +2438,15 @@ pub fn extract_sut_field_slices(
                                     });
                             } else if left.kind() == "identifier" {
                                 let name = text(left, sut_code).trim().to_string();
-                                if let Some(right) = right {
+                                let rhs_node = if n.kind() == "assignment_expression" {
+                                    right
+                                } else {
+                                    Some(n)
+                                };
+                                if let Some(rhs_node) = rhs_node {
                                     data.defs.entry(name).or_default().push(DefRecord {
                                         line,
-                                        rhs: Some(right),
+                                        rhs: Some(rhs_node),
                                         control_lines: control.clone(),
                                     });
                                 }
@@ -2401,11 +2495,13 @@ pub fn extract_sut_field_slices(
                             }
                         }
                     }
-                    if n.kind() == "assignment_expression" {
+                    if matches!(n.kind(), "assignment_expression" | "augmented_assignment_expression") {
                         let left = n.child_by_field_name("left");
                         let right = n.child_by_field_name("right");
+                        let is_plain = n.kind() == "assignment_expression";
                         if let Some(left) = left {
                             if let Some((base, key)) = ts_lvalue_field(left, sut_code) {
+                                let rhs = if is_plain { right } else { Some(n) };
                                 data.field_defs
                                     .entry(base)
                                     .or_default()
@@ -2413,15 +2509,16 @@ pub fn extract_sut_field_slices(
                                     .or_default()
                                     .push(FieldSourceInfo {
                                         lines: vec![line],
-                                        rhs: right,
+                                        rhs,
                                         control_lines: control.clone(),
                                     });
                             } else if left.kind() == "identifier" {
                                 let name = text(left, sut_code).trim().to_string();
-                                if let Some(right) = right {
+                                let rhs_node = if is_plain { right } else { Some(n) };
+                                if let Some(rhs_node) = rhs_node {
                                     data.defs.entry(name).or_default().push(DefRecord {
                                         line,
-                                        rhs: Some(right),
+                                        rhs: Some(rhs_node),
                                         control_lines: control.clone(),
                                     });
                                 }
@@ -2936,5 +3033,94 @@ def test_alias():
         assert_eq!(pass, want_pass, "{:?}", slices);
         assert_eq!(slices.get("Total"), Some(&vec![3, 5]));
         assert_eq!(slices.get("Tax"), Some(&vec![4, 5]));
+    }
+    #[test]
+    fn compute_field_slice_keeps_self_referential_and_branch_mutations() {
+        let code = "def calc(total, tax):\n    total = total * 2\n    if total < 0:\n        total = 0\n    out = {\"total\": total, \"tax\": tax}\n    return out\n";
+        let (pass, slices) = extract_sut_field_slices("python", code);
+        assert!(!pass.contains("total"), "{:?}", pass);
+        assert!(pass.contains("tax"), "{:?}", pass);
+        let total = slices.get("total").expect("total slice");
+        for line in [1usize, 2, 3, 4, 5] {
+            assert!(total.contains(&line), "{:?}", total);
+        }
+    }
+
+    #[test]
+    fn rust_tail_identifier_populates_return_fields() {
+        let code = "pub fn build(total: i32) -> Out {\n    let mut out = Out::default();\n    out.total = total;\n    out\n}";
+        let got = extract_sut_return_fields("rust", code);
+        assert!(got.contains("total"), "{:?}", got);
+    }
+
+    #[test]
+    fn identify_sut_ret_vars_kills_rust_and_ts_reassignment() {
+        let rs = "fn test() {\n    let res = make();\n    res = dummy;\n    assert_eq!(res.total, 1);\n}\n";
+        let vars = identify_sut_ret_vars("rust", rs, &symbols(&["make"]));
+        assert!(!vars.contains("res"), "{:?}", vars);
+
+        let ts = "test('x', () => {\n    let res = make();\n    res = dummy;\n    expect(res.total).toBe(1);\n});\n";
+        let vars = identify_sut_ret_vars("typescript", ts, &symbols(&["make"]));
+        assert!(!vars.contains("res"), "{:?}", vars);
+    }
+
+    #[test]
+    fn sut_field_slices_recognize_typed_default_parameters() {
+        let py = "def make(total: int, tax: int = 2):\n    out = {\"total\": total, \"tax\": tax}\n    return out\n";
+        let (pass, _) = extract_sut_field_slices("python", py);
+        assert!(pass.contains("total"), "{:?}", pass);
+        assert!(pass.contains("tax"), "{:?}", pass);
+
+        let py2 = "def make(total: Widget):\n    out = {\"total\": total, \"widget\": Widget}\n    return out\n";
+        let (pass2, _) = extract_sut_field_slices("python", py2);
+        assert!(pass2.contains("total"), "{:?}", pass2);
+        assert!(!pass2.contains("widget"), "{:?}", pass2);
+    }
+
+    #[test]
+    fn sut_field_slices_unwrap_common_return_wrappers() {
+        let rs_ok = "pub fn build(total: i32) -> Result<Out, Err> {\n    let mut out = Out::default();\n    out.total = total;\n    Ok(out)\n}";
+        let (_, rs_slices) = extract_sut_field_slices("rust", rs_ok);
+        assert!(rs_slices.contains_key("total"), "{:?}", rs_slices);
+
+        let rs_some = "pub fn build(total: i32) -> Option<Out> {\n    let mut out = Out::default();\n    out.total = total;\n    Some(out)\n}";
+        let (_, rs_slices) = extract_sut_field_slices("rust", rs_some);
+        assert!(rs_slices.contains_key("total"), "{:?}", rs_slices);
+
+        let ts_as = "export function summarize(total: number) {\n    const out: any = {};\n    out.total = total;\n    return out as any;\n}";
+        let (_, ts_slices) = extract_sut_field_slices("typescript", ts_as);
+        assert!(ts_slices.contains_key("total"), "{:?}", ts_slices);
+
+        let ts_tern = "export function summarize(total: number) {\n    const out: any = {};\n    out.total = total;\n    return total > 0 ? out : out;\n}";
+        let (_, ts_slices) = extract_sut_field_slices("typescript", ts_tern);
+        assert!(ts_slices.contains_key("total"), "{:?}", ts_slices);
+
+        let cs = "public class T {\n    public OrderSummary Build(int total) {\n        var out = new OrderSummary();\n        out.Total = total;\n        return (OrderSummary)out;\n    }\n}";
+        let (_, cs_slices) = extract_sut_field_slices("csharp", cs);
+        assert!(cs_slices.contains_key("Total"), "{:?}", cs_slices);
+    }
+
+    #[test]
+    fn sut_field_slices_track_augmented_and_compound_assignments() {
+        let py = "def make(total):\n    out = {\"total\": 0}\n    out[\"total\"] += total\n    total += 1\n    out[\"tax\"] = total\n    return out\n";
+        let (pass, slices) = extract_sut_field_slices("python", py);
+        assert!(!pass.contains("total"), "{:?}", pass);
+        assert!(slices.contains_key("total"), "{:?}", slices);
+        assert!(slices.contains_key("tax"), "{:?}", slices);
+        assert!(slices.get("total").unwrap().contains(&2), "{:?}", slices);
+
+        let rs = "pub fn build(total: i32) -> Out {\n    let mut out = Out { total: 0, tax: 0 };\n    out.total += total;\n    total += 1;\n    out.tax = total;\n    out\n}";
+        let (pass, slices) = extract_sut_field_slices("rust", rs);
+        assert!(!pass.contains("total"), "{:?}", pass);
+        assert!(slices.contains_key("total"), "{:?}", slices);
+        assert!(slices.contains_key("tax"), "{:?}", slices);
+        assert!(slices.get("total").unwrap().contains(&2), "{:?}", slices);
+
+        let ts = "export function summarize(total: number) {\n    const out: any = {};\n    out.total += total;\n    total += 1;\n    out.tax = total;\n    return out;\n}";
+        let (pass, slices) = extract_sut_field_slices("typescript", ts);
+        assert!(!pass.contains("total"), "{:?}", pass);
+        assert!(slices.contains_key("total"), "{:?}", slices);
+        assert!(slices.contains_key("tax"), "{:?}", slices);
+        assert!(slices.get("total").unwrap().contains(&2), "{:?}", slices);
     }
 }
