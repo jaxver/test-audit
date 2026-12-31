@@ -13,6 +13,9 @@ pub struct VerifyConfig {
     pub timeout_sec: u64,
     pub max_mutants: usize,
     pub scores_path: Option<PathBuf>,
+    pub site_model: Option<PathBuf>,
+    pub matrix_mode: bool,
+    pub base_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,7 +38,7 @@ pub struct SacCounts {
     pub invalid: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SurvivingDiff {
     pub file: String,
     pub line: usize,
@@ -75,6 +78,10 @@ pub struct VerifyItem {
     pub transition: Option<String>,
     #[serde(default)]
     pub cached: bool,
+    #[serde(default)]
+    pub probe_order_source: Option<String>,
+    #[serde(default)]
+    pub unchecked_outcomes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -95,6 +102,10 @@ pub struct VerifyResponse {
     pub skipped: Vec<VerifySkipped>,
     #[serde(default)]
     pub elapsed_s: f64,
+    #[serde(default)]
+    pub redundant_tests: Vec<String>,
+    #[serde(default)]
+    pub unchecked_outcomes: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -203,6 +214,15 @@ pub fn run_verify(
     if let Some(sp) = &cfg.scores_path {
         cmd.arg("--scores").arg(sp);
     }
+    if let Some(sm) = &cfg.site_model {
+        cmd.arg("--site-model").arg(sm);
+    }
+    if cfg.matrix_mode {
+        cmd.arg("--matrix-mode");
+    }
+    if let Some(br) = &cfg.base_ref {
+        cmd.arg("--base-ref").arg(br);
+    }
     let mut child = cmd.spawn().map_err(|e| ToolError(format!("failed to spawn {} {}: {}", python, script.display(), e)))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(payload.as_bytes()).map_err(|e| ToolError(format!("failed to write verify input: {}", e)))?;
@@ -246,6 +266,8 @@ mod tests {
                     final_tier: None,
                     transition: None,
                     cached: false,
+                    probe_order_source: None,
+                    unchecked_outcomes: vec![],
                 },
                 VerifyItem {
                     file_path: "a.py".into(),
@@ -264,10 +286,14 @@ mod tests {
                     final_tier: None,
                     transition: None,
                     cached: false,
+                    probe_order_source: None,
+                    unchecked_outcomes: vec![],
                 },
             ],
             skipped: vec![VerifySkipped { file_path: "b.ts".into(), test_id: "t3".into(), reason: "missing_tool:stryker".into() }],
             elapsed_s: 0.9,
+            redundant_tests: vec![],
+            unchecked_outcomes: vec![],
         };
         assert_eq!(summary_line(&resp), "test-audit: verified 2 test(s) (1 defect, 1 ok, 0 inconclusive, 1 skipped)");
         let formatted = format_surviving_diffs(&resp.verified[0].surviving_diffs);
