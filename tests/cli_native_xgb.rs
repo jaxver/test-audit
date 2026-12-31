@@ -46,6 +46,43 @@ fn write_bundle(dir: &Path, name: &str, tree: &str, tau_block: &str, tau_audit: 
     path
 }
 
+const SPLIT_TREE: &str = r#"{"left_children":[1,-1,3,-1,-1],"right_children":[2,-1,4,-1,-1],"split_indices":[0,0,1,0,0],"split_conditions":[0.5,0.0,0.5,0.5,2.0],"default_left":[0,0,0,0,0],"base_weights":[0.0,0.0,0.0,0.0,0.0],"sum_hessian":[4.0,2.0,2.0,1.0,1.0]}"#;
+
+fn write_split_bundle(dir: &Path, name: &str, tau_block: &str, tau_audit: &str, tau_by_lang: &str) -> PathBuf {
+    let names = [
+        "base_assertions", "base_mock_setups", "base_mock_verifies", "base_cannot_fail",
+        "or_assert_strong", "or_assert_weak", "or_assert_value", "or_raises",
+        "or_raises_unchecked", "or_always_true", "or_try_swallow", "or_strong_ratio",
+        "or_weak_ratio", "or_raises_ratio", "or_sut_calls_unasserted_ratio", "or_n_stmts",
+        "al_has_helpers", "al_has_sut_code", "al_sut_symbol_ratio", "al_mock_targets_sut",
+        "al_mock_targets_ratio", "al_assert_mentions_sut", "al_assert_mentions_ratio",
+        "al_ident_jaccard", "al_ident_overlap", "taint_mock_passthrough_count",
+        "taint_mock_passthrough_ratio", "taint_untouched_literal_count", "taint_sut_ret_value_count",
+        "taint_sut_ret_smoke_count", "taint_mock_targets_resolved_sut",
+        "taint_mock_verify_only_oracle", "taint_sut_return_arity_vs_asserted",
+        "clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio",
+    ];
+    let names_json = names.iter().map(|n| format!("\"{}\"", n)).collect::<Vec<_>>().join(",");
+    let body = format!(
+        "{{\"schema_version\":2,\"feature_names\":[{}],\"calibrators\":[{{\"kind\":\"platt\",\"coef\":1.0,\"intercept\":0.0}}],\"tau_block\":{},\"tau_audit\":{},\"tau_by_language\":{},\"models\":[{{\"base_score\":0.3,\"trees\":[{}]}}]}}",
+        names_json, tau_block, tau_audit, tau_by_lang, SPLIT_TREE
+    );
+    let path = dir.join(name);
+    fs::write(&path, body).unwrap();
+    path
+}
+
+fn reasons_fixture(name: &str) -> PathBuf {
+    let dir = fixture(name);
+    fs::write(dir.join("tests/test_ok.py"), "def test_ok():\n    assert add(1, 2) == 3\n").unwrap();
+    fs::write(
+        dir.join("tests/test_flagged.py"),
+        "from unittest.mock import Mock\n\ndef test_flagged():\n    m = Mock()\n    assert add(m, 2) == 3\n",
+    )
+    .unwrap();
+    dir
+}
+
 fn run(dir: &Path, args: &[&str]) -> (i32, String) {
     let out = Command::new(BIN)
         .current_dir(dir)
@@ -112,6 +149,83 @@ fn model_bundle_is_mutually_exclusive() {
         assert_eq!(code, 2, "args {:?}: {}", args, out);
         assert!(out.contains("--model-bundle cannot be combined with"), "args {:?}: {}", args, out);
     }
+}
+
+#[test]
+fn check_model_bundle_audit_includes_reasons() {
+    let dir = reasons_fixture("reasons_check");
+    let bundle = write_split_bundle(&dir, "bundle.json", "null", "0.5", "{}");
+    let (code, out) = run(
+        &dir,
+        &["--check", "tests/test_ok.py", "tests/test_flagged.py", "--model-bundle", bundle.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{}", out);
+    assert!(
+        out.contains("WARN tests/test_flagged.py test_flagged [model-audit] probability 0.760 model-audit | reasons: "),
+        "{}",
+        out
+    );
+    assert!(out.contains(" (+"), "{}", out);
+}
+
+#[test]
+fn report_json_model_bundle_emits_reasons_and_omits_on_static() {
+    let dir = reasons_fixture("reasons_json");
+    fs::write(dir.join("tests/test_static.py"), "def test_static():\n    assert True\n").unwrap();
+    let bundle = write_split_bundle(&dir, "bundle.json", "null", "0.5", "{}");
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .arg("--root")
+        .arg(dir.to_str().unwrap())
+        .args([
+            "--json",
+            "tests/test_ok.py",
+            "tests/test_flagged.py",
+            "tests/test_static.py",
+            "--model-bundle",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let rows = rows.as_array().unwrap();
+    let flagged = rows.iter().find(|r| r["test"] == "test_flagged").expect("flagged row");
+    assert_eq!(flagged["rule"], "model-defect");
+    let reasons = flagged["reasons"].as_array().expect("reasons array");
+    assert!(!reasons.is_empty());
+    assert!(reasons[0].get("feature").and_then(|v| v.as_str()).is_some());
+    assert!(reasons[0].get("label").and_then(|v| v.as_str()).is_some());
+    assert!(reasons[0].get("contribution").and_then(|v| v.as_f64()).is_some());
+    let static_row = rows.iter().find(|r| r["test"] == "test_static").expect("static row");
+    assert_ne!(static_row["rule"], "model-defect");
+    assert!(static_row.get("reasons").is_none());
+}
+
+#[test]
+fn explain_populates_reasons_on_ok_rows() {
+    let dir = reasons_fixture("explain");
+    let bundle = write_split_bundle(&dir, "bundle.json", "null", "0.5", "{}");
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .arg("--root")
+        .arg(dir.to_str().unwrap())
+        .args(["--json", "--explain", "tests/test_ok.py", "--model-bundle", bundle.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["test"] == "test_ok")
+        .expect("ok row");
+    assert_eq!(row["rule"], "model-defect");
+    assert_eq!(row["category"], "model-ok");
+    let reasons = row["reasons"].as_array().expect("reasons array");
+    assert!(!reasons.is_empty());
+    assert!(reasons[0]["contribution"].as_f64().unwrap() > 0.0);
 }
 
 #[test]

@@ -13,6 +13,13 @@ struct ModelResponse {
     results: Vec<ModelResult>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReasonTag {
+    pub feature: String,
+    pub label: String,
+    pub contribution: f64,
+}
+
 #[derive(Deserialize)]
 struct ModelResult {
     file_path: String,
@@ -20,15 +27,19 @@ struct ModelResult {
     defect_probability: f64,
     category: String,
     tier: String,
+    #[serde(default)]
+    reasons: Vec<ReasonTag>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelFinding {
     pub file_path: String,
     pub test_id: String,
     pub defect_probability: f64,
     pub category: String,
     pub tier: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<ReasonTag>,
 }
 
 pub fn evaluate(url: &str, records: &[DumpRecord]) -> Result<Vec<ModelFinding>, ToolError> {
@@ -68,6 +79,7 @@ pub fn evaluate_with_timeout(url: &str, records: &[DumpRecord], timeout: Duratio
                 defect_probability: r.defect_probability,
                 category: r.category,
                 tier: r.tier,
+                reasons: r.reasons,
             });
         }
     }

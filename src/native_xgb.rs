@@ -2,7 +2,7 @@
 //! Pure-Rust Tier-1 scorer for the v2.1 direct_xgb bundle (36 v21_clean features).
 
 use crate::dump::DumpRecord;
-use crate::model::ModelFinding;
+use crate::model::{ModelFinding, ReasonTag};
 use crate::pyast::{self, BoolOpKind, CmpOp, PyKind, PyNode};
 use crate::pyparse;
 use crate::rules::ToolError;
@@ -262,15 +262,48 @@ impl NativeModel {
     }
 
     pub fn evaluate(&self, records: &[DumpRecord]) -> Vec<ModelFinding> {
+        self.evaluate_with_options(records, false, 2)
+    }
+
+    pub fn evaluate_with_options(&self, records: &[DumpRecord], explain_all: bool, top_k: usize) -> Vec<ModelFinding> {
+        let mut shap_calls = 0usize;
+        self.evaluate_with_options_impl(records, explain_all, top_k, &mut shap_calls)
+    }
+
+    #[cfg(test)]
+    fn evaluate_with_options_counted(&self, records: &[DumpRecord], explain_all: bool, top_k: usize) -> (Vec<ModelFinding>, usize) {
+        let mut shap_calls = 0usize;
+        let findings = self.evaluate_with_options_impl(records, explain_all, top_k, &mut shap_calls);
+        (findings, shap_calls)
+    }
+
+    fn evaluate_with_options_impl(
+        &self,
+        records: &[DumpRecord],
+        explain_all: bool,
+        top_k: usize,
+        shap_calls: &mut usize,
+    ) -> Vec<ModelFinding> {
         records.iter().map(|rec| {
             let p = self.score_record(rec);
             let tier = self.tier_for(&rec.language, p);
+            let reasons = if tier != "ok" || explain_all {
+                *shap_calls += 1;
+                self.explain_record(rec, top_k)
+                    .top_reasons
+                    .into_iter()
+                    .map(|r| ReasonTag { feature: r.feature, label: r.label, contribution: r.contribution })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             ModelFinding {
                 file_path: rec.file_path.clone(),
                 test_id: rec.test_id.clone(),
                 defect_probability: p,
                 category: "model-audit".to_string(),
                 tier: tier.to_string(),
+                reasons,
             }
         }).collect()
     }
@@ -313,6 +346,14 @@ pub struct NativeExplanation {
 }
 
 pub fn format_reasons(reasons: &[FeatureContribution]) -> String {
+    reasons
+        .iter()
+        .map(|r| format!("{} ({:+.2})", r.label, r.contribution))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn format_reason_tags(reasons: &[ReasonTag]) -> String {
     reasons
         .iter()
         .map(|r| format!("{} ({:+.2})", r.label, r.contribution))
@@ -1132,6 +1173,67 @@ mod tests {
         assert!(ex.top_reasons.is_empty());
         assert_eq!(ex.bias, 0.25);
         assert!((ex.probability - 1.0 / (1.0 + (-0.25f64).exp())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lazy_shap_counts_only_flagged_or_explain_all() {
+        let names: Vec<String> = V21_CLEAN_FEATURE_NAMES.iter().map(|s| s.to_string()).collect();
+        let bundle: NativeBundle = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "feature_names": names,
+            "calibrators": [{"kind": "platt", "coef": 1.0, "intercept": 0.0}],
+            "tau_audit": 0.5,
+            "models": [{
+                "base_score": 0.3,
+                "trees": [{
+                    "left_children": [1, -1, 3, -1, -1],
+                    "right_children": [2, -1, 4, -1, -1],
+                    "split_indices": [0, 0, 1, 0, 0],
+                    "split_conditions": [0.5, 0.0, 0.5, 0.5, 2.0],
+                    "default_left": [0, 0, 0, 0, 0],
+                    "base_weights": [0.0, 0.0, 0.0, 0.0, 0.0],
+                    "sum_hessian": [4.0, 2.0, 2.0, 1.0, 1.0]
+                }]
+            }]
+        }))
+        .expect("bundle");
+        let model = NativeModel::from_bundle(bundle).expect("model");
+        let mk_rec = |assertions: usize, mock_setups: usize| -> DumpRecord {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "repo_id": "r",
+                "test_id": format!("t_{}_{}", assertions, mock_setups),
+                "test_selector": "s",
+                "language": "python",
+                "file_path": "t.py",
+                "span": [1, 1],
+                "test_code_normalized": "def test_x():\n    assert f(1) == 1\n",
+                "static_signals": {
+                    "assertions": assertions,
+                    "mock_setups": mock_setups,
+                    "mock_verifies": 0,
+                    "cannot_fail": false
+                }
+            }))
+            .expect("record")
+        };
+        let ok_rec = mk_rec(1, 0);
+        let flagged_rec = mk_rec(1, 1);
+        let records = vec![ok_rec, flagged_rec];
+
+        let (findings, calls) = model.evaluate_with_options_counted(&records, false, 2);
+        assert_eq!(calls, 1);
+        assert_eq!(findings[0].tier, "ok");
+        assert!(findings[0].reasons.is_empty());
+        assert_eq!(findings[1].tier, "audit");
+        assert!(!findings[1].reasons.is_empty());
+        assert!(findings[1].reasons.len() <= 2);
+        assert!(findings[1].reasons.iter().all(|r| r.contribution > 0.0));
+
+        let (findings, calls) = model.evaluate_with_options_counted(&records, true, 2);
+        assert_eq!(calls, 2);
+        assert_eq!(findings[0].tier, "ok");
+        assert!(!findings[0].reasons.is_empty());
     }
 
     #[test]
