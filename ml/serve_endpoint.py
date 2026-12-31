@@ -613,7 +613,9 @@ class Model:
             self.student.load_model(str(artifacts / self.meta.get("student_file", "student.ubj")))
             self._load_base_4m(artifacts, encoder)
         elif self.bundle_type == "v2_direct_xgb":
-            self._load_base_4m(artifacts, encoder)
+            self.include_logit_p4 = bool(self.meta.get("include_logit_p4", True))
+            if self.include_logit_p4:
+                self._load_base_4m(artifacts, encoder)
             self.direct_models = []
             mdir = artifacts / self.meta.get("models_dir", "models")
             for fp in sorted(mdir.glob(self.meta.get("model_glob", "model*.ubj"))):
@@ -663,32 +665,37 @@ class Model:
             cal = self.cal.get("calibrator") or self.cal
             prob = apply_calibrator(cal, margin)
         elif self.bundle_type in ("v2_distilled", "v2_direct_xgb"):
-            tests = [r["test_code_normalized"] + ("\n" + "\n".join(r.get("inlined_helpers") or []) if r.get("inlined_helpers") else "") for r in recs]
-            suts = [sut_text(r) for r in recs]
-            has = [bool(s.strip()) for s in suts]
-            T = encode_texts(self.tok, self.model, self.device, self.pad, tests)
-            S = encode_texts(self.tok, self.model, self.device, self.pad, [s if h else " " for s, h in zip(suts, has)])
-            S[~np.array(has)] = 0.0
-            cos = (T * S).sum(1, keepdims=True).astype(np.float32)
-            P = ((S - self.mean) @ self.components.T).astype(np.float32)
-            if self.feature_names == V2_FEATURE_NAMES:
-                Xv1 = X[:, :len(V2_COLS)].astype(np.float32)
-            else:
-                Xv1 = np.array([vector(r) for r in recs], dtype=np.float32)
-            X4 = np.hstack([T, Xv1, cos, P]).astype(np.float32)
-            margin4 = self.base_xgb.predict(X4, output_margin=True)
-            p4 = 1.0 / (1.0 + np.exp(-(self.base_cal["platt_coef"] * margin4 + self.base_cal["platt_intercept"])))
-            p4 = np.clip(p4, 1e-6, 1.0 - 1e-6)
-            p4l = np.log(p4 / (1.0 - p4))[:, None].astype(np.float32)
-            Xst = np.hstack([p4l, X]).astype(np.float32)
-            if self.bundle_type == "v2_distilled":
-                raw = self.student.predict(Xst)
-                cal = self.cal.get("calibrator") or self.cal
-                prob = apply_calibrator(cal, raw)
-            else:
-                per = [apply_calibrator(cal, m.predict(Xst, output_margin=True))
+            if self.bundle_type == "v2_direct_xgb" and not self.include_logit_p4:
+                per = [apply_calibrator(cal, m.predict(X, output_margin=True))
                        for m, cal in zip(self.direct_models, self.calibrators)]
                 prob = np.mean(per, axis=0)
+            else:
+                tests = [r["test_code_normalized"] + ("\n" + "\n".join(r.get("inlined_helpers") or []) if r.get("inlined_helpers") else "") for r in recs]
+                suts = [sut_text(r) for r in recs]
+                has = [bool(s.strip()) for s in suts]
+                T = encode_texts(self.tok, self.model, self.device, self.pad, tests)
+                S = encode_texts(self.tok, self.model, self.device, self.pad, [s if h else " " for s, h in zip(suts, has)])
+                S[~np.array(has)] = 0.0
+                cos = (T * S).sum(1, keepdims=True).astype(np.float32)
+                P = ((S - self.mean) @ self.components.T).astype(np.float32)
+                if self.feature_names == V2_FEATURE_NAMES:
+                    Xv1 = X[:, :len(V2_COLS)].astype(np.float32)
+                else:
+                    Xv1 = np.array([vector(r) for r in recs], dtype=np.float32)
+                X4 = np.hstack([T, Xv1, cos, P]).astype(np.float32)
+                margin4 = self.base_xgb.predict(X4, output_margin=True)
+                p4 = 1.0 / (1.0 + np.exp(-(self.base_cal["platt_coef"] * margin4 + self.base_cal["platt_intercept"])))
+                p4 = np.clip(p4, 1e-6, 1.0 - 1e-6)
+                p4l = np.log(p4 / (1.0 - p4))[:, None].astype(np.float32)
+                Xst = np.hstack([p4l, X]).astype(np.float32)
+                if self.bundle_type == "v2_distilled":
+                    raw = self.student.predict(Xst)
+                    cal = self.cal.get("calibrator") or self.cal
+                    prob = apply_calibrator(cal, raw)
+                else:
+                    per = [apply_calibrator(cal, m.predict(Xst, output_margin=True))
+                           for m, cal in zip(self.direct_models, self.calibrators)]
+                    prob = np.mean(per, axis=0)
         else:
             pairs = [pair_texts_v2(r) for r in recs]
             z = _v2_cross_margins(self.cross, pairs)

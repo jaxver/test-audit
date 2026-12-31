@@ -45,10 +45,11 @@ def prior_diagnostics(climb_rows, y, sample_weight):
     pi_mined = float(y.mean()) if len(y) else 0.0
     rc_mask = np.array([r.get("slice") == "random_control" for r in climb_rows], bool)
     pi_rc = float(y[rc_mask].mean()) if rc_mask.any() else None
-    delta = calibrate.bayes_prior_shift(pi_mined, pi_rc)
+    pi_mined_weighted = float(calibrate.weighted_prevalence(y, sample_weight))
+    delta = calibrate.bayes_prior_shift(pi_mined_weighted, pi_rc)
     return {
         "pi_mined": pi_mined,
-        "pi_mined_weighted": float(calibrate.weighted_prevalence(y, sample_weight)),
+        "pi_mined_weighted": pi_mined_weighted,
         "pi_random_control": pi_rc,
         "pi_nat": pi_rc,
         "prior_shift_bayes_intercept": float(delta),
@@ -57,22 +58,25 @@ def prior_diagnostics(climb_rows, y, sample_weight):
 
 
 def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base_cal_path, canary_frac=0.2, seed=0,
-                     lang_balance_weight=False):
+                     lang_balance_weight=False, include_logit_p4=False):
     out_dir = Path(out_dir)
     rows = hillclimb.load_pool(pool_path)
     climb, canary = hillclimb.partition(rows, canary_frac=canary_frac, seed=seed)
     ci = np.where(climb)[0]
     cani = np.where(canary)[0]
     climb_rows = [rows[i] for i in ci]
-    inc = json.load(open(incumbent_score_path))
-    inc_p = np.asarray(inc["p"], float)
-    if len(inc_p) != len(rows):
-        raise SystemExit(f"incumbent score length {len(inc_p)} != pool rows {len(rows)}")
     y = np.array([r["y"] for r in climb_rows], int)
     fold = hillclimb.assign_folds(climb_rows, seed=seed)
     X43 = np.array([vf.vector(r["record"]) for r in rows], np.float32)
-    p4 = np.clip(inc_p, 1e-6, 1 - 1e-6)
-    X = np.hstack([logit(p4)[:, None], X43]).astype(np.float32)
+    if include_logit_p4:
+        inc = json.load(open(incumbent_score_path))
+        inc_p = np.asarray(inc["p"], float)
+        if len(inc_p) != len(rows):
+            raise SystemExit(f"incumbent score length {len(inc_p)} != pool rows {len(rows)}")
+        p4 = np.clip(inc_p, 1e-6, 1 - 1e-6)
+        X = np.hstack([logit(p4)[:, None], X43]).astype(np.float32)
+    else:
+        X = X43.astype(np.float32)
     Xc = X[ci]
     train_w = language_balance_weights(climb_rows) if lang_balance_weight else None
     margins_climb = np.zeros((5, len(ci)), np.float32)
@@ -92,17 +96,28 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     w_climb = hillclimb.propensity_weights(climb_rows)
     prior = prior_diagnostics(climb_rows, y, w_climb)
     oof_p, ens_climb, cals = calibrate.calibrate_ensemble(
-        margins_climb, y, fold, method="platt", sample_weight=w_climb, pi_nat=prior["pi_nat"],
+        margins_climb, y, fold, method="platt", sample_weight=w_climb, pi_nat=None,
     )
+    rc_check = calibrate.random_control_check(y, oof_p, climb_rows, tol=0.015)
+    if not rc_check["pass"]:
+        raise AssertionError(f"random_control calibration check failed: {rc_check}")
+    tail_check = calibrate.reliability_tail(y, oof_p, threshold=0.70)
     thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y, "fold": fold, "sample_weight": w_climb})
     thresholds.update({
         "pi_mined": prior["pi_mined"],
         "pi_mined_weighted": prior["pi_mined_weighted"],
         "pi_random_control": prior["pi_random_control"],
         "prior_shift_bayes_intercept": prior["prior_shift_bayes_intercept"],
-        "prior_shift_applied": prior["prior_shift_applied"],
+        "prior_shift_applied": False,
+        "prior_shift_diagnostic_only": True,
+        "prior_shift_reason": "weighted Platt already calibrates random_control slice; applying candidate shift fails random_control ±0.015 check",
+        "random_control_check": rc_check,
+        "random_control_mean_p": rc_check["mean_p"],
+        "random_control_gap": rc_check["gap"],
+        "tail_gt_070": tail_check,
         "sample_weighted_platt": True,
         "language_balance_weight": bool(lang_balance_weight),
+        "include_logit_p4": bool(include_logit_p4),
     })
     metrics = tc.report_block("direct_xgb_oof", climb_rows, oof_p, y)
     p_full = np.zeros(len(rows), np.float64)
@@ -115,12 +130,13 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     if bundle.exists():
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
-    base_dir = bundle / "base_4m"
-    base_dir.mkdir()
-    shutil.copy2(Path(base_4m_dir) / "model.ubj", base_dir / "model.ubj")
-    shutil.copy2(Path(base_4m_dir) / "pca.npz", base_dir / "pca.npz")
-    shutil.copy2(Path(base_4m_dir) / "meta.json", base_dir / "meta.json")
-    shutil.copy2(Path(base_cal_path), base_dir / "calibration.json")
+    if include_logit_p4:
+        base_dir = bundle / "base_4m"
+        base_dir.mkdir()
+        shutil.copy2(Path(base_4m_dir) / "model.ubj", base_dir / "model.ubj")
+        shutil.copy2(Path(base_4m_dir) / "pca.npz", base_dir / "pca.npz")
+        shutil.copy2(Path(base_4m_dir) / "meta.json", base_dir / "meta.json")
+        shutil.copy2(Path(base_cal_path), base_dir / "calibration.json")
     mdir = bundle / "models"
     mdir.mkdir()
     for k, clf in enumerate(models):
@@ -128,7 +144,9 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     bmeta = {
         "schema_version": 2, "model": "v2_direct_xgb_4m", "backbone": "direct_xgb",
         "bundle_type": "v2_direct_xgb", "feature_names": list(vf.FEATURE_NAMES), "max_len": 2048,
-        "base_dir": "base_4m", "models_dir": "models", "model_glob": "model*.ubj",
+        "base_dir": "base_4m" if include_logit_p4 else None,
+        "models_dir": "models", "model_glob": "model*.ubj",
+        "include_logit_p4": bool(include_logit_p4),
         "metrics": metrics, "gate4": None,
     }
     (bundle / "meta.json").write_text(json.dumps(bmeta, indent=1))
@@ -140,7 +158,13 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "pi_random_control": prior["pi_random_control"],
         "pi_nat": prior["pi_nat"],
         "prior_shift_bayes_intercept": prior["prior_shift_bayes_intercept"],
-        "prior_shift_applied": prior["prior_shift_applied"],
+        "prior_shift_applied": False,
+        "prior_shift_diagnostic_only": True,
+        "prior_shift_reason": thresholds.get("prior_shift_reason"),
+        "random_control_check": thresholds.get("random_control_check"),
+        "random_control_mean_p": thresholds.get("random_control_mean_p"),
+        "random_control_gap": thresholds.get("random_control_gap"),
+        "tail_gt_070": thresholds.get("tail_gt_070"),
         "tau_block": thresholds.get("tau_block"),
         "tau_audit": thresholds.get("tau_audit"),
         "tier": thresholds.get("tier"),
@@ -151,6 +175,10 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "active_threshold": thresholds.get("active_threshold"),
         "tau_audit_weighted_precision": thresholds.get("tau_audit_weighted_precision"),
         "tau_audit_weighted_wilson_lcb": thresholds.get("tau_audit_weighted_wilson_lcb"),
+        "random_control_mean_p": thresholds.get("random_control_mean_p"),
+        "random_control_gap": thresholds.get("random_control_gap"),
+        "tail_gt_070": thresholds.get("tail_gt_070"),
+        "include_logit_p4": bool(include_logit_p4),
         "wilson_only": True,
         "fitted_on": "climb_cv OOF direct_xgb propensity-weighted Platt + random_control prior shift",
     }
@@ -160,7 +188,8 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
     (out_dir / "oof.json").write_text(json.dumps({
         "ids": [rows[i]["id"] for i in ci], "p": oof_p.tolist(), "y": y.tolist(),
         "fold": fold.tolist(), "method": "platt", "sample_weight": w_climb.tolist(),
-        "pi_mined": prior["pi_mined"], "pi_random_control": prior["pi_random_control"],
+        "pi_mined": prior["pi_mined"], "pi_mined_weighted": prior["pi_mined_weighted"],
+        "pi_random_control": prior["pi_random_control"],
         "prior_shift_bayes_intercept": prior["prior_shift_bayes_intercept"]}))
     meta = {
         "backbone": "direct_xgb", "hidden": None, "pool": str(pool_path),
@@ -171,9 +200,10 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
         "calibration_diagnostics": calibration,
         "gate4": None, "peak_vram_gb": 0.0, "gates": None,
         "pool_ids": [r["id"] for r in rows], "features": list(vf.FEATURE_NAMES),
-        "direct_xgb": {"incumbent_score": str(incumbent_score_path), "models": 5,
+        "direct_xgb": {"incumbent_score": str(incumbent_score_path) if include_logit_p4 else None, "models": 5,
                        "max_depth": XGB_PARAMS["max_depth"],
-                       "lang_balance_weight": bool(lang_balance_weight)},
+                       "lang_balance_weight": bool(lang_balance_weight),
+                       "include_logit_p4": bool(include_logit_p4)},
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=1))
     print(f"direct_xgb trained oof PR-AUC={metrics['pr_auc']:.4f} tier={thresholds['tier']}", flush=True)
@@ -187,11 +217,13 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--canary-frac", type=float, default=0.2)
     ap.add_argument("--lang-balance-weight", action="store_true")
+    ap.add_argument("--include-logit-p4", action="store_true")
     args = ap.parse_args()
     if "holdout" in args.pool.lower():
         raise SystemExit("refusing holdout pool")
     train_direct_xgb(args.pool, args.incumbent_score, args.out_dir, ART / "final_4m", ART / "calibration.json",
-                     canary_frac=args.canary_frac, lang_balance_weight=args.lang_balance_weight)
+                     canary_frac=args.canary_frac, lang_balance_weight=args.lang_balance_weight,
+                     include_logit_p4=args.include_logit_p4)
 
 
 if __name__ == "__main__":

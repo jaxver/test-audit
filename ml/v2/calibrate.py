@@ -78,6 +78,45 @@ def apply_calibrator(cal, margins):
     return np.interp(m, cal["x"], cal["y"])
 
 
+def random_control_check(y, p, rows, tol=0.015):
+    y = np.asarray(y, int)
+    p = np.asarray(p, float)
+    mask = np.array([r.get("slice") == "random_control" for r in rows], bool)
+    if not mask.any():
+        return {"n": 0, "mean_p": None, "mean_y": None, "gap": None, "tolerance": tol, "pass": False}
+    mean_p = float(p[mask].mean())
+    mean_y = float(y[mask].mean())
+    gap = mean_p - mean_y
+    return {"n": int(mask.sum()), "mean_p": mean_p, "mean_y": mean_y, "gap": gap,
+            "tolerance": tol, "pass": bool(abs(gap) <= tol)}
+
+
+def reliability_tail(y, p, threshold=0.70, n_bins=5):
+    y = np.asarray(y, int)
+    p = np.asarray(p, float)
+    mask = p > threshold
+    if not mask.any():
+        return {"threshold": threshold, "n": 0, "mean_p": None, "mean_y": None,
+                "abs_gap": None, "ece": None, "bins": []}
+    yt, pt = y[mask], p[mask]
+    edges = np.linspace(threshold, 1.0 + 1e-9, n_bins + 1)
+    bins = []
+    ece = 0.0
+    for i in range(n_bins):
+        lo, hi = edges[i], edges[i + 1]
+        bm = (pt >= lo) & (pt < hi) if i < n_bins - 1 else (pt >= lo) & (pt <= hi)
+        if not bm.any():
+            continue
+        mp, my = float(pt[bm].mean()), float(yt[bm].mean())
+        w = float(bm.sum()) / float(len(pt))
+        ece += w * abs(mp - my)
+        bins.append({"lo": float(lo), "hi": float(hi), "n": int(bm.sum()),
+                     "mean_p": mp, "mean_y": my, "abs_gap": abs(mp - my)})
+    return {"threshold": threshold, "n": int(len(pt)), "mean_p": float(pt.mean()),
+            "mean_y": float(yt.mean()), "abs_gap": float(abs(pt.mean() - yt.mean())),
+            "ece": float(ece), "bins": bins}
+
+
 def fit_fold_calibrators(margins, y, fold, method="platt", sample_weight=None):
     """margins[k]: margin of fold-k model on every row. Calibrator k is fitted only on fold k rows."""
     y, fold = np.asarray(y, int), np.asarray(fold, int)
@@ -91,7 +130,8 @@ def fit_fold_calibrators(margins, y, fold, method="platt", sample_weight=None):
     return cals
 
 
-def calibrate_ensemble(margins, y, fold, method="platt", sample_weight=None, pi_nat=None):
+def calibrate_ensemble(margins, y, fold, method="platt", sample_weight=None, pi_nat=None,
+                       apply_prior_shift=False):
     """Returns (oof_p, ensemble_p, cals). oof_p[i] is fold(i)'s calibrated probability (OOF aligned);
     ensemble_p is the mean of the five calibrated probabilities for every row."""
     margins = [np.asarray(m, float) for m in margins]
@@ -99,8 +139,9 @@ def calibrate_ensemble(margins, y, fold, method="platt", sample_weight=None, pi_
     n = len(margins[0])
     w = _weights(n, sample_weight)
     cals = fit_fold_calibrators(margins, y, fold, method, sample_weight=w)
-    if pi_nat is not None and method == "platt":
-        delta = bayes_prior_shift(float(y.mean()) if len(y) else 0.0, pi_nat)
+    if apply_prior_shift and pi_nat is not None and method == "platt":
+        source_prev = weighted_prevalence(y, w) if w is not None else (float(y.mean()) if len(y) else 0.0)
+        delta = bayes_prior_shift(source_prev, pi_nat)
         if delta != 0.0:
             cals = [dict(cal, intercept=cal["intercept"] + delta) if cal["kind"] == "platt" else cal for cal in cals]
     per = np.stack([apply_calibrator(c, m) for c, m in zip(cals, margins)])
@@ -148,6 +189,7 @@ def thresholds_for_oof(oof):
         oof_p, ens, cals = calibrate_ensemble(
             oof["margins"], oof["y"], oof["fold"], oof.get("method", "platt"),
             sample_weight=sample_weight, pi_nat=oof.get("pi_nat"),
+            apply_prior_shift=oof.get("apply_prior_shift", False),
         )
         probs = ens if oof.get("use_ensemble", False) else oof_p
     else:
