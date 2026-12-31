@@ -1,0 +1,330 @@
+"""Unit tests for ml/mining/schemata_v3.py."""
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import schemata_v3 as sv
+
+_GLOBAL_COUNTER = 0
+
+
+def _load_temp_module(tmpdir: str, name: str, source: str):
+    path = Path(tmpdir) / f"{name}.py"
+    path.write_text(source, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(name, None)
+    return mod
+
+
+BRANCHY_SRC = """def branchy(x):
+    if x > 0:
+        return 1
+    return 2
+"""
+
+
+class TraceCoverageTests(unittest.TestCase):
+    def _branchy_module(self, tmp: str):
+        name = f"_schemata_v3_sut_{time.time_ns()}"
+        return _load_temp_module(tmp, name, BRANCHY_SRC)
+
+    def test_monitoring_trace_distinct_lines_and_clean_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = self._branchy_module(tmp)
+            first = mod.branchy.__code__.co_firstlineno
+            self.assertTrue(hasattr(sys, "monitoring"))
+            before = {i: sys.monitoring.get_tool(i) for i in range(6)}
+            covered = sv.trace_test_coverage_py(
+                [
+                    ("positive", lambda: mod.branchy(5)),
+                    ("negative", lambda: mod.branchy(-5)),
+                ],
+                [mod.branchy],
+            )
+            after = {i: sys.monitoring.get_tool(i) for i in range(6)}
+            self.assertEqual(set(covered), {"positive", "negative"})
+            self.assertEqual(covered["positive"], {first + 1, first + 2})
+            self.assertEqual(covered["negative"], {first + 1, first + 3})
+            self.assertNotEqual(covered["positive"], covered["negative"])
+            self.assertEqual(before, after)
+            self.assertNotIn("schemata-v3", after.values())
+
+    def test_settrace_fallback_distinct_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = self._branchy_module(tmp)
+            first = mod.branchy.__code__.co_firstlineno
+            with mock.patch.object(sv.sys, "version_info", (3, 11, 0)):
+                covered = sv.trace_test_coverage_py(
+                    {
+                        "positive": lambda: mod.branchy(5),
+                        "negative": lambda: mod.branchy(-5),
+                    },
+                    [mod.branchy],
+                )
+            self.assertEqual(covered["positive"], {first + 1, first + 2})
+            self.assertEqual(covered["negative"], {first + 1, first + 3})
+
+
+class ForkedMutantTests(unittest.TestCase):
+    def test_isolation_restores_target_and_hides_child_globals(self):
+        global _GLOBAL_COUNTER
+        _GLOBAL_COUNTER = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sut.py"
+            target.write_text("ORIGINAL", encoding="utf-8")
+            seen: list[str] = []
+
+            def runner():
+                global _GLOBAL_COUNTER
+                _GLOBAL_COUNTER += 1
+                content = target.read_text(encoding="utf-8")
+                seen.append(content)
+                print(f"content={content} counter={_GLOBAL_COUNTER}")
+                return 7
+
+            result = sv.run_forked_mutant(target, "MUTATED", runner, timeout_sec=5.0)
+            self.assertEqual(result["returncode"], 7)
+            self.assertIn("content=MUTATED", result["stdout"])
+            self.assertIn("counter=1", result["stdout"])
+            self.assertEqual(_GLOBAL_COUNTER, 0)
+            self.assertEqual(seen, [])
+            self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL")
+
+    def test_dormant_env_var_switch_for_preinstrumented_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sut.py"
+            target.write_text("ORIGINAL", encoding="utf-8")
+            prior = os.environ.get(sv.TESTAUDIT_MUTANT_ID_ENV)
+
+            def runner():
+                print(os.environ.get(sv.TESTAUDIT_MUTANT_ID_ENV, ""))
+                return 0
+
+            result = sv.run_forked_mutant(
+                target, None, runner, timeout_sec=5.0, mutant_id="slot-9"
+            )
+            self.assertEqual(result["returncode"], 0)
+            self.assertEqual(result["stdout"].strip(), "slot-9")
+            self.assertEqual(os.environ.get(sv.TESTAUDIT_MUTANT_ID_ENV), prior)
+            self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL")
+
+    def test_timeout_kills_child_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sut.py"
+            target.write_text("ORIGINAL", encoding="utf-8")
+            pid_file = Path(tmp) / "grandchild.pid"
+
+            def runner():
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"]
+                )
+                pid_file.write_text(str(proc.pid), encoding="utf-8")
+                time.sleep(30)
+                return 0
+
+            start = time.monotonic()
+            result = sv.run_forked_mutant(target, "MUTATED", runner, timeout_sec=0.4)
+            elapsed = time.monotonic() - start
+            self.assertTrue(result["timed_out"])
+            self.assertEqual(result["returncode"], 124)
+            self.assertLess(elapsed, 5.0)
+            gpid = int(pid_file.read_text(encoding="utf-8"))
+            alive = True
+            try:
+                for _ in range(100):
+                    try:
+                        os.kill(gpid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.02)
+            finally:
+                if alive:
+                    try:
+                        os.kill(gpid, 9)
+                    except OSError:
+                        pass
+            self.assertFalse(alive, "grandchild in child process group survived timeout kill")
+            self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL")
+
+
+class FaultMatrixTests(unittest.TestCase):
+    def _sites(self):
+        return [
+            sv.MutantSite("s_std", "src/mod.py", 10, "return-default"),
+            sv.MutantSite("s_crash", "src/mod.py", 12, "return-default"),
+            sv.MutantSite(
+                "s_guard",
+                "src/mod.py",
+                20,
+                "condition",
+                is_guard_fallthrough=True,
+                guard_return_site_id="s_guard_ret",
+            ),
+            sv.MutantSite("s_guard_ret", "src/mod.py", 21, "return-constant"),
+        ]
+
+    def test_standard_rule_assert_kill_checks_but_plain_crash_does_not(self):
+        matrix = sv.FaultMatrix(
+            self._sites(),
+            outcomes={
+                "T1": {
+                    "s_std": "ASSERT_KILL",
+                    "s_crash": "CRASH_KILL",
+                    "s_guard": "NOT_REACHED",
+                    "s_guard_ret": "NOT_REACHED",
+                }
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        self.assertEqual(res["checked_reasons"].get("s_std"), "assert_kill")
+        self.assertNotIn("s_crash", res["checked_sites"])
+        self.assertIn("s_crash", res["unchecked_outcomes"])
+
+    def test_guard_fallthrough_credited_when_same_test_assert_kills_return(self):
+        matrix = sv.FaultMatrix(
+            self._sites(),
+            outcomes={
+                "T1": {
+                    "s_std": "SURVIVED",
+                    "s_crash": "NOT_REACHED",
+                    "s_guard": "CRASH_KILL",
+                    "s_guard_ret": "ASSERT_KILL",
+                }
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        self.assertEqual(
+            res["checked_reasons"].get("s_guard"), "guard_fallthrough_credit"
+        )
+        self.assertIn("s_guard", res["checked_sites"])
+        self.assertEqual(res["checked_by"]["s_guard"], ["T1"])
+        self.assertNotIn("s_guard", res["unchecked_outcomes"])
+
+    def test_guard_fallthrough_not_credited_when_return_killed_by_other_test(self):
+        matrix = sv.FaultMatrix(
+            self._sites(),
+            outcomes={
+                "T1": {
+                    "s_std": "NOT_REACHED",
+                    "s_crash": "NOT_REACHED",
+                    "s_guard": "CRASH_KILL",
+                    "s_guard_ret": "NOT_REACHED",
+                },
+                "T2": {
+                    "s_std": "NOT_REACHED",
+                    "s_crash": "NOT_REACHED",
+                    "s_guard": "NOT_REACHED",
+                    "s_guard_ret": "ASSERT_KILL",
+                },
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        self.assertNotIn("s_guard", res["checked_sites"])
+        self.assertIn("s_guard", res["unchecked_outcomes"])
+
+    def test_guard_fallthrough_not_credited_when_return_survived(self):
+        matrix = sv.FaultMatrix(
+            self._sites(),
+            outcomes={
+                "T1": {
+                    "s_std": "NOT_REACHED",
+                    "s_crash": "NOT_REACHED",
+                    "s_guard": "CRASH_KILL",
+                    "s_guard_ret": "SURVIVED",
+                }
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        self.assertNotIn("s_guard", res["checked_sites"])
+        self.assertIn("s_guard", res["unchecked_outcomes"])
+
+    def test_redundant_tests_and_unique_killers(self):
+        sites = [
+            sv.MutantSite("s1", "src/mod.py", 1, "op1"),
+            sv.MutantSite("s2", "src/mod.py", 2, "op2"),
+            sv.MutantSite("s3", "src/mod.py", 3, "op3"),
+        ]
+        matrix = sv.FaultMatrix(
+            sites,
+            outcomes={
+                "T_unique_1": {"s1": "ASSERT_KILL", "s2": "ASSERT_KILL", "s3": "SURVIVED"},
+                "T_duplicate": {"s1": "ASSERT_KILL", "s2": "NOT_REACHED", "s3": "NOT_REACHED"},
+                "T_unique_2": {"s1": "NOT_REACHED", "s2": "SURVIVED", "s3": "ASSERT_KILL"},
+                "T_nonreaching": {"s1": "NOT_REACHED", "s2": "NOT_REACHED", "s3": "NOT_REACHED"},
+            },
+        )
+        res = sv.evaluate_matrix(matrix)
+        marginal = res["marginal_unique_assert_kills"]
+        self.assertEqual(marginal["T_unique_1"], 1)
+        self.assertEqual(marginal["T_duplicate"], 0)
+        self.assertEqual(marginal["T_unique_2"], 1)
+        self.assertEqual(marginal["T_nonreaching"], 0)
+        self.assertEqual(res["redundant_tests"], ["T_duplicate"])
+        self.assertEqual(res["reached_sites"]["T_nonreaching"], 0)
+
+
+class ClampTimeoutAndBuildersTests(unittest.TestCase):
+    def test_clamp_timeout(self):
+        self.assertEqual(sv.clamp_timeout(1.0), 3.0)
+        self.assertEqual(sv.clamp_timeout(0.1), 2.0)
+        self.assertEqual(sv.clamp_timeout(100.0), 60.0)
+        self.assertEqual(sv.clamp_timeout(2.0, mult=2.0), 4.0)
+        self.assertEqual(sv.clamp_timeout(2.0, mult=5.0), 10.0)
+
+    def test_clamp_timeout_rejects_invalid_multiplier(self):
+        for bad in (1.99, 5.01, 0.0, -3.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                sv.clamp_timeout(1.0, mult=bad)
+        with self.assertRaises(ValueError):
+            sv.clamp_timeout(0.0)
+
+    def test_rust_command_builders(self):
+        self.assertEqual(sv.build_rust_compile_cmd(), ["cargo", "test", "--no-run"])
+        self.assertEqual(
+            sv.build_rust_test_cmd("target/debug/deps/demo-abcd", "mod::test_x"),
+            ["target/debug/deps/demo-abcd", "mod::test_x", "--exact", "--nocapture"],
+        )
+
+    def test_csharp_command_builders(self):
+        self.assertEqual(
+            sv.build_csharp_build_cmd("proj.csproj"),
+            ["dotnet", "build", "proj.csproj", "--no-incremental"],
+        )
+        self.assertEqual(
+            sv.build_csharp_test_cmd("proj.csproj", "FullyQualifiedName~Ns.Test"),
+            [
+                "dotnet",
+                "test",
+                "proj.csproj",
+                "--no-build",
+                "--filter",
+                "FullyQualifiedName~Ns.Test",
+            ],
+        )
+
+    def test_vitest_command_builder(self):
+        self.assertEqual(
+            sv.build_vitest_cmd("src/foo.test.ts", "handles empty"),
+            ["vitest", "run", "src/foo.test.ts", "-t", "handles empty"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
