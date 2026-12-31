@@ -319,6 +319,16 @@ CLEAN_DROP = {
 }
 CLEAN_EXTRA = ["clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio"]
 V2_CLEAN_FEATURE_NAMES = [n for n in V2_FEATURE_NAMES if n not in CLEAN_DROP] + CLEAN_EXTRA
+V22_EXTRA = [
+    "v22_wildcard_mock_verify",
+    "v22_stateful_observer_assert",
+    "v22_guarded_or_unawaited_assert",
+    "v22_delegated_helper_assert",
+    "v22_read_mock_verify",
+    "v22_reflection_metadata_only",
+    "v22_constructor_getter_tautology",
+]
+V22_CLEAN_FEATURE_NAMES = list(V2_CLEAN_FEATURE_NAMES) + V22_EXTRA
 
 
 def taint_features(taint):
@@ -352,6 +362,13 @@ def v2_feature_dict(rec):
     out["clean_ret_value_per_sut_branch"] = num("sut_ret_value_assert_count") / max(1.0, num("sut_branch_count"))
     out["clean_asserts_per_sut_line"] = assertions / max(1.0, float(sut_lines))
     out["clean_test_to_sut_ratio"] = float(len(test_text)) / max(1.0, float(len(sut)))
+    out["v22_wildcard_mock_verify"] = math.log1p(num("wildcard_mock_verify_count"))
+    out["v22_stateful_observer_assert"] = math.log1p(num("sut_stateful_observer_assert_count"))
+    out["v22_guarded_or_unawaited_assert"] = math.log1p(num("guarded_or_unawaited_assert_count"))
+    out["v22_delegated_helper_assert"] = math.log1p(num("delegated_helper_assert_count"))
+    out["v22_read_mock_verify"] = math.log1p(num("read_mock_verify_count"))
+    out["v22_reflection_metadata_only"] = float(bool(taint.get("reflection_metadata_only")))
+    out["v22_constructor_getter_tautology"] = float(bool(taint.get("constructor_getter_tautology")))
     return out
 
 
@@ -643,7 +660,7 @@ class Model:
         if self.schema_version != 2:
             raise SystemExit(f"unsupported schema_version: {self.schema_version}")
         self.feature_names = list(self.meta.get("feature_names") or V2_FEATURE_NAMES)
-        valid_names = set(V2_FEATURE_NAMES) | set(V2_CLEAN_FEATURE_NAMES)
+        valid_names = set(V2_FEATURE_NAMES) | set(V2_CLEAN_FEATURE_NAMES) | set(V22_CLEAN_FEATURE_NAMES)
         unknown = [n for n in self.feature_names if n not in valid_names]
         if unknown:
             raise SystemExit(f"unknown feature names: {unknown}")
