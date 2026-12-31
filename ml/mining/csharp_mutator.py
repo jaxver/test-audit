@@ -810,7 +810,7 @@ def generate_cs_schemata(src: str, mutants: list[dict[str, Any]]) -> tuple[str, 
             kw = "if" if not chain else "else if"
             chain.append(f"{indent}{kw} (__TestAuditCov.Slot == {slot}) {{ {mut_stmt} }}{nl}")
             entries.append({**m, "slot": slot})
-        chain.append(f"{indent}else if (__TestAuditCov.Slot == -1) {{ __TestAuditCov.Hit({ln}); {stripped} }}{nl}")
+        chain.append(f"{indent}else if (__TestAuditCov.Slot == -1 || __TestAuditCov.Slot == 0) {{ __TestAuditCov.Hit({ln}); {stripped} }}{nl}")
         chain.append(f"{indent}else {{ {stripped} }}{nl}")
         out_lines[ln - 1] = "".join(chain)
     if not entries:
