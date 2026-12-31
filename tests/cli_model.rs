@@ -133,3 +133,83 @@ fn check_with_unreachable_model_endpoint_exits_two() {
     assert_eq!(code, 2, "{}", out);
     assert!(out.contains("model request failed"), "{}", out);
 }
+
+#[test]
+fn model_tier_fast_auto_resolves_bundle() {
+    let dir = fixture("tier_fast");
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .args(["--root", dir.to_str().unwrap(), "--check", "tests/test_add.py", "--model-tier", "fast"])
+        .output()
+        .unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let code = out.status.code().unwrap();
+    assert!(code == 0 || code == 1, "expected 0/1 for --model-tier fast, got {code}: {combined}");
+    assert!(combined.contains("model audit warning(s)") || combined.contains("model tier block"), "{combined}");
+}
+
+#[test]
+fn model_tier_invalid_exits_two() {
+    let dir = fixture("tier_bad");
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .args(["--root", dir.to_str().unwrap(), "--check", "tests/test_add.py", "--model-tier", "ultra"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code().unwrap(), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid --model-tier"));
+}
+
+#[test]
+fn model_tier_cascade_missing_dir_exits_two() {
+    let dir = fixture("tier_missing");
+    let missing = dir.join("no_such_neural_dir");
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .args([
+            "--root", dir.to_str().unwrap(),
+            "--check", "tests/test_add.py",
+            "--model-tier", "cascade",
+            "--neural-model-dir", missing.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code().unwrap(), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--neural-model-dir directory not found"));
+}
+
+#[test]
+fn model_tier_deep_fallback_script_protocol() {
+    let dir = fixture("tier_deep");
+    let model_dir = dir.join("neural_stub");
+    fs::create_dir_all(&model_dir).unwrap();
+    let stub = dir.join("stub_scorer.py");
+    fs::write(
+        &stub,
+        "import json, sys\n\
+         recs = json.load(sys.stdin)\n\
+         out = [{'file_path': r['file_path'], 'test_id': r['test_id'], 'defect_probability': 0.91, 'category': 'model-audit', 'tier': 'audit'} for r in recs]\n\
+         print(json.dumps(out))\n",
+    ).unwrap();
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .env("TEST_AUDIT_NEURAL_SCRIPT", &stub)
+        .args([
+            "--root", dir.to_str().unwrap(),
+            "--check", "tests/test_add.py",
+            "--model-tier", "deep",
+            "--neural-model-dir", model_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let code = out.status.code().unwrap();
+    // On default build (no `neural` feature), stub runs and emits audit warning;
+    // on `--features neural` build, candle expects student.safetensors and exits 2 cleanly.
+    if cfg!(feature = "neural") {
+        assert_eq!(code, 2, "{combined}");
+    } else {
+        assert_eq!(code, 0, "{combined}");
+        assert!(combined.contains("WARN tests/test_add.py test_add [model-audit]"), "{combined}");
+    }
+}
