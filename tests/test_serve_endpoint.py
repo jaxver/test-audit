@@ -268,6 +268,44 @@ class TestServeEndpoint(unittest.TestCase):
                              scorer.score([empty])[0]["defect_probability"])
             self.assertFalse(np.allclose(se.v2_vector(rec), se.v2_vector(empty)))
 
+    def test_v2_direct_xgb_bundle_scores_with_base_4m_and_fold_models(self):
+        from xgboost import XGBClassifier
+
+        rng = np.random.default_rng(3)
+        base = XGBClassifier(n_estimators=3, max_depth=2, eval_metric="logloss").fit(
+            rng.normal(size=(30, 768 + 33 + 1 + 16)).astype(np.float32), (rng.random(30) < 0.3).astype(int))
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "bundle"
+            base_dir = bundle / "base_4m"
+            mdir = bundle / "models"
+            base_dir.mkdir(parents=True)
+            mdir.mkdir()
+            base.save_model(str(base_dir / "model.ubj"))
+            np.savez(base_dir / "pca.npz", mean=np.zeros(768, np.float32),
+                     components=rng.normal(size=(16, 768)).astype(np.float32))
+            (base_dir / "meta.json").write_text(json.dumps({"model": "4M_test"}))
+            (base_dir / "calibration.json").write_text(json.dumps({"platt_coef": 0.9, "platt_intercept": 0.1}))
+            for k in range(2):
+                clf = XGBClassifier(n_estimators=3, max_depth=2, eval_metric="logloss").fit(
+                    rng.normal(size=(30, 44)).astype(np.float32), (rng.random(30) < 0.4).astype(int))
+                clf.save_model(str(mdir / f"model{k}.ubj"))
+            (bundle / "meta.json").write_text(json.dumps({
+                "schema_version": 2, "model": "v2_direct_xgb_test", "bundle_type": "v2_direct_xgb",
+                "feature_names": se.V2_FEATURE_NAMES, "base_dir": "base_4m", "models_dir": "models"}))
+            cals = [{"kind": "platt", "coef": 0.6, "intercept": -0.2},
+                    {"kind": "platt", "coef": 0.8, "intercept": 0.1}]
+            (bundle / "calibration.json").write_text(json.dumps({
+                "calibrators": cals, "tau_audit": 0.5, "tau_block": None}))
+            scorer = se.Model(bundle, bundle / "calibration.json", encoder=self._fake_v1_encoder())
+            self.assertEqual(scorer.bundle_type, "v2_direct_xgb")
+            rec = _base_rec()
+            out = scorer.score([rec])
+            self.assertTrue(np.isfinite(out[0]["defect_probability"]))
+            rec2 = _base_rec(test_id="test_other", test_code_normalized="def test_other():\n    assert compute(2) == 3")
+            batch = scorer.score([rec, rec2])
+            self.assertLess(abs(batch[0]["defect_probability"] - out[0]["defect_probability"]), 1e-6)
+            self.assertLess(abs(batch[1]["defect_probability"] - scorer.score([rec2])[0]["defect_probability"]), 1e-6)
+
     def test_validate_records_v2_defaults_and_schema_mismatch(self):
         rec = _base_rec()
         rec.pop("taint_signals")
