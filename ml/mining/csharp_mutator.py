@@ -196,6 +196,23 @@ def classify_dotnet_outcome(
     return "C"
 
 
+def _cs_all_outcome(rec: dict[str, Any], m: dict[str, Any], outcome: str) -> dict[str, Any] | None:
+    """Behavioral-only all_mutant_outcomes entry for one evaluated covered mutant."""
+    if not m.get("is_vb"):
+        return None
+    verdict = {"S": "SURVIVED", "A": "ASSERT_KILL", "C": "CRASH_KILL"}.get(outcome)
+    if not verdict:
+        return None
+    return {
+        "file": str(rec.get("sut_file_path") or ""),
+        "line": m.get("line"),
+        "op": str(m.get("op") or ""),
+        "before": str(m.get("before") or "")[:500],
+        "after": str(m.get("after") or "")[:500],
+        "verdict": verdict,
+    }
+
+
 def _replace_outside_strings(line: str, old: str, new: str, *, word_boundary: bool = False) -> str | None:
     """Replace the first occurrence of `old` outside C# string/char literals and // comments."""
     n = len(line)
@@ -647,6 +664,7 @@ def run_repo(
 
         s_cnt = a_cnt = c_cnt = inv_cnt = vb_valid = ret_valid = ret_survived = del_assert_kills = 0
         surviving_diffs: list[dict[str, Any]] = []
+        all_mutant_outcomes: list[dict[str, Any]] = []
         covered_lines: set[int] = set()
         test_file = str(rec.get("file_path") or "")
         test_span = rec.get("span")
@@ -721,6 +739,9 @@ def run_repo(
                                     inv_cnt += 1
                                     continue
                                 if m["is_vb"]:
+                                    entry = _cs_all_outcome(rec, m, outcome)
+                                    if entry:
+                                        all_mutant_outcomes.append(entry)
                                     vb_valid += 1
                                     if m["is_ret"]:
                                         ret_valid += 1
@@ -764,6 +785,7 @@ def run_repo(
             test_selector=rec["test_selector"],
         )
         stats["covered_mutant_lines"] = len(covered_lines)
+        stats["all_mutant_outcomes"] = all_mutant_outcomes
         if label is not None:
             row = {
                 "repo_id": repo_id,
