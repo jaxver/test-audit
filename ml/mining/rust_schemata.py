@@ -21,9 +21,20 @@ from pathlib import Path
 from typing import Any
 
 HELPER_FN_NAME = "__testaudit_mutant_id"
+COV_HELPER_FN_NAME = "__testaudit_cov_hit"
 MUTANT_ENV_VAR = "TESTAUDIT_MUTANT_ID"
+COV_FILE_ENV_VAR = "TESTAUDIT_COV_FILE"
 DEFAULT_MAX_ARMS_PER_CHUNK = 48
 MAX_COMPILE_PRUNE_ROUNDS = 6
+
+KILL_MATRIX_SURVIVED = "SURVIVED"
+KILL_MATRIX_ASSERT_KILL = "ASSERT_KILL"
+KILL_MATRIX_CRASH_OR_TIMEOUT = "CRASH_OR_TIMEOUT"
+KILL_MATRIX_OUTCOMES = (
+    KILL_MATRIX_SURVIVED,
+    KILL_MATRIX_ASSERT_KILL,
+    KILL_MATRIX_CRASH_OR_TIMEOUT,
+)
 
 SCHEMATA_ALLOW = (
     "#[allow(unreachable_code, unreachable_patterns, unused_variables, unused_mut, "
@@ -41,7 +52,211 @@ HELPER_RUST = (
     "            .unwrap_or(0)\n"
     "    })\n"
     "}\n"
+    "#[doc(hidden)]\n"
+    "#[allow(dead_code)]\n"
+    f"pub(crate) fn {COV_HELPER_FN_NAME}(site_id: usize) {{\n"
+    f"    if {HELPER_FN_NAME}() != 0 {{\n"
+    "        return;\n"
+    "    }\n"
+    f'    if let Ok(path) = std::env::var("{COV_FILE_ENV_VAR}") {{\n'
+    "        if path.is_empty() {\n"
+    "            return;\n"
+    "        }\n"
+    "        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();\n"
+    "        let set = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));\n"
+    "        let mut guard = match set.lock() {\n"
+    "            Ok(g) => g,\n"
+    "            Err(e) => e.into_inner(),\n"
+    "        };\n"
+    "        if guard.insert(site_id) {\n"
+    "            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {\n"
+    "                use std::io::Write;\n"
+    '                let _ = writeln!(f, "{site_id}");\n'
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
 )
+
+_RUST_CAPACITY_RE = re.compile(
+    r"\b(?:Vec|HashMap|String)::with_capacity\s*\(",
+)
+_RUST_LOG_MACRO_RE = re.compile(
+    r"\b(?:tracing|log)::(?:debug|trace|info)!\s*\(",
+)
+_RUST_STDIO_MACRO_RE = re.compile(
+    r"\b(?:eprintln|println)!\s*\(",
+)
+
+
+def classify_benign_rust_mutant(
+    mutant_or_before: dict[str, Any] | str,
+    after: str = "",
+    *,
+    line_text: str = "",
+) -> str | None:
+    """Return a benign tag if a Rust mutant only affects capacity hints or logging/stdio."""
+    if isinstance(mutant_or_before, dict):
+        before = str(mutant_or_before.get("before") or "")
+        repl = str(
+            after
+            or mutant_or_before.get("after")
+            or mutant_or_before.get("replacement")
+            or ""
+        )
+        ctx = str(line_text or mutant_or_before.get("line_text") or "")
+    else:
+        before = str(mutant_or_before or "")
+        repl = str(after or "")
+        ctx = str(line_text or "")
+
+    pair_blob = f"{before}\n{repl}"
+    if _RUST_CAPACITY_RE.search(pair_blob):
+        return "capacity_hint"
+    if _RUST_LOG_MACRO_RE.search(pair_blob):
+        return "logging_stmt"
+    if _RUST_STDIO_MACRO_RE.search(pair_blob):
+        return "stdio_print"
+
+    # When cargo-mutants omits `before`, inspect the target source line only if replacement
+    # is empty/unit/no-op or matches a capacity/log/stdio call itself.
+    if not before.strip() and ctx.strip():
+        repl_s = repl.strip()
+        is_noop_like = repl_s in ("", "()", "Default::default()", "Vec::new()", "HashMap::new()", "String::new()")
+        if _RUST_CAPACITY_RE.search(ctx) and (is_noop_like or "with_capacity" in ctx):
+            return "capacity_hint"
+        if _RUST_LOG_MACRO_RE.search(ctx) and is_noop_like:
+            return "logging_stmt"
+        if _RUST_STDIO_MACRO_RE.search(ctx) and is_noop_like:
+            return "stdio_print"
+    return None
+
+
+def build_cargo_no_run_cmd(
+    *,
+    package_name: str | None = None,
+    lib_only: bool = False,
+) -> list[str]:
+    """Build compile-once cargo command emitting compiler-artifact JSON."""
+    cmd = ["cargo", "test"]
+    if lib_only:
+        cmd.append("--lib")
+    if package_name:
+        cmd += ["-p", package_name]
+    cmd += ["--no-run", "--message-format=json"]
+    return cmd
+
+
+def build_rust_binary_test_cmd(
+    test_bin: str,
+    test_name: str,
+    *,
+    nocapture: bool = True,
+    test_threads: int | None = None,
+) -> list[str]:
+    """Build direct compiled test-binary invocation (no cargo overhead per probe)."""
+    cmd = [str(test_bin), str(test_name), "--exact"]
+    if nocapture:
+        cmd.append("--nocapture")
+    if test_threads is not None:
+        cmd.append(f"--test-threads={int(test_threads)}")
+    return cmd
+
+
+def load_reached_site_ids(cov_file: Path) -> set[int]:
+    """Parse site IDs recorded by __testaudit_cov_hit into a set of ints."""
+    if not cov_file.is_file():
+        return set()
+    reached: set[int] = set()
+    for raw in cov_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        tok = raw.strip()
+        if not tok:
+            continue
+        if "\t" in tok:
+            tok = tok.rsplit("\t", 1)[-1].strip()
+        if tok.isdigit():
+            reached.add(int(tok))
+    return reached
+
+
+def filter_mutants_by_reachability(
+    items: list[Any],
+    reached_site_ids: set[int],
+    *,
+    site_id_fn: Any = None,
+) -> tuple[list[Any], int]:
+    """Keep only sites present in reached_site_ids; return (kept, discarded_count)."""
+    kept: list[Any] = []
+    discarded = 0
+    for idx, item in enumerate(items):
+        if callable(site_id_fn):
+            sid = int(site_id_fn(item))
+        elif isinstance(item, dict):
+            sid = int(item.get("site_id", item.get("slot", idx + 1)))
+        elif hasattr(item, "slot"):
+            sid = int(item.slot)
+        else:
+            sid = idx + 1
+        if sid in reached_site_ids:
+            kept.append(item)
+        else:
+            discarded += 1
+    return kept, discarded
+
+
+def outcome_to_matrix_cell(summary: str, kill_kind: str | None) -> str:
+    """Map schemata outcome (summary, kill_kind) into {SURVIVED, ASSERT_KILL, CRASH_OR_TIMEOUT}."""
+    if summary == "MissedMutant" or summary == KILL_MATRIX_SURVIVED:
+        return KILL_MATRIX_SURVIVED
+    if summary == "Timeout" or summary == KILL_MATRIX_CRASH_OR_TIMEOUT:
+        return KILL_MATRIX_CRASH_OR_TIMEOUT
+    if summary == "CaughtMutant":
+        return KILL_MATRIX_ASSERT_KILL if kill_kind == "A" else KILL_MATRIX_CRASH_OR_TIMEOUT
+    if summary == KILL_MATRIX_ASSERT_KILL:
+        return KILL_MATRIX_ASSERT_KILL
+    return KILL_MATRIX_CRASH_OR_TIMEOUT
+
+
+def build_kill_matrix(
+    test_names: list[str],
+    site_ids: list[str],
+    cell_outcomes: dict[tuple[str, str], str],
+    *,
+    reached_by_test: dict[str, set[str]] | None = None,
+    language: str = "rust",
+) -> dict[str, Any]:
+    """Build multi-test kill matrix K[T_i, m_j] over {SURVIVED, ASSERT_KILL, CRASH_OR_TIMEOUT}."""
+    matrix: dict[str, dict[str, str]] = {}
+    counts = {c: 0 for c in KILL_MATRIX_OUTCOMES}
+    unreached_cells = 0
+    for t_name in test_names:
+        row: dict[str, str] = {}
+        t_reach = reached_by_test.get(t_name) if reached_by_test is not None else None
+        for sid in site_ids:
+            cell = cell_outcomes.get((t_name, sid))
+            if cell is None:
+                if t_reach is not None and sid not in t_reach:
+                    unreached_cells += 1
+                continue
+            if cell not in KILL_MATRIX_OUTCOMES:
+                raise ValueError(f"Invalid kill matrix cell outcome: {cell!r}")
+            row[sid] = cell
+            counts[cell] += 1
+        matrix[t_name] = row
+    return {
+        "schema_version": "v3.2",
+        "language": language,
+        "tests": list(test_names),
+        "mutants": list(site_ids),
+        "matrix": matrix,
+        "counts": counts,
+        "unreached_cells": unreached_cells,
+    }
+
+
+def serialize_kill_matrix(matrix: dict[str, Any]) -> str:
+    """Serialize kill matrix deterministically as JSON."""
+    return json.dumps(matrix, sort_keys=True)
 
 _RAW_STR_START_RE = re.compile(r'b?r(#*)"')
 _RUST_ASSERT_LOG_RE = re.compile(
@@ -307,7 +522,8 @@ def _render_match_block(
         ranges.append(ArmRange(slot=slot, start_line=cur_line, end_line=end_line, mutant=mutant))
         lines_out.append(arm_text)
         cur_line = end_line
-    lines_out.append(f"_ => {{\n{orig_body}\n}}\n}}\n")
+    cov_calls = "".join(f"crate::{COV_HELPER_FN_NAME}({slot});\n" for slot, _ms, _me, _m in entries)
+    lines_out.append(f"_ => {{\n{cov_calls}{orig_body}\n}}\n}}\n")
     cur_line += lines_out[-1].count("\n")
     return "".join(lines_out), ranges, cur_line
 
@@ -604,7 +820,7 @@ def _run_slots_batch(
             "set -u\n"
             f'BIN="$1"\nSEL="$2"\nOUT="{out_dir_cont}"\nTO="$3"\nshift 3\n'
             'for SLOT in "$@"; do\n'
-            f'  {MUTANT_ENV_VAR}="$SLOT" /usr/bin/timeout -k 3 "$TO" "$BIN" --exact "$SEL" --test-threads=1 >"$OUT/s_${{SLOT}}.log" 2>&1\n'
+            f'  {MUTANT_ENV_VAR}="$SLOT" /usr/bin/timeout -k 3 "$TO" "$BIN" "$SEL" --exact --nocapture --test-threads=1 >"$OUT/s_${{SLOT}}.log" 2>&1\n'
             '  RC=$?\n'
             '  printf "%s\\t%s\\n" "$SLOT" "$RC" >>"$OUT/results.tsv"\n'
             "done\n"
@@ -756,11 +972,10 @@ def run_schemata_for_test(
             if not arm_ranges:
                 break
             sut_path.write_text(rendered, encoding="utf-8")
-            cmd = ["cargo", "test", "--no-run", "--message-format=json"]
-            if pkg_name:
-                cmd[2:2] = ["-p", pkg_name]
-            if helper_rel.endswith("src/lib.rs") and not has_main and "::" in test_selector:
-                cmd.insert(2, "--lib")
+            cmd = build_cargo_no_run_cmd(
+                package_name=pkg_name,
+                lib_only=bool(helper_rel.endswith("src/lib.rs") and not has_main and "::" in test_selector),
+            )
             proc = _run_cargo(
                 cmd,
                 repo_dir,
@@ -811,6 +1026,184 @@ def run_schemata_for_test(
         if slot_outcomes is None:
             return False, [], filtered, "baseline_not_runnable"
         return True, pruned_outcomes + slot_outcomes, filtered, "ok"
+    finally:
+        sut_path.write_bytes(orig_sut)
+        if not inject_here:
+            helper_path.write_bytes(orig_helper)
+
+
+def run_reachability_pretrace(
+    test_bin: str,
+    test_names: list[str],
+    repo_dir: Path,
+    *,
+    per_test_timeout: int = 30,
+    build_jobs: int = 2,
+    sandbox_docker: bool = False,
+    docker_image: str = "postgres:17",
+) -> dict[str, set[int]]:
+    """Run E = 1 reachability pre-trace (TESTAUDIT_MUTANT_ID=0, TESTAUDIT_COV_FILE=<path>) per test."""
+    reached_map: dict[str, set[int]] = {}
+    with tempfile.TemporaryDirectory(prefix="rscovtrace_") as tmp:
+        tmp_path = Path(tmp)
+        for idx, t_name in enumerate(test_names):
+            cov_host = tmp_path / f"cov_{idx}.txt"
+            cov_env_path = f"/covtrace/cov_{idx}.txt" if sandbox_docker else str(cov_host)
+            bin_cmd = build_rust_binary_test_cmd(test_bin, t_name, nocapture=True, test_threads=1)
+            if sandbox_docker:
+                cmd = _docker_prefix(
+                    repo_dir,
+                    build_jobs=build_jobs,
+                    docker_image=docker_image,
+                    extra_mounts=[(tmp_path, "/covtrace", False)],
+                )
+                cmd += [
+                    "-k",
+                    "3",
+                    str(per_test_timeout),
+                    "env",
+                    f"{MUTANT_ENV_VAR}=0",
+                    f"{COV_FILE_ENV_VAR}={cov_env_path}",
+                    *bin_cmd,
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=per_test_timeout + 15)
+            else:
+                env = build_rust_env(build_jobs)
+                env[MUTANT_ENV_VAR] = "0"
+                env[COV_FILE_ENV_VAR] = cov_env_path
+                proc = subprocess.run(
+                    bin_cmd,
+                    cwd=repo_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=per_test_timeout,
+                )
+            if proc.returncode == 0:
+                reached_map[t_name] = load_reached_site_ids(cov_host)
+            else:
+                reached_map[t_name] = set()
+    return reached_map
+
+
+def run_schemata_matrix_for_tests(
+    repo_dir: Path,
+    sut_file: str,
+    test_names: list[str],
+    listed_mutants: list[dict[str, Any]],
+    *,
+    build_jobs: int = 2,
+    per_mutant_timeout: int = 30,
+    compile_timeout: int = 300,
+    sandbox_docker: bool = False,
+    docker_image: str = "postgres:17",
+    max_arms: int = DEFAULT_MAX_ARMS_PER_CHUNK,
+    test_files: dict[str, str] | None = None,
+    test_spans: dict[str, list[int] | None] | None = None,
+) -> tuple[bool, dict[str, Any], str]:
+    """Compile once, run E=1 reachability pre-trace, probe reached (T_i, m_j), emit kill matrix."""
+    if not test_names or not listed_mutants:
+        return True, build_kill_matrix(test_names, [], {}, language="rust"), "empty_input"
+    root_info = detect_crate_root(repo_dir, sut_file)
+    if root_info is None:
+        return False, build_kill_matrix(test_names, [], {}, language="rust"), "no_crate_root"
+    crate_root, helper_rel = root_info
+    sut_path = repo_dir / sut_file
+    helper_path = repo_dir / helper_rel
+    if not sut_path.is_file() or not helper_path.is_file():
+        return False, build_kill_matrix(test_names, [], {}, language="rust"), "missing_source_file"
+
+    orig_sut = sut_path.read_bytes()
+    orig_helper = helper_path.read_bytes()
+    orig_sut_text = orig_sut.decode("utf-8", errors="replace")
+    orig_helper_text = orig_helper.decode("utf-8", errors="replace")
+    inject_here = sut_file.replace("\\", "/") == helper_rel.replace("\\", "/")
+
+    active = list(listed_mutants[:max_arms])
+    try:
+        if not inject_here and HELPER_FN_NAME not in orig_helper_text:
+            helper_path.write_text(orig_helper_text + HELPER_RUST, encoding="utf-8")
+        has_main = (crate_root / "src" / "main.rs").is_file()
+        root_toml = repo_dir / "Cargo.toml"
+        is_workspace = root_toml.is_file() and "[workspace]" in root_toml.read_text(encoding="utf-8", errors="replace")
+        pkg_name = crate_package_name(crate_root) if is_workspace else None
+
+        executables: list[str] = []
+        arm_ranges: list[ArmRange] = []
+        compiled_ok = False
+        for _ in range(MAX_COMPILE_PRUNE_ROUNDS):
+            if not active:
+                break
+            rendered, arm_ranges, ineligible = render_instrumented_file(
+                orig_sut_text, active, inject_helper=inject_here
+            )
+            if ineligible:
+                inelig_keys = {_mutant_key(m) for m in ineligible}
+                active = [m for m in active if _mutant_key(m) not in inelig_keys]
+            if not arm_ranges:
+                break
+            sut_path.write_text(rendered, encoding="utf-8")
+            cmd = build_cargo_no_run_cmd(
+                package_name=pkg_name,
+                lib_only=bool(helper_rel.endswith("src/lib.rs") and not has_main and any("::" in t for t in test_names)),
+            )
+            proc = _run_cargo(
+                cmd, repo_dir, build_jobs=build_jobs, timeout_sec=compile_timeout,
+                sandbox_docker=sandbox_docker, docker_image=docker_image,
+            )
+            executables, failed_slots, unmapped_error = parse_compiler_json(proc.stdout, sut_file, arm_ranges)
+            if proc.returncode == 0 and executables:
+                compiled_ok = True
+                break
+            if failed_slots and not unmapped_error:
+                dropped_keys = {_mutant_key(a.mutant) for a in arm_ranges if a.slot in failed_slots}
+                active = [m for m in active if _mutant_key(m) not in dropped_keys]
+                continue
+            return False, build_kill_matrix(test_names, [], {}, language="rust"), "schemata_compile_error_unmapped"
+
+        if not compiled_ok or not arm_ranges:
+            return True, build_kill_matrix(test_names, [], {}, language="rust"), "all_arms_unviable"
+
+        test_bin = _select_test_binary(
+            executables, test_names[0], repo_dir,
+            build_jobs=build_jobs, sandbox_docker=sandbox_docker, docker_image=docker_image,
+        )
+        if not test_bin:
+            return False, build_kill_matrix(test_names, [], {}, language="rust"), "no_test_binary"
+
+        reached_slots = run_reachability_pretrace(
+            test_bin, test_names, repo_dir,
+            per_test_timeout=per_mutant_timeout, build_jobs=build_jobs,
+            sandbox_docker=sandbox_docker, docker_image=docker_image,
+        )
+        site_ids = [f"m_{a.slot}" for a in arm_ranges]
+        reached_by_test = {
+            t: {f"m_{a.slot}" for a in arm_ranges if a.slot in reached_slots.get(t, set())}
+            for t in test_names
+        }
+        cell_outcomes: dict[tuple[str, str], str] = {}
+        for t_name in test_names:
+            t_arms, _discarded = filter_mutants_by_reachability(arm_ranges, reached_slots.get(t_name, set()))
+            if not t_arms:
+                continue
+            outcomes = _run_slots_batch(
+                test_bin, t_arms, t_name, repo_dir,
+                per_mutant_timeout=per_mutant_timeout, build_jobs=build_jobs,
+                sandbox_docker=sandbox_docker, docker_image=docker_image,
+                test_file=(test_files or {}).get(t_name, ""),
+                test_span=(test_spans or {}).get(t_name),
+            )
+            if outcomes is None:
+                continue
+            for arm, out in zip(t_arms, outcomes):
+                if out.summary == "Unviable":
+                    continue
+                cell_outcomes[(t_name, f"m_{arm.slot}")] = outcome_to_matrix_cell(out.summary, out.kill_kind)
+        matrix = build_kill_matrix(
+            test_names, site_ids, cell_outcomes, reached_by_test=reached_by_test, language="rust"
+        )
+        return True, matrix, "ok"
     finally:
         sut_path.write_bytes(orig_sut)
         if not inject_here:

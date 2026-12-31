@@ -37,6 +37,14 @@ MAX_SUT_SPAN_LINES = 200
 MAX_WHOLE_CLASS_SPAN_LINES = 80
 MUTANT_ENV_VAR = "TESTAUDIT_MUTANT_ID"
 COV_FILE_ENV_VAR = "TESTAUDIT_COV_FILE"
+KILL_MATRIX_SURVIVED = "SURVIVED"
+KILL_MATRIX_ASSERT_KILL = "ASSERT_KILL"
+KILL_MATRIX_CRASH_OR_TIMEOUT = "CRASH_OR_TIMEOUT"
+KILL_MATRIX_OUTCOMES = (
+    KILL_MATRIX_SURVIVED,
+    KILL_MATRIX_ASSERT_KILL,
+    KILL_MATRIX_CRASH_OR_TIMEOUT,
+)
 COV_HELPER_CS = """
 #pragma warning disable
 #nullable disable
@@ -48,15 +56,314 @@ internal static class __TestAuditCov
     private static readonly object Gate = new object();
     public static void Hit(int line)
     {
-        if (Slot == -1 && !string.IsNullOrEmpty(CovFile) && Seen.TryAdd(line, 0))
+        if ((Slot == -1 || Slot == 0) && !string.IsNullOrEmpty(CovFile) && Seen.TryAdd(line, 0))
         {
             lock (Gate) { System.IO.File.AppendAllText(CovFile, line + "\\n"); }
         }
     }
+    public static void HitSite(int siteId) { Hit(siteId); }
     public static bool HitBool(int line) { Hit(line); return true; }
     public static T HitVal<T>(int line, T value) { Hit(line); return value; }
 }
 """
+
+_CS_CAPACITY_RE = re.compile(
+    r"\bnew\s+(?:List|Dictionary|StringBuilder)(?:<[^>\n]*>)?\s*\(",
+)
+_CS_LOGGER_RE = re.compile(
+    r"\b(?:_?logger|_?log|ILogger)\.Log[A-Za-z]*\s*\(",
+)
+_CS_CONFIGURE_AWAIT_RE = re.compile(
+    r"\.ConfigureAwait\s*\(\s*(?:false|true)\s*\)",
+)
+_CS_VSTEST_PASSED_RE = re.compile(r"^\s*Passed\s+([^\s\[]+)", re.MULTILINE)
+_CS_VSTEST_FAILED_RE = re.compile(r"^\s*Failed\s+([^\s\[]+)", re.MULTILINE)
+
+
+def classify_benign_csharp_mutant(
+    mutant_or_before: dict[str, Any] | str,
+    after: str = "",
+    *,
+    line_text: str = "",
+) -> str | None:
+    """Return a benign tag if a C# mutant only affects capacity hints, ILogger calls, or ConfigureAwait(false)."""
+    if isinstance(mutant_or_before, dict):
+        before = str(mutant_or_before.get("before") or "")
+        repl = str(after or mutant_or_before.get("after") or "")
+        ctx = str(line_text or mutant_or_before.get("line_text") or "")
+    else:
+        before = str(mutant_or_before or "")
+        repl = str(after or "")
+        ctx = str(line_text or "")
+
+    pair_blob = f"{before}\n{repl}"
+    before_s = before.strip()
+    repl_s = repl.strip()
+    is_delete = repl_s in ("", "/* deleted */")
+
+    # Detect ConfigureAwait(false) toggles or removals without masking unrelated edits on the same line.
+    if _CS_CONFIGURE_AWAIT_RE.search(pair_blob):
+        b_strip = _CS_CONFIGURE_AWAIT_RE.sub("", before_s)
+        a_strip = _CS_CONFIGURE_AWAIT_RE.sub("", repl_s)
+        if b_strip == a_strip or (is_delete and ".ConfigureAwait(false)" in before_s):
+            return "configure_await"
+        if re.search(r"\.ConfigureAwait\s*\(\s*false\s*\)", before_s) and re.search(r"\.ConfigureAwait\s*\(\s*true\s*\)", repl_s):
+            return "configure_await"
+
+    if _CS_CAPACITY_RE.search(before_s):
+        b_norm = re.sub(r"(\bnew\s+(?:List|Dictionary|StringBuilder)(?:<[^>\n]*>)?\s*)\([^)]*\)", r"\1()", before_s)
+        a_norm = re.sub(r"(\bnew\s+(?:List|Dictionary|StringBuilder)(?:<[^>\n]*>)?\s*)\([^)]*\)", r"\1()", repl_s)
+        if b_norm == a_norm or is_delete:
+            return "capacity_hint"
+    elif _CS_CAPACITY_RE.search(repl_s):
+        b_norm = re.sub(r"(\bnew\s+(?:List|Dictionary|StringBuilder)(?:<[^>\n]*>)?\s*)\([^)]*\)", r"\1()", before_s)
+        a_norm = re.sub(r"(\bnew\s+(?:List|Dictionary|StringBuilder)(?:<[^>\n]*>)?\s*)\([^)]*\)", r"\1()", repl_s)
+        if b_norm == a_norm:
+            return "capacity_hint"
+
+    if _CS_LOGGER_RE.search(before_s) and (is_delete or _CS_LOGGER_RE.search(repl_s)):
+        if is_delete or re.sub(r"\.Log[A-Za-z]*\s*\([^)]*\)", ".Log()", before_s) == re.sub(r"\.Log[A-Za-z]*\s*\([^)]*\)", ".Log()", repl_s):
+            return "logging_stmt"
+
+    if not before_s and ctx.strip():
+        if _CS_CONFIGURE_AWAIT_RE.search(ctx) and (is_delete or "ConfigureAwait" in repl_s):
+            return "configure_await"
+        if _CS_CAPACITY_RE.search(ctx) and (is_delete or _CS_CAPACITY_RE.search(repl_s)):
+            return "capacity_hint"
+        if _CS_LOGGER_RE.search(ctx) and is_delete:
+            return "logging_stmt"
+    return None
+
+
+def build_cs_release_build_cmd(
+    proj: str | Path,
+    tfm: str | None = None,
+) -> list[str]:
+    """Build compile-once Release command with MSBUILD_FAST_FLAGS."""
+    cmd = ["dotnet", "build", str(proj)]
+    if tfm:
+        cmd += ["-f", tfm]
+    cmd += ["-c", "Release", "--nologo", "-v", "q", *MSBUILD_FAST_FLAGS]
+    return cmd
+
+
+def resolve_cs_test_assembly(
+    proj: Path,
+    tfm: str | None = None,
+    *,
+    configuration: str = "Release",
+) -> Path | None:
+    """Locate compiled test assembly DLL under bin/<configuration>/<tfm>/."""
+    bin_cfg = proj.parent / "bin" / configuration
+    dll_name = f"{proj.stem}.dll"
+    if tfm:
+        cand = bin_cfg / tfm / dll_name
+        return cand if cand.is_file() else None
+    if not bin_cfg.is_dir():
+        return None
+    matches = sorted(bin_cfg.glob(f"*/{dll_name}"))
+    return matches[0] if matches else None
+
+
+def build_cs_vstest_cmd(
+    test_assembly: str | Path,
+    exact_tests: list[str],
+    *,
+    logger: str | None = None,
+) -> list[str]:
+    """Build compile-once dotnet vstest invocation with zero rebuild."""
+    if not exact_tests:
+        raise ValueError("exact_tests must be non-empty")
+    cmd = ["dotnet", "vstest", str(test_assembly), f"/Tests:{','.join(exact_tests)}"]
+    if logger:
+        cmd.append(f"/Logger:{logger}")
+    return cmd
+
+
+def load_cs_reached_lines(cov_file: Path) -> set[int]:
+    """Parse line/site IDs emitted by __TestAuditCov into a set of ints."""
+    if not cov_file.is_file():
+        return set()
+    lines: set[int] = set()
+    for raw in cov_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        tok = raw.strip()
+        if tok.isdigit():
+            lines.add(int(tok))
+    return lines
+
+
+def filter_cs_entries_by_reachability(
+    entries: list[dict[str, Any]],
+    reached_lines: set[int],
+) -> tuple[list[dict[str, Any]], int]:
+    """Discard schemata entries whose lines were not hit during E = 1 pre-trace."""
+    kept: list[dict[str, Any]] = []
+    discarded = 0
+    for entry in entries:
+        if int(entry["line"]) in reached_lines:
+            kept.append(entry)
+        else:
+            discarded += 1
+    return kept, discarded
+
+
+def _cs_outcome_to_matrix_cell(outcome: str) -> str:
+    if outcome in ("S", KILL_MATRIX_SURVIVED):
+        return KILL_MATRIX_SURVIVED
+    if outcome in ("A", KILL_MATRIX_ASSERT_KILL):
+        return KILL_MATRIX_ASSERT_KILL
+    return KILL_MATRIX_CRASH_OR_TIMEOUT
+
+
+def parse_vstest_per_test_outcomes(
+    output: str,
+    tests: list[str],
+    *,
+    returncode: int = 0,
+    test_file: str = "",
+    test_span: list[int] | None = None,
+) -> dict[str, str]:
+    """Parse dotnet vstest stdout into per-test {SURVIVED, ASSERT_KILL, CRASH_OR_TIMEOUT}."""
+    results: dict[str, str] = {}
+    passed = {m.group(1) for m in _CS_VSTEST_PASSED_RE.finditer(output)}
+    failed_matches = list(_CS_VSTEST_FAILED_RE.finditer(output))
+    failed_blocks: dict[str, str] = {}
+    for idx, m in enumerate(failed_matches):
+        start = m.start()
+        end = failed_matches[idx + 1].start() if idx + 1 < len(failed_matches) else len(output)
+        failed_blocks[m.group(1)] = output[start:end]
+
+    for t in tests:
+        short = t.rsplit(".", 1)[-1]
+        matched_fail = next((k for k in failed_blocks if k == t or k.endswith("." + short) or k == short), None)
+        if matched_fail is not None:
+            cls = classify_dotnet_outcome(1, failed_blocks[matched_fail], test_file=test_file, test_span=test_span)
+            results[t] = _cs_outcome_to_matrix_cell(cls)
+            continue
+        matched_pass = any(k == t or k.endswith("." + short) or k == short for k in passed)
+        if matched_pass:
+            results[t] = KILL_MATRIX_SURVIVED
+            continue
+        # Fallback to overall returncode when vstest omits per-test lines.
+        cls = classify_dotnet_outcome(returncode, output, test_file=test_file, test_span=test_span)
+        results[t] = _cs_outcome_to_matrix_cell(cls)
+    return results
+
+
+def build_cs_kill_matrix(
+    test_names: list[str],
+    site_ids: list[str],
+    cell_outcomes: dict[tuple[str, str], str],
+    *,
+    reached_by_test: dict[str, set[str]] | None = None,
+) -> dict[str, Any]:
+    """Build C# multi-test kill matrix K[T_i, m_j] over {SURVIVED, ASSERT_KILL, CRASH_OR_TIMEOUT}."""
+    matrix: dict[str, dict[str, str]] = {}
+    counts = {c: 0 for c in KILL_MATRIX_OUTCOMES}
+    unreached_cells = 0
+    for t_name in test_names:
+        row: dict[str, str] = {}
+        t_reach = reached_by_test.get(t_name) if reached_by_test is not None else None
+        for sid in site_ids:
+            cell = cell_outcomes.get((t_name, sid))
+            if cell is None:
+                if t_reach is not None and sid not in t_reach:
+                    unreached_cells += 1
+                continue
+            if cell not in KILL_MATRIX_OUTCOMES:
+                raise ValueError(f"Invalid kill matrix cell outcome: {cell!r}")
+            row[sid] = cell
+            counts[cell] += 1
+        matrix[t_name] = row
+    return {
+        "schema_version": "v3.2",
+        "language": "csharp",
+        "tests": list(test_names),
+        "mutants": list(site_ids),
+        "matrix": matrix,
+        "counts": counts,
+        "unreached_cells": unreached_cells,
+    }
+
+
+def serialize_cs_kill_matrix(matrix: dict[str, Any]) -> str:
+    """Serialize C# kill matrix deterministically as JSON."""
+    return json.dumps(matrix, sort_keys=True)
+
+
+def run_cs_schemata_matrix_for_tests(
+    repo_dir: Path,
+    proj: Path,
+    sut_path: Path,
+    test_names: list[str],
+    mutants: list[dict[str, Any]],
+    *,
+    tfm: str | None = None,
+    timeout_sec: int = 90,
+    build_timeout_sec: int = 180,
+) -> tuple[bool, dict[str, Any], str]:
+    """Compile once in Release, E=1 pre-trace via COV_FILE, probe reached sites with vstest."""
+    if not test_names or not mutants:
+        return True, build_cs_kill_matrix(test_names, [], {}), "empty_input"
+    orig_bytes = sut_path.read_bytes()
+    orig_src = orig_bytes.decode("utf-8", errors="replace")
+    schemata_src, entries = generate_cs_schemata(orig_src, mutants)
+    if not entries:
+        return True, build_cs_kill_matrix(test_names, [], {}), "no_schemata_mutants"
+    try:
+        sut_path.write_text(schemata_src, encoding="utf-8")
+        bp = _run_dotnet(build_cs_release_build_cmd(proj, tfm=tfm), cwd=repo_dir, timeout_sec=build_timeout_sec)
+        if bp.returncode != 0:
+            return False, build_cs_kill_matrix(test_names, [], {}), "schemata_build_failed"
+        test_asm = resolve_cs_test_assembly(proj, tfm=tfm, configuration="Release")
+        if test_asm is None:
+            return False, build_cs_kill_matrix(test_names, [], {}), "missing_test_assembly"
+
+        reached_lines_by_test: dict[str, set[int]] = {}
+        with tempfile.TemporaryDirectory(prefix="cscovtrace_") as tmp:
+            tmp_path = Path(tmp)
+            for idx, t_name in enumerate(test_names):
+                cov_file = tmp_path / f"cov_{idx}.txt"
+                cov_p = _run_dotnet(
+                    build_cs_vstest_cmd(test_asm, [t_name]),
+                    cwd=repo_dir,
+                    timeout_sec=timeout_sec,
+                    extra_env={MUTANT_ENV_VAR: "0", COV_FILE_ENV_VAR: str(cov_file)},
+                )
+                if _dotnet_test_passed(cov_p.stdout + cov_p.stderr, cov_p.returncode):
+                    reached_lines_by_test[t_name] = load_cs_reached_lines(cov_file)
+                else:
+                    reached_lines_by_test[t_name] = set()
+
+        site_ids = [f"m_{e['slot']}" for e in entries]
+        reached_by_test = {
+            t: {f"m_{e['slot']}" for e in entries if int(e["line"]) in reached_lines_by_test.get(t, set())}
+            for t in test_names
+        }
+        cell_outcomes: dict[tuple[str, str], str] = {}
+        for entry in entries:
+            sid = f"m_{entry['slot']}"
+            reaching_tests = [t for t in test_names if int(entry["line"]) in reached_lines_by_test.get(t, set())]
+            if not reaching_tests:
+                continue
+            try:
+                mp = _run_dotnet(
+                    build_cs_vstest_cmd(test_asm, reaching_tests),
+                    cwd=repo_dir,
+                    timeout_sec=timeout_sec,
+                    extra_env={MUTANT_ENV_VAR: str(entry["slot"])},
+                )
+                per_test = parse_vstest_per_test_outcomes(
+                    mp.stdout + mp.stderr, reaching_tests, returncode=mp.returncode
+                )
+            except subprocess.TimeoutExpired:
+                per_test = {t: KILL_MATRIX_CRASH_OR_TIMEOUT for t in reaching_tests}
+            for t_name, cell in per_test.items():
+                cell_outcomes[(t_name, sid)] = cell
+
+        return True, build_cs_kill_matrix(test_names, site_ids, cell_outcomes, reached_by_test=reached_by_test), "ok"
+    finally:
+        sut_path.write_bytes(orig_bytes)
 CS_MOCK_RE = re.compile(r"\b(Mock<|Substitute\.For|FakeItEasy|A\.Fake)\b")
 CS_NO_TEST_RE = re.compile(r"(No test matches|Total tests:\s*0\b)", re.IGNORECASE)
 CS_PASSED_RE = re.compile(r"\bPassed\b", re.IGNORECASE)
@@ -203,7 +510,7 @@ def _cs_all_outcome(rec: dict[str, Any], m: dict[str, Any], outcome: str) -> dic
     verdict = {"S": "SURVIVED", "A": "ASSERT_KILL", "C": "CRASH_KILL"}.get(outcome)
     if not verdict:
         return None
-    return {
+    entry = {
         "file": str(rec.get("sut_file_path") or ""),
         "line": m.get("line"),
         "op": str(m.get("op") or ""),
@@ -211,6 +518,10 @@ def _cs_all_outcome(rec: dict[str, Any], m: dict[str, Any], outcome: str) -> dic
         "after": str(m.get("after") or "")[:500],
         "verdict": verdict,
     }
+    benign_tag = classify_benign_csharp_mutant(entry)
+    if benign_tag is not None:
+        entry["benign_tag"] = benign_tag
+    return entry
 
 
 def _replace_outside_strings(line: str, old: str, new: str, *, word_boundary: bool = False) -> str | None:
@@ -420,7 +731,12 @@ def _is_wrappable_stmt(stripped: str) -> bool:
         "var ", "const ", "if ", "else", "for ", "foreach ", "while ", "using ",
         "case ", "default:", "{", "}", "public ", "private ", "internal ", "protected ",
         "static ", "readonly ", "event ", "delegate ", "return;",
+        "get;", "get ", "set;", "set ", "init;", "init ",
     )):
+        return False
+    if "=> " in stripped and not stripped.startswith("return "):
+        return False
+    if "{ get;" in stripped or "{get;" in stripped:
         return False
     return stripped.count("(") == stripped.count(")") and stripped.count("{") == stripped.count("}")
 
