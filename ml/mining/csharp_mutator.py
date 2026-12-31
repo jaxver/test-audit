@@ -513,12 +513,58 @@ _CS_AUTO_PROP_RE = re.compile(
 )
 
 
-def _cs_initializer_mutation(expr: str) -> str | None:
+def _cs_bracket_delta(line: str) -> int:
+    depth = 0
+    i = 0
+    n = len(line)
+    in_str: str | None = None
+    verbatim = False
+    while i < n:
+        ch = line[i]
+        if in_str is not None:
+            if in_str == '"' and verbatim:
+                if ch == '"':
+                    if i + 1 < n and line[i + 1] == '"':
+                        i += 2
+                        continue
+                    in_str = None
+                    verbatim = False
+            else:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == "@" and i + 1 < n and line[i + 1] == '"':
+            in_str = '"'
+            verbatim = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            verbatim = False
+            i += 1
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        i += 1
+    return depth
+
+
+def _cs_initializer_mutation(expr: str, declaration: str = "") -> str | None:
     stripped = expr.strip()
     if stripped in ("true", "false"):
         return "false" if stripped == "true" else "true"
     m_num = re.fullmatch(r"-?\d+(?:\.\d+)?[fFdDmM]?", stripped)
     if m_num:
+        if re.search(r"\b(byte|sbyte|short|ushort|uint|ulong|nint|nuint)\b", declaration):
+            return None
         body = re.sub(r"[fFdDmM]$", "", stripped)
         try:
             num = float(body) if "." in body else int(body)
@@ -550,19 +596,32 @@ def generate_cs_outside_method_schemata(
     entries: list[dict[str, Any]] = []
     next_slot = 1
     pending_attr = False
-    for ln in range(lo, hi + 1):
+    attr_depth = 0
+    for ln in range(1, hi + 1):
         orig = lines[ln - 1]
         stripped = orig.strip()
         if not stripped or stripped.startswith("//"):
             continue
+        if attr_depth > 0:
+            attr_depth += _cs_bracket_delta(stripped)
+            if attr_depth <= 0:
+                attr_depth = 0
+                pending_attr = True
+            continue
         if stripped.startswith("["):
-            close = stripped.rfind("]")
-            if close >= 0 and stripped[close + 1 :].strip():
-                continue
-            pending_attr = True
+            delta = _cs_bracket_delta(stripped)
+            if delta > 0:
+                attr_depth = delta
+                pending_attr = False
+            else:
+                close = stripped.rfind("]")
+                trailing = stripped[close + 1 :].strip() if close >= 0 else ""
+                pending_attr = not bool(trailing)
             continue
         if pending_attr:
             pending_attr = False
+            continue
+        if ln < lo:
             continue
         if re.search(r"\bconst\b", stripped):
             continue
@@ -578,7 +637,7 @@ def generate_cs_outside_method_schemata(
                 op_name = "auto-property-initializer"
         if prefix is None or orig_expr is None or op_name is None:
             continue
-        mut_expr = _cs_initializer_mutation(orig_expr)
+        mut_expr = _cs_initializer_mutation(orig_expr, orig)
         if mut_expr is None:
             continue
         slot = next_slot

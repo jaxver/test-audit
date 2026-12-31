@@ -65,7 +65,12 @@ def ta_cmp(
     orig_fn = _resolve_op(orig_op)
     mut_fn = _resolve_op(mut_op)
     orig = orig_fn(lhs, rhs)
-    mut = mut_fn(lhs, rhs)
+    try:
+        mut = mut_fn(lhs, rhs)
+    except (TypeError, ValueError):
+        if active_slot == site_id:
+            raise
+        return orig
     if _safe_different(orig, mut):
         infected_set.add(site_id)
     return orig if active_slot != site_id else mut
@@ -173,6 +178,8 @@ def _digest_value(val: Any, depth: int, seen: set[int]) -> str:
         raise ValueError("unsafe module")
     if hasattr(val, "__next__") and not isinstance(val, (str, bytes, list, tuple, dict, set, frozenset)):
         raise ValueError("iterator")
+    if type(val).__repr__ is object.__repr__:
+        raise ValueError("default object repr")
     try:
         rep = repr(val)
     except Exception as exc:  # noqa: BLE001 - non-deterministic object
@@ -188,7 +195,7 @@ def structural_digest(val: Any) -> str:
         digest = _digest_value(val, 0, set())
     except Exception:  # noqa: BLE001 - any failure means unknown propagation
         return UNSERIALIZABLE
-    return _ADDR_RE.sub("", digest)
+    return digest
 
 
 def classify_ripr_stage(
@@ -261,6 +268,11 @@ _PURE_NODE_TYPES = (
     ast.In,
     ast.NotIn,
 )
+_SHORT_CIRCUIT_UNSAFE = (ast.Subscript, ast.Div, ast.FloorDiv, ast.Mod)
+
+
+def _short_circuit_rhs_safe(node: ast.AST) -> bool:
+    return not any(isinstance(child, _SHORT_CIRCUIT_UNSAFE) for child in ast.walk(node))
 
 
 def is_pure_expr(node: ast.AST) -> bool:
@@ -397,7 +409,7 @@ def _instrument_for_site(
         if not targets:
             return None, None, None
         target = targets[0]
-        if not all(is_pure_expr(v) for v in target.values):
+        if not all(is_pure_expr(v) for v in target.values) or not _short_circuit_rhs_safe(target.values[1]):
             return None, None, None
         first, second = "and", "or"
         if isinstance(target.op, ast.Or):
@@ -480,14 +492,23 @@ def _run_factory(factory: Callable[..., Any], module: types.ModuleType) -> Any:
         ]
         if len(sut_objs) == 1:
             candidates.append(sut_objs[0])
-        last_exc: Exception | None = None
+        last_exc: TypeError | None = None
         succeeded = False
         for candidate in candidates:
             try:
                 produced = factory(candidate)
                 succeeded = True
                 break
-            except Exception as exc:  # noqa: BLE001 - try alternate module/dict/sut convention
+            except TypeError as exc:
+                tb = exc.__traceback__
+                entered_sut = False
+                while tb is not None:
+                    if tb.tb_frame.f_code.co_filename == "<ripr_sut>":
+                        entered_sut = True
+                        break
+                    tb = tb.tb_next
+                if entered_sut:
+                    raise
                 last_exc = exc
                 continue
         if not succeeded and last_exc is not None:
@@ -532,12 +553,14 @@ def probe_python_ripr(
     if instrumented is None or site_id is None:
         return {"ripr_stage": "unknown", "infected": None, "ret_delta": None}
 
-    reached, infected_base, base_digest, _ = _execute_probe(
+    reached, infected_base, base_digest, ok_base = _execute_probe(
         instrumented, site_id, -1, test_fn_factory
     )
-    _reached_mut, infected_mut, mut_digest, _ = _execute_probe(
+    _reached_mut, infected_mut, mut_digest, ok_mut = _execute_probe(
         instrumented, site_id, site_id, test_fn_factory
     )
+    if not ok_base or not ok_mut:
+        return {"ripr_stage": "unknown", "infected": None, "ret_delta": None}
     infected_set = infected_base | infected_mut
     infected_flag = (site_id in infected_set) if reached else None
     stage = classify_ripr_stage(

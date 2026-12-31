@@ -133,6 +133,21 @@ class RottenGreenTests(unittest.TestCase):
         )
         self.assertEqual(res["status"], "executed")
 
+    def test_path_normalization_backslash_dot_and_suffix(self):
+        f_real = os.path.realpath("tests/test_mod.py")
+        site_bs = {"file": "tests\\test_mod.py", "line_span": [10, 10]}
+        site_dot = {"file": "././tests/test_mod.py", "line_span": [20, 20]}
+        res = rg.classify_assertion_liveness([site_bs, site_dot], {f_real: {10, 20}})
+        self.assertEqual(res["status"], "executed")
+        hidden = {"file": "./.hidden/mod.py", "line_span": [5, 5]}
+        res_hidden = rg.classify_assertion_liveness(
+            [hidden], {os.path.realpath(".hidden/mod.py"): {5}}
+        )
+        self.assertEqual(res_hidden["status"], "executed")
+        abs_site = {"file": "/elsewhere/pkg/mod.py", "line_span": [10, 10]}
+        res_bidi = rg.classify_assertion_liveness([abs_site], {"pkg/mod.py": {10}})
+        self.assertEqual(res_bidi["status"], "executed")
+
 
 class RustCovBoundaryTests(unittest.TestCase):
     def test_single_line_region_end_boundary_not_marked_when_next_count_zero(self):
@@ -203,6 +218,17 @@ class RiprSchemataTests(unittest.TestCase):
             "unrevealed_oracle",
         )
 
+    def test_ta_cmp_inactive_mut_op_error_is_guarded(self):
+        infected: set[str] = set()
+
+        def bad_mut(a, b):
+            raise ValueError("incomparable")
+
+        self.assertTrue(rs.ta_cmp("s1", 2, 2, operator.ge, bad_mut, infected))
+        self.assertEqual(infected, set())
+        with self.assertRaises(ValueError):
+            rs.ta_cmp("s1", 2, 2, operator.ge, bad_mut, infected, active_slot="s1")
+
     def test_ta_cmp_single_evaluation(self):
         calls = {"n": 0}
 
@@ -238,6 +264,12 @@ class RiprSchemataTests(unittest.TestCase):
         self.assertNotIn("0x", d1)
         self.assertEqual(rs.structural_digest(lambda: None), rs.UNSERIALIZABLE)
         self.assertEqual(rs.structural_digest(iter([1, 2])), rs.UNSERIALIZABLE)
+
+        class Plain:
+            pass
+
+        self.assertEqual(rs.structural_digest(Plain()), rs.UNSERIALIZABLE)
+        self.assertNotEqual(rs.structural_digest("0x10"), rs.structural_digest("0x20"))
         self.assertEqual(
             rs.classify_ripr_stage(
                 reached=True,
@@ -299,6 +331,44 @@ class RiprSchemataTests(unittest.TestCase):
         self.assertEqual(result["ripr_stage"], "unrevealed_oracle")
         self.assertTrue(result["infected"])
         self.assertIsNotNone(result["ret_delta"])
+
+    def test_probe_boolean_flip_unsafe_rhs_is_skipped(self):
+        sut_src = "def f(d, k):\n    return k in d and d[k] > 0\n"
+
+        def factory(mod):
+            return lambda: mod.f({}, "a")
+
+        result = rs.probe_python_ripr(
+            sut_src, factory, {"line": 2, "op": "boolean-flip", "site_id": 1}
+        )
+        self.assertEqual(
+            result, {"ripr_stage": "unknown", "infected": None, "ret_delta": None}
+        )
+
+    def test_probe_returns_unknown_when_execution_probe_not_ok(self):
+        with mock.patch.object(rs, "_execute_probe", return_value=(False, set(), "none", False)):
+            result = rs.probe_python_ripr(
+                "def f(x):\n    return x >= 2\n",
+                lambda mod: (lambda: mod.f(2)),
+                {"line": 2, "op": "relational-flip", "site_id": 1},
+            )
+        self.assertEqual(
+            result, {"ripr_stage": "unknown", "infected": None, "ret_delta": None}
+        )
+
+    def test_run_factory_domain_error_not_retried(self):
+        calls = []
+
+        def factory(mod):
+            calls.append(1)
+            raise ValueError("domain")
+
+        rs.probe_python_ripr(
+            "def f(x):\n    return x >= 2\n",
+            factory,
+            {"line": 2, "op": "relational-flip", "site_id": 1},
+        )
+        self.assertEqual(len(calls), 2)
 
 
 class OrderProbeTests(unittest.TestCase):
@@ -385,6 +455,45 @@ class OrderProbeTests(unittest.TestCase):
         self.assertEqual(res["counts"].get("stable"), 2)
         self.assertIn("elapsed_s", res)
 
+    def test_skipped_and_xfail_are_non_failing_without_shuffles(self):
+        file_name = "tests/test_order.py"
+        skipped_id = f"{file_name}::test_s"
+        xfail_id = f"{file_name}::test_x"
+        invocations = []
+
+        def runner(cmd, cwd=None, timeout=None):
+            invocations.append(list(cmd))
+            if "--collect-only" in cmd:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=f"{skipped_id}\n{xfail_id}\n2 tests collected\n",
+                    stderr="",
+                )
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=f"{skipped_id} SKIPPED\n{xfail_id} XFAIL\n",
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = op.probe_pytest_file_order(tmp, file_name, runner=runner)
+        self.assertEqual(res["tests"][skipped_id]["classification"], "stable")
+        self.assertEqual(res["tests"][xfail_id]["classification"], "stable")
+        self.assertEqual(res["tests"][skipped_id]["status"], "SKIPPED")
+        # collect + normal + reversed only; no isolated/shuffle runs
+        self.assertEqual(len(invocations), 3)
+
+    def test_parametrized_nodeid_with_spaces(self):
+        file_name = "tests/test_order.py"
+        nid = f"{file_name}::test_x[a b]"
+
+        def always_pass(_nid, _nodeids):
+            return True, "PASSED"
+
+        res = self._probe_result({"collected": ["test_x[a b]"], "status_fn": always_pass})
+        self.assertEqual(res["nodeids"], [nid])
+        self.assertEqual(res["tests"][nid]["classification"], "stable")
+
 
 class OutsideMethodPythonTests(unittest.TestCase):
     SRC = (
@@ -420,7 +529,9 @@ class OutsideMethodPythonTests(unittest.TestCase):
         )
         self.assertNotIn(only_line, outside_lines)
 
-        cands = pm.candidates(tree, lines, include_outside_method=True)
+        uncovered = pm.candidates(tree, lines, include_outside_method=True)
+        self.assertTrue(all(op_name != "constant-flip" for _i, op_name, _l in uncovered))
+        cands = pm.candidates(tree, lines | outside_lines, include_outside_method=True)
         const_cands = [c for c in cands if c[1] == "constant-flip"]
         self.assertGreaterEqual(len(const_cands), 6)
         for idx, op_name, _line in cands:
@@ -430,7 +541,7 @@ class OutsideMethodPythonTests(unittest.TestCase):
         # check a concrete default + module constant mutation changed text
         mutated_srcs = [pm.apply_mutant(tree, idx, op_name)[0] for idx, op_name, _ in const_cands]
         self.assertTrue(any("FLAG = False" in src for src in mutated_srcs))
-        self.assertTrue(any("x=0" in src or "x=5" in src for src in mutated_srcs))
+        self.assertTrue(any("x=0" in src for src in mutated_srcs))
 
 
 class OutsideMethodCSharpTests(unittest.TestCase):
@@ -444,6 +555,8 @@ class OutsideMethodCSharpTests(unittest.TestCase):
         "    public static readonly int Limit = 5;\n"
         "    public static readonly string Name = \"app\";\n"
         "    public static readonly bool Enabled = true;\n"
+        "    public static readonly byte Small = 5;\n"
+        "    public static readonly uint Count = 7;\n"
         "    public int Retries { get; set; } = 7;\n"
         "    public string Label { get; init; } = \"x\";\n"
         "}\n"
@@ -464,6 +577,8 @@ class OutsideMethodCSharpTests(unittest.TestCase):
         self.assertIn("? false : true", instrumented)
         self.assertIn("public const int ConstVal = 4;", instrumented)
         self.assertIn("public static readonly int SkipAttr = 3;", instrumented)
+        self.assertIn("public static readonly byte Small = 5;", instrumented)
+        self.assertIn("public static readonly uint Count = 7;", instrumented)
         self.assertIn("class __TestAuditCov", instrumented)
 
     def test_sut_span_limits_lines(self):
@@ -474,6 +589,34 @@ class OutsideMethodCSharpTests(unittest.TestCase):
         )
         self.assertEqual(len(entries), 1)
         self.assertIn("__TestAuditCov.Slot == 1 ? 0 : 5", instrumented)
+
+    def test_multiline_and_pre_span_attributes_are_skipped(self):
+        src = (
+            "namespace App;\n"
+            "public class Config\n"
+            "{\n"
+            "    [Obsolete(\n"
+            "        \"x\"\n"
+            "    )]\n"
+            "    public static readonly int MultiAttr = 9;\n"
+            "    public static readonly int AfterAttr = 11;\n"
+            "    public static readonly int Ok = 13;\n"
+            "}\n"
+        )
+        lines = src.splitlines()
+        multi_line = next(i for i, l in enumerate(lines, 1) if "MultiAttr = 9" in l)
+        after_line = next(i for i, l in enumerate(lines, 1) if "AfterAttr = 11" in l)
+        ok_line = next(i for i, l in enumerate(lines, 1) if "Ok = 13" in l)
+        instrumented, entries = cm.generate_cs_outside_method_schemata(src)
+        entry_lines = {e["line"] for e in entries}
+        self.assertNotIn(multi_line, entry_lines)
+        self.assertIn(after_line, entry_lines)
+        self.assertIn(ok_line, entry_lines)
+        self.assertIn("public static readonly int MultiAttr = 9;", instrumented)
+        _, span_entries = cm.generate_cs_outside_method_schemata(
+            src, sut_span=[multi_line, multi_line]
+        )
+        self.assertEqual(span_entries, [])
 
 
 if __name__ == "__main__":

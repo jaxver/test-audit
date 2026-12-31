@@ -143,10 +143,10 @@ def candidates(
         outside_ids = {id(c) for c in _outside_constant_nodes(tree)}
     for idx, node in enumerate(ast.walk(tree)):
         line = getattr(node, "lineno", None)
+        if line not in lines:
+            continue
         if id(node) in outside_ids and isinstance(node, ast.Constant):
             out.append((idx, "constant-flip", int(line)))
-            continue
-        if line not in lines:
             continue
         if isinstance(node, ast.Compare) and node.ops and type(node.ops[0]) in _COMPARE_OP_SWAPS:
             out.append((idx, "relational-flip", line))
@@ -875,6 +875,7 @@ def run_case(
     work_dir_override: Path | None = None,
     batch_mode: bool = True,
     use_image_python: bool = False,
+    include_outside_method: bool = False,
 ) -> dict[str, Any]:
     """Run baseline coverage + deterministic AST mutation probe for a single test record."""
     avail = mem_available_gib()
@@ -964,7 +965,7 @@ def run_case(
                     trees[f] = ast.parse((work / f).read_text(encoding="utf-8", errors="replace"))
                 except SyntaxError:
                     continue
-            every = [(f, *c) for f, tree in trees.items() for c in candidates(tree, pool[f], include_outside_method=True)]
+            every = [(f, *c) for f, tree in trees.items() for c in candidates(tree, pool[f], include_outside_method=include_outside_method)]
             vb_cands = [c for c in every if c[2] in VALUE_BRANCH_OPS]
             del_cands = [c for c in every if c[2] not in VALUE_BRANCH_OPS]
             picked = rng.sample(vb_cands, min(stage_cap, len(vb_cands)))
