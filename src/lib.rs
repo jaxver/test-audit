@@ -6,3 +6,4 @@ pub mod csharp;
 pub mod discover;
 pub mod dump;
 pub mod model;
+pub mod verify;
