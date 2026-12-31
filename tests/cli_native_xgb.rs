@@ -139,7 +139,6 @@ fn model_bundle_is_mutually_exclusive() {
     let bp = bundle.to_str().unwrap();
     let cases: Vec<Vec<&str>> = vec![
         vec!["--model-endpoint", "http://127.0.0.1:1/v1/score"],
-        vec!["--update-baseline", "--allow-new"],
         vec!["--dump-pairs"],
     ];
     for extra in cases {
@@ -226,6 +225,74 @@ fn explain_populates_reasons_on_ok_rows() {
     let reasons = row["reasons"].as_array().expect("reasons array");
     assert!(!reasons.is_empty());
     assert!(reasons[0]["contribution"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn update_baseline_with_model_writes_model_findings_and_check_passes() {
+    let dir = reasons_fixture("ratchet_init");
+    let bundle = write_split_bundle(&dir, "bundle.json", "null", "0.5", "{}");
+    let bp = bundle.to_str().unwrap();
+    let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp, "--allow-new"]);
+    assert_eq!(code, 0, "{}", out);
+    let baseline = fs::read_to_string(dir.join(".test-audit-baseline.json")).unwrap();
+    assert!(baseline.contains("\"model_findings\""), "{}", baseline);
+    assert!(baseline.contains("tests/test_flagged.py::model-audit"), "{}", baseline);
+    let (code, out) = run(&dir, &["--check", "--model-bundle", bp]);
+    assert_eq!(code, 0, "{}", out);
+    assert!(!out.contains("FAIL"), "{}", out);
+}
+
+#[test]
+fn baselined_model_block_is_accepted_by_check() {
+    let dir = reasons_fixture("ratchet_block");
+    let bundle = write_split_bundle(&dir, "bundle.json", "0.7", "0.5", "{}");
+    let bp = bundle.to_str().unwrap();
+    let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp, "--allow-new"]);
+    assert_eq!(code, 0, "{}", out);
+    let baseline = fs::read_to_string(dir.join(".test-audit-baseline.json")).unwrap();
+    assert!(baseline.contains("tests/test_flagged.py::model-block"), "{}", baseline);
+    let (code, out) = run(&dir, &["--check", "--model-bundle", bp]);
+    assert_eq!(code, 0, "{}", out);
+    assert!(!out.contains("FAIL"), "{}", out);
+}
+
+#[test]
+fn net_new_model_audit_fails_check_and_blocks_baseline_raise() {
+    let dir = reasons_fixture("ratchet_netnew");
+    let bundle = write_split_bundle(&dir, "bundle.json", "null", "0.5", "{}");
+    let bp = bundle.to_str().unwrap();
+    let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp, "--allow-new"]);
+    assert_eq!(code, 0, "{}", out);
+    fs::write(
+        dir.join("tests/test_flagged2.py"),
+        "from unittest.mock import Mock\n\ndef test_flagged2():\n    m = Mock()\n    assert add(m, 2) == 3\n",
+    )
+    .unwrap();
+    let (code, out) = run(&dir, &["--check", "--model-bundle", bp]);
+    assert_eq!(code, 1, "{}", out);
+    assert!(out.contains("FAIL") && out.contains("net-new"), "{}", out);
+    let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp]);
+    assert_eq!(code, 2, "{}", out);
+    assert!(out.contains("refusing to raise"), "{}", out);
+}
+
+#[test]
+fn fixed_model_finding_fails_lock_gain_and_shrinks_baseline() {
+    let dir = reasons_fixture("ratchet_shrink");
+    let bundle = write_split_bundle(&dir, "bundle.json", "null", "0.5", "{}");
+    let bp = bundle.to_str().unwrap();
+    let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp, "--allow-new"]);
+    assert_eq!(code, 0, "{}", out);
+    fs::write(dir.join("tests/test_flagged.py"), "def test_flagged():\n    assert add(1, 2) == 3\n").unwrap();
+    let (code, out) = run(&dir, &["--check", "--model-bundle", bp]);
+    assert_eq!(code, 1, "{}", out);
+    assert!(out.contains("lock the gain in: rerun with --update-baseline"), "{}", out);
+    let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp]);
+    assert_eq!(code, 0, "{}", out);
+    let baseline = fs::read_to_string(dir.join(".test-audit-baseline.json")).unwrap();
+    assert!(baseline.contains("\"model_findings\": {}"), "{}", baseline);
+    let (code, out) = run(&dir, &["--check", "--model-bundle", bp]);
+    assert_eq!(code, 0, "{}", out);
 }
 
 #[test]

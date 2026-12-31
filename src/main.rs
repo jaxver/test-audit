@@ -269,7 +269,22 @@ fn tally(found: &[Finding]) -> (BTreeMap<String, usize>, HashMap<String, Finding
     (counts, first)
 }
 
-fn load_baseline(path: &Path) -> Result<BTreeMap<String, usize>, ToolError> {
+#[derive(Default)]
+struct Baseline {
+    files: BTreeMap<String, usize>,
+    model_findings: Option<BTreeMap<String, usize>>,
+}
+
+fn parse_baseline_counts(obj: &serde_json::Map<String, serde_json::Value>) -> Result<BTreeMap<String, usize>, ToolError> {
+    let mut out = BTreeMap::new();
+    for (k, val) in obj {
+        let n = val.as_u64().ok_or_else(|| ToolError("invalid baseline count".into()))? as usize;
+        out.insert(k.clone(), n);
+    }
+    Ok(out)
+}
+
+fn load_baseline(path: &Path) -> Result<Baseline, ToolError> {
     if !path.is_file() {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         return Err(ToolError(format!("baseline missing: {}; create it with --update-baseline --allow-new", name)));
@@ -277,12 +292,14 @@ fn load_baseline(path: &Path) -> Result<BTreeMap<String, usize>, ToolError> {
     let text = fs::read_to_string(path).map_err(|e| ToolError(e.to_string()))?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| ToolError(e.to_string()))?;
     let files = v.get("files").and_then(|x| x.as_object()).ok_or_else(|| ToolError("'files'".to_string()))?;
-    let mut out = BTreeMap::new();
-    for (k, val) in files {
-        let n = val.as_u64().ok_or_else(|| ToolError("invalid baseline count".into()))? as usize;
-        out.insert(k.clone(), n);
-    }
-    Ok(out)
+    let model_findings = match v.get("model_findings") {
+        Some(x) => {
+            let obj = x.as_object().ok_or_else(|| ToolError("'model_findings'".to_string()))?;
+            Some(parse_baseline_counts(obj)?)
+        }
+        None => None,
+    };
+    Ok(Baseline { files: parse_baseline_counts(files)?, model_findings })
 }
 
 fn py_json_escape(s: &str) -> String {
@@ -314,10 +331,7 @@ fn py_json_escape(s: &str) -> String {
     out
 }
 
-fn write_baseline(path: &Path, counts: &BTreeMap<String, usize>) -> Result<(), ToolError> {
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| ToolError(e.to_string()))?; }
-    let mut s = String::new();
-    s.push_str("{\n  \"version\": 1,\n  \"files\": ");
+fn write_count_map(s: &mut String, counts: &BTreeMap<String, usize>) {
     if counts.is_empty() {
         s.push_str("{}");
     } else {
@@ -330,28 +344,82 @@ fn write_baseline(path: &Path, counts: &BTreeMap<String, usize>) -> Result<(), T
         }
         s.push_str("  }");
     }
+}
+
+fn write_baseline(path: &Path, counts: &BTreeMap<String, usize>, model_counts: Option<&BTreeMap<String, usize>>) -> Result<(), ToolError> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| ToolError(e.to_string()))?; }
+    let mut s = String::new();
+    s.push_str("{\n  \"version\": 1,\n  \"files\": ");
+    write_count_map(&mut s, counts);
+    if let Some(mc) = model_counts {
+        s.push_str(",\n  \"model_findings\": ");
+        write_count_map(&mut s, mc);
+    }
     s.push_str("\n}\n");
     fs::write(path, s).map_err(|e| ToolError(e.to_string()))?;
     Ok(())
 }
 
-fn update_baseline(root: &Path, allow_new: bool, baseline_path: &Path) -> Result<i32, ToolError> {
+fn model_finding_key(f: &ModelFinding) -> String {
+    format!("{}::model-{}", f.file_path, f.tier)
+}
+
+fn update_baseline(
+    root: &Path,
+    allow_new: bool,
+    baseline_path: &Path,
+    url: Option<&str>,
+    native: Option<&test_audit::native_xgb::NativeModel>,
+) -> Result<i32, ToolError> {
     let candidates = discover(root)?;
     let (found, tests) = scan_paths(root, &candidates)?;
     if tests == 0 {
         return Err(ToolError("no test functions were found; refusing to write the baseline".into()));
     }
     let (counts, _) = tally(&found);
-    let current = if baseline_path.is_file() { load_baseline(baseline_path)? } else { BTreeMap::new() };
-    let raised: Vec<String> = counts.iter().filter(|(k, n)| **n > *current.get(*k).unwrap_or(&0)).map(|(k, _)| k.clone()).collect();
+    let previous = if baseline_path.is_file() { load_baseline(baseline_path)? } else { Baseline::default() };
+    let previous_model = previous.model_findings.clone().unwrap_or_default();
+    let model_counts: Option<BTreeMap<String, usize>> = if url.is_some() || native.is_some() {
+        let eligible = eligible_records_for(root, &candidates)?;
+        let findings = match native {
+            Some(model) => model.evaluate(&eligible),
+            None => evaluate_model_endpoint(url.unwrap(), &eligible)?,
+        };
+        let mut mc = BTreeMap::new();
+        for f in &findings {
+            if f.tier != "ok" {
+                *mc.entry(model_finding_key(f)).or_insert(0) += 1;
+            }
+        }
+        Some(mc)
+    } else {
+        None
+    };
+    let mut raised: Vec<String> = counts
+        .iter()
+        .filter(|(k, n)| **n > *previous.files.get(*k).unwrap_or(&0))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if let Some(mc) = &model_counts {
+        raised.extend(
+            mc.iter()
+                .filter(|(k, n)| **n > *previous_model.get(*k).unwrap_or(&0))
+                .map(|(k, _)| k.clone()),
+        );
+    }
     if !raised.is_empty() && !allow_new {
         let shown: Vec<String> = raised.iter().take(10).cloned().collect();
         eprintln!("ERROR refusing to raise or add baseline entries for: {}; fix the tests, or pass --allow-new to accept them", shown.join(", "));
         return Ok(2);
     }
-    write_baseline(baseline_path, &counts)?;
+    write_baseline(baseline_path, &counts, model_counts.as_ref())?;
     let total: usize = counts.values().sum();
-    println!("{}: baseline now {} findings in {} keys", CHECK, total, counts.len());
+    let model_total: usize = model_counts.as_ref().map(|m| m.values().sum()).unwrap_or(0);
+    if model_counts.is_some() {
+        println!("{}: baseline now {} findings in {} keys ({} model findings)", CHECK, total, counts.len(), model_total);
+    } else {
+        println!("{}: baseline now {} findings in {} keys", CHECK, total, counts.len());
+    }
     Ok(0)
 }
 
@@ -483,7 +551,7 @@ fn check_mode(
         let exempt_suspended = diff_state
             .map(|ds| ds.touched_test_files.contains(path_part))
             .unwrap_or(false);
-        let allowed = if exempt_suspended { 0 } else { *baseline.get(key).unwrap_or(&0) };
+        let allowed = if exempt_suspended { 0 } else { *baseline.files.get(key).unwrap_or(&0) };
         if count > allowed {
             let finding = &first[key];
             let rule = key.rsplit("::").next().unwrap_or("");
@@ -496,7 +564,7 @@ fn check_mode(
         }
     }
     if !scoped {
-        for (key, &allowed) in baseline.iter() {
+        for (key, &allowed) in baseline.files.iter() {
             let actual = *counts.get(key).unwrap_or(&0);
             if actual < allowed {
                 let (path, rule) = key.rsplit_once("::").unwrap_or((key.as_str(), ""));
@@ -556,13 +624,21 @@ fn check_mode(
             }
         }
     }
+    let mut model_counts: BTreeMap<String, usize> = BTreeMap::new();
+    if tier2_active && baseline.model_findings.is_some() {
+        for f in &model_results {
+            if f.tier != "ok" {
+                *model_counts.entry(model_finding_key(f)).or_insert(0) += 1;
+            }
+        }
+    }
     if tier2_active && verify_cfg.is_some() && ref_cfg.is_some() {
         let vcfg = verify_cfg.unwrap();
         let rcfg = ref_cfg.unwrap();
         let recs = &model_records;
         let mut rcfg_eff = rcfg.clone();
         if rcfg_eff.exclude_keys.is_empty() {
-            rcfg_eff.exclude_keys = baseline_exempt_keys(&first, &counts, &baseline, recs);
+            rcfg_eff.exclude_keys = baseline_exempt_keys(&first, &counts, &baseline.files, recs);
         }
         let shortlist = test_audit::referee::build_shortlist(recs, &model_results, &rcfg_eff);
         let mut cache = cache_path.map(test_audit::verify_cache::VerifyCache::load).unwrap_or_default();
@@ -625,18 +701,28 @@ fn check_mode(
     } else if tier2_active {
         for f in &model_results {
             match f.tier.as_str() {
-                "block" => failures.push(Failure {
-                    path: f.file_path.clone(),
-                    message: format!(
-                        "model tier block: {} (test {}, probability {:.3}){}",
-                        f.category,
-                        f.test_id,
-                        f.defect_probability,
-                        reasons_suffix(&f.reasons)
-                    ),
-                    remedy: "inspect the named test".into(),
-                    line: None,
-                }),
+                "block" => {
+                    let key = model_finding_key(f);
+                    let baselined = baseline
+                        .model_findings
+                        .as_ref()
+                        .map(|bf| model_counts.get(&key).copied().unwrap_or(0) <= *bf.get(&key).unwrap_or(&0))
+                        .unwrap_or(false);
+                    if !baselined {
+                        failures.push(Failure {
+                            path: f.file_path.clone(),
+                            message: format!(
+                                "model tier block: {} (test {}, probability {:.3}){}",
+                                f.category,
+                                f.test_id,
+                                f.defect_probability,
+                                reasons_suffix(&f.reasons)
+                            ),
+                            remedy: "inspect the named test".into(),
+                            line: None,
+                        });
+                    }
+                }
                 "audit" => audit.push(f.clone()),
                 _ => {}
             }
@@ -660,6 +746,36 @@ fn check_mode(
             }
         }
         verify_resp = Some(resp);
+    }
+    if tier2_active {
+        if let Some(bf) = &baseline.model_findings {
+            for (key, &count) in &model_counts {
+                let allowed = *bf.get(key).unwrap_or(&0);
+                if count > allowed {
+                    let path = key.rsplit_once("::").map(|(p, _)| p).unwrap_or(key.as_str()).to_string();
+                    failures.push(Failure {
+                        path,
+                        message: format!("{}: {} net-new model finding(s), baseline allows {}", key, count, allowed),
+                        remedy: "inspect the named test".into(),
+                        line: None,
+                    });
+                }
+            }
+            if !scoped {
+                for (key, &allowed) in bf {
+                    let actual = *model_counts.get(key).unwrap_or(&0);
+                    if actual < allowed {
+                        let path = key.rsplit_once("::").map(|(p, _)| p).unwrap_or(key.as_str()).to_string();
+                        failures.push(Failure {
+                            path,
+                            message: format!("{}: model findings fell from {} to {}", key, allowed, actual),
+                            remedy: "lock the gain in: rerun with --update-baseline".into(),
+                            line: None,
+                        });
+                    }
+                }
+            }
+        }
     }
     for f in &failures {
         let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
@@ -859,9 +975,6 @@ fn run() -> i32 {
         }
     };
     let baseline_path = root.join(&args.baseline);
-    if args.model_endpoint.is_some() && args.update_baseline {
-        usage_error("--model-endpoint cannot be combined with --update-baseline");
-    }
     if args.dump_pairs && (args.check || args.update_baseline) {
         usage_error("--dump-pairs cannot be combined with --check or --update-baseline");
     }
@@ -872,9 +985,6 @@ fn run() -> i32 {
         Some(pb) => {
             if args.model_endpoint.is_some() {
                 usage_error("--model-bundle cannot be combined with --model-endpoint");
-            }
-            if args.update_baseline {
-                usage_error("--model-bundle cannot be combined with --update-baseline");
             }
             if args.dump_pairs {
                 usage_error("--model-bundle cannot be combined with --dump-pairs");
@@ -966,7 +1076,7 @@ fn run() -> i32 {
     let result: Result<i32, ToolError> = if args.dump_pairs {
         dump_mode(&root, args.repo_id.as_deref(), expanded.as_deref())
     } else if args.update_baseline {
-        update_baseline(&root, args.allow_new, &baseline_path)
+        update_baseline(&root, args.allow_new, &baseline_path, args.model_endpoint.as_deref(), native_model.as_ref())
     } else if !args.check {
         if args.model_endpoint.is_some() || native_model.is_some() || verify_cfg.is_some() {
             run_report_with_model(
