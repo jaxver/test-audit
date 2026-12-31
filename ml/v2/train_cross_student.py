@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -62,12 +62,18 @@ def _sdpa_attention_forward(self, hidden_states, attention_mask=None, position_i
     return self.out_proj(attn)
 
 
-def load_backbone(name, device):
+def load_backbone(name, device, head_mode="pretrained"):
     path = _snapshot(MODELS[name])
     trust = name == "coderank"
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     tok = AutoTokenizer.from_pretrained(path, trust_remote_code=trust)
-    model = AutoModel.from_pretrained(path, trust_remote_code=trust, dtype=dtype).to(device).eval()
+    use_reranker_head = name == "gte" and head_mode == "pretrained"
+    if use_reranker_head:
+        model = AutoModelForSequenceClassification.from_pretrained(
+            path, num_labels=1, trust_remote_code=False, dtype=dtype,
+        ).to(device).eval()
+    else:
+        model = AutoModel.from_pretrained(path, trust_remote_code=trust, dtype=dtype).to(device).eval()
     if trust:
         if not hasattr(model, "get_extended_attention_mask"):
             def _geam(self, attention_mask, input_shape, device_=None, dtype_=None):
@@ -85,14 +91,21 @@ def load_backbone(name, device):
 
 
 class CrossStudent(nn.Module):
-    def __init__(self, backbone, hidden, dtype):
+    def __init__(self, backbone, hidden, dtype, use_backbone_head=None):
         super().__init__()
         self.backbone = backbone
+        if use_backbone_head is None:
+            use_backbone_head = hasattr(backbone, "classifier")
+        self.use_backbone_head = bool(use_backbone_head)
         self.dropout = nn.Dropout(0.1)
-        self.head = nn.Linear(hidden, 1).to(dtype=dtype)
+        self.head = None if self.use_backbone_head else nn.Linear(hidden, 1).to(dtype=dtype)
 
     def forward(self, **enc):
-        h = self.backbone(**enc).last_hidden_state[:, 0].float()
+        out = self.backbone(**enc)
+        if self.use_backbone_head:
+            logits = out.logits if hasattr(out, "logits") else (out[0] if isinstance(out, (tuple, list)) else out)
+            return logits.squeeze(-1).float()
+        h = out.last_hidden_state[:, 0].float()
         return self.head(self.dropout(h).to(self.head.weight.dtype)).squeeze(-1).float()
 
 
@@ -109,9 +122,20 @@ def dual_loss(logits, y, kill_rate=None, bce_w=0.7, smooth_w=0.3):
     return per.mean()
 
 
-def encode(tok, recs, max_len=MAX_LEN):
-    pairs = [v2_features.pair_texts(r) for r in recs]
-    return tok([p[0] for p in pairs], [p[1] for p in pairs], padding=True, truncation=True,
+def _cap_head_tail(tok, text, cap=768):
+    ids = tok(text, add_special_tokens=False)["input_ids"]
+    if len(ids) <= cap:
+        return text
+    half = cap // 2
+    head = tok.decode(ids[:half], skip_special_tokens=False)
+    tail = tok.decode(ids[-half:], skip_special_tokens=False)
+    return head + "\n...\n" + tail
+
+
+def encode(tok, recs, max_len=MAX_LEN, test_cap=768):
+    pairs = [v2_features.pair_texts_assertion_first(r) for r in recs]
+    firsts = [_cap_head_tail(tok, p[0], cap=test_cap) for p in pairs]
+    return tok(firsts, [p[1] for p in pairs], padding=True, truncation="only_second",
                max_length=max_len, return_tensors="pt")
 
 
@@ -150,8 +174,14 @@ def fusion_oof(rows, z_margin, y, fold, params=None):
 def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, seed=0, log_every=1):
     torch.manual_seed(seed)
     if head_only:
-        for p in model.backbone.parameters():
+        for p in model.parameters():
             p.requires_grad_(False)
+        if model.head is not None:
+            model.head.requires_grad_(True)
+        else:
+            for name, p in model.backbone.named_parameters():
+                if name.startswith("head.") or name.startswith("classifier."):
+                    p.requires_grad_(True)
     else:
         for p in model.parameters():
             p.requires_grad_(True)
