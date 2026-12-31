@@ -1484,13 +1484,6 @@ fn collect_ts_object_bindings(pattern: Node, src: &str, out: &mut Vec<(String, S
     }
 }
 
-fn line_index(src: &str, byte: usize) -> usize {
-    src.as_bytes()[..byte.min(src.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-}
-
 #[derive(Clone)]
 struct DefRecord<'t> {
     line: usize,
@@ -1922,7 +1915,7 @@ fn is_simple_passthrough_expr(
     }
 }
 
-fn control_header_lines(lang: Lang, node: Node, src: &str) -> Vec<usize> {
+fn control_header_lines(lang: Lang, node: Node) -> Vec<usize> {
     let mut lines = Vec::new();
     let mut cur = node.parent();
     while let Some(p) = cur {
@@ -1951,7 +1944,7 @@ fn control_header_lines(lang: Lang, node: Node, src: &str) -> Vec<usize> {
             ),
         };
         if is_header {
-            lines.push(line_index(src, p.start_byte()));
+            lines.push(p.start_position().row);
         }
         cur = p.parent();
     }
@@ -2177,7 +2170,7 @@ fn record_return_expr<'t>(
         }
         for (field, rhs) in fields {
             data.sources.entry(field).or_default().push(FieldSourceInfo {
-                lines: vec![return_line, line_index(src, rhs.start_byte())],
+                lines: vec![return_line, rhs.start_position().row],
                 rhs: Some(rhs),
                 control_lines: control.clone(),
             });
@@ -2210,7 +2203,7 @@ fn push_local_field_defs<'t>(
             .entry(field)
             .or_default()
             .push(FieldSourceInfo {
-                lines: vec![line, line_index(src, rhs_node.start_byte())],
+                lines: vec![line, rhs_node.start_position().row],
                 rhs: Some(rhs_node),
                 control_lines: control.to_vec(),
             });
@@ -2334,8 +2327,23 @@ pub fn extract_sut_field_slices(
         let params = extract_param_names(lang, scope, sut_code);
         let mut data: ScopeData = ScopeData::default();
         walk_scope(lang, scope, true, &mut |n| {
-            let line = line_index(sut_code, n.start_byte());
-            let control = control_header_lines(lang, n, sut_code);
+            if !matches!(
+                n.kind(),
+                "assignment"
+                    | "augmented_assignment"
+                    | "let_declaration"
+                    | "assignment_expression"
+                    | "compound_assignment_expr"
+                    | "augmented_assignment_expression"
+                    | "variable_declarator"
+                    | "return_statement"
+                    | "return_expression"
+                    | "arrow_expression_clause"
+            ) {
+                return;
+            }
+            let line = n.start_position().row;
+            let control = control_header_lines(lang, n);
             match lang {
                 Lang::Python => {
                     if matches!(n.kind(), "assignment" | "augmented_assignment") {
@@ -2388,8 +2396,8 @@ pub fn extract_sut_field_slices(
                     }
                     if n.kind() == "return_statement" {
                         if let Some(expr) = n.named_child(0) {
-                            let rline = line_index(sut_code, n.start_byte());
-                            let rcontrol = control_header_lines(lang, n, sut_code);
+                            let rline = n.start_position().row;
+                            let rcontrol = control_header_lines(lang, n);
                             record_return_expr(
                                 lang,
                                 expr,
@@ -2467,8 +2475,8 @@ pub fn extract_sut_field_slices(
                     }
                     if n.kind() == "return_expression" {
                         if let Some(expr) = n.named_child(0) {
-                            let rline = line_index(sut_code, n.start_byte());
-                            let rcontrol = control_header_lines(lang, n, sut_code);
+                            let rline = n.start_position().row;
+                            let rcontrol = control_header_lines(lang, n);
                             record_return_expr(
                                 lang,
                                 expr,
@@ -2539,8 +2547,8 @@ pub fn extract_sut_field_slices(
                     }
                     if n.kind() == "return_statement" {
                         if let Some(expr) = n.named_child(0) {
-                            let rline = line_index(sut_code, n.start_byte());
-                            let rcontrol = control_header_lines(lang, n, sut_code);
+                            let rline = n.start_position().row;
+                            let rcontrol = control_header_lines(lang, n);
                             record_return_expr(
                                 lang,
                                 expr,
@@ -2610,8 +2618,8 @@ pub fn extract_sut_field_slices(
                     }
                     if n.kind() == "return_statement" {
                         if let Some(expr) = n.named_child(0) {
-                            let rline = line_index(sut_code, n.start_byte());
-                            let rcontrol = control_header_lines(lang, n, sut_code);
+                            let rline = n.start_position().row;
+                            let rcontrol = control_header_lines(lang, n);
                             record_return_expr(
                                 lang,
                                 expr,
@@ -2625,8 +2633,8 @@ pub fn extract_sut_field_slices(
                     }
                     if n.kind() == "arrow_expression_clause" {
                         if let Some(expr) = n.named_child(0) {
-                            let rline = line_index(sut_code, n.start_byte());
-                            let rcontrol = control_header_lines(lang, n, sut_code);
+                            let rline = n.start_position().row;
+                            let rcontrol = control_header_lines(lang, n);
                             record_return_expr(
                                 lang,
                                 expr,
@@ -2657,8 +2665,8 @@ pub fn extract_sut_field_slices(
                                     | "identifier"
                                     | "block"
                             ) {
-                                let rline = line_index(sut_code, last.start_byte());
-                                let rcontrol = control_header_lines(lang, last, sut_code);
+                                let rline = last.start_position().row;
+                                let rcontrol = control_header_lines(lang, last);
                                 record_return_expr(
                                     lang,
                                     last,
@@ -2676,8 +2684,8 @@ pub fn extract_sut_field_slices(
             Lang::TypeScript if scope.kind() == "arrow_function" => {
                 if let Some(body) = scope.child_by_field_name("body") {
                     if body.kind() != "statement_block" {
-                        let rline = line_index(sut_code, body.start_byte());
-                        let rcontrol = control_header_lines(lang, body, sut_code);
+                        let rline = body.start_position().row;
+                        let rcontrol = control_header_lines(lang, body);
                         record_return_expr(
                             lang,
                             body,
