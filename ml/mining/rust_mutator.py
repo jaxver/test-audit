@@ -483,14 +483,24 @@ def parse_outcomes(
                 s_cnt += 1
                 if len(surviving_diffs) < 4:
                     surviving_diffs.append({"file": mfile, "line": line, "genre": genre, "replacement": repl[:120]})
-        all_outcomes.append({
-            "file": mfile,
-            "line": line,
-            "op": genre,
-            "before": "",
-            "after": repl[:500],
-            "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if kill_kind == "A" else "CRASH_KILL"),
-        })
+        sp = m.get("span") or {}
+        sp_start = sp.get("start") or {}
+        sp_end = sp.get("end") or {}
+        loc_extra: dict[str, Any] = {}
+        if sp_start:
+            loc_extra["loc"] = {"start": sp_start, "end": sp_end}
+            if sp_start.get("line") == sp_end.get("line") and sp_start.get("column") is not None and sp_end.get("column") is not None:
+                loc_extra["col_span"] = [sp_start["column"], sp_end["column"]]
+        if not is_del:
+            all_outcomes.append({
+                "file": mfile,
+                "line": line,
+                "op": genre,
+                "before": "",
+                "after": repl[:500],
+                "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if kill_kind == "A" else "CRASH_KILL"),
+                **loc_extra,
+            })
         if is_ret:
             ret_valid += 1
             if not killed:
@@ -595,14 +605,24 @@ def parse_schemata_outcomes(
                 s_cnt += 1
                 if len(surviving_diffs) < 4:
                     surviving_diffs.append({"file": mfile, "line": line, "genre": genre, "replacement": repl[:120]})
-        all_outcomes.append({
-            "file": mfile,
-            "line": line,
-            "op": genre,
-            "before": "",
-            "after": repl[:500],
-            "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if item.kill_kind == "A" else "CRASH_KILL"),
-        })
+        sp = m.get("span") or {}
+        sp_start = sp.get("start") or {}
+        sp_end = sp.get("end") or {}
+        loc_extra: dict[str, Any] = {}
+        if sp_start:
+            loc_extra["loc"] = {"start": sp_start, "end": sp_end}
+            if sp_start.get("line") == sp_end.get("line") and sp_start.get("column") is not None and sp_end.get("column") is not None:
+                loc_extra["col_span"] = [sp_start["column"], sp_end["column"]]
+        if not is_del:
+            all_outcomes.append({
+                "file": mfile,
+                "line": line,
+                "op": genre,
+                "before": "",
+                "after": repl[:500],
+                "verdict": "SURVIVED" if not killed else ("ASSERT_KILL" if item.kill_kind == "A" else "CRASH_KILL"),
+                **loc_extra,
+            })
         if is_ret:
             ret_valid += 1
             if not killed:
