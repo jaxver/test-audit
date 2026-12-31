@@ -508,6 +508,96 @@ class CSharpSchemataUpgradeTests(unittest.TestCase):
             cm.classify_benign_csharp_mutant("return a + b;", "return a - b;")
         )
 
+    def test_const_and_case_and_optional_param_skipped(self):
+        src = (
+            "class C {\n"
+            '    public const string ReadyLine = "ok";\n'
+            "    internal const int Buf = 4096;\n"
+            "    void F(int x = 10)\n"
+            "    {\n"
+            "        switch (x) {\n"
+            "            case 10: break;\n"
+            "            default: break;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        muts = cm.generate_cs_mutants(src, [1, 12])
+        self.assertEqual(muts, [])
+        _sch, entries = cm.generate_cs_schemata(src, muts)
+        self.assertEqual(entries, [])
+
+    def test_typed_local_uses_branch_b_and_continuation_not_wrapped(self):
+        src = (
+            "class C {\n"
+            "    string M(int x) {\n"
+            "        string[] lines = x > 0 ? a : b;\n"
+            "        return lines[0];\n"
+            "    }\n"
+            "    int Arrow(int a, int b) =>\n"
+            "        Call(a, b);\n"
+            "}\n"
+        )
+        muts = cm.generate_cs_mutants(src, [2, 7])
+        sch, entries = cm.generate_cs_schemata(src, muts)
+        self.assertTrue(any(e["line"] == 3 for e in entries))
+        self.assertIn("__TestAuditCov.HitVal(3,", sch)
+        self.assertNotIn("if (__TestAuditCov.Slot", sch.splitlines()[2])
+        # Line 7 follows "=>" continuation and must NEVER be wrapped in Branch C if/else.
+        self.assertFalse(any(e["line"] == 7 for e in entries))
+
+    def test_expr_bodied_switch_arm_and_is_not_null(self):
+        src = (
+            "class C {\n"
+            "    public int Count => a + b;\n"
+            "    void CopyTo(int[] dst) => _v.CopyTo(dst, 0);\n"
+            "    bool Check(object? o) => o is not null;\n"
+            "    int Pick(int x) => x switch {\n"
+            "        1 => 10,\n"
+            "        _ => 0,\n"
+            "    };\n"
+            "}\n"
+        )
+        muts = cm.generate_cs_mutants(src, [1, 8])
+        sch, entries = cm.generate_cs_schemata(src, muts)
+        lines_hit = {e["line"] for e in entries}
+        self.assertIn(2, lines_hit)
+        self.assertIn(3, lines_hit)
+        self.assertIn(4, lines_hit)
+        self.assertIn(6, lines_hit)
+        self.assertIn("__TestAuditCov.HitVal(2,", sch)
+        self.assertIn("__TestAuditCov.Hit(3);", sch)
+        self.assertIn("o is null", sch)
+        self.assertIn("__TestAuditCov.HitVal(6,", sch)
+        self.assertNotIn("void CopyTo(int[] dst) =>", sch)
+
+    def test_resolve_assembly_from_stdout_and_msbuild_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "tests" / "Foo.Test"
+            proj_dir.mkdir(parents=True)
+            proj = proj_dir / "Foo.Test.roslyn5.0.csproj"
+            proj.write_text("<Project />", encoding="utf-8")
+            art_dir = root / "artifacts" / "bin" / "Foo.Test.roslyn5.0" / "release"
+            art_dir.mkdir(parents=True)
+            art_dll = art_dir / "Foo.Test.dll"
+            art_dll.write_bytes(b"")
+            dep_dll = root / "artifacts" / "bin" / "Foo" / "release" / "Foo.dll"
+            dep_dll.parent.mkdir(parents=True)
+            dep_dll.write_bytes(b"")
+
+            stdout = f"  Foo -> {dep_dll}\n  Foo.Test.roslyn5.0 -> {art_dll}\n"
+            resolved = cm.resolve_cs_test_assembly(proj, build_stdout=stdout)
+            self.assertEqual(resolved, art_dll)
+
+            def fake_msbuild(cmd, cwd, timeout_sec=120, extra_env=None):
+                self.assertIn("-getProperty:TargetPath", cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{art_dll}\n", stderr="")
+
+            with mock.patch.object(cm, "_run_dotnet", side_effect=fake_msbuild):
+                resolved_fb = cm.resolve_cs_test_assembly(proj, build_stdout="", cwd=root)
+            self.assertEqual(resolved_fb, art_dll)
+
 
 if __name__ == "__main__":
     unittest.main()

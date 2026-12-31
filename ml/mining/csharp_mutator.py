@@ -143,8 +143,11 @@ def build_cs_release_build_cmd(
     cmd = ["dotnet", "build", str(proj)]
     if tfm:
         cmd += ["-f", tfm]
-    cmd += ["-c", "Release", "--nologo", "-v", "q", *MSBUILD_FAST_FLAGS]
+    cmd += ["-c", "Release", "--nologo", "-v", "m", *MSBUILD_FAST_FLAGS]
     return cmd
+
+
+_CS_BUILD_DLL_RE = re.compile(r"^\s*[^:\r\n]+?\s+->\s+([^\r\n]+?\.dll)\s*$", re.MULTILINE)
 
 
 def resolve_cs_test_assembly(
@@ -152,17 +155,69 @@ def resolve_cs_test_assembly(
     tfm: str | None = None,
     *,
     configuration: str = "Release",
+    build_stdout: str = "",
+    cwd: Path | None = None,
 ) -> Path | None:
-    """Locate compiled test assembly DLL under bin/<configuration>/<tfm>/."""
+    """Locate compiled test assembly DLL via build stdout, bin/<cfg>/, or msbuild TargetPath."""
+    proj_stem_lo = proj.stem.lower()
+    proj_base_lo = proj_stem_lo.split(".roslyn", 1)[0]
+    proj_dir_lo = proj.parent.name.lower()
+
+    if build_stdout:
+        ranked: list[tuple[int, int, Path]] = []
+        for idx, raw in enumerate(_CS_BUILD_DLL_RE.findall(build_stdout)):
+            cand = Path(raw.strip().strip('"'))
+            if not cand.is_file():
+                continue
+            c_stem_lo = cand.stem.lower()
+            c_path_lo = str(cand).replace("\\", "/").lower()
+            if c_stem_lo == proj_stem_lo:
+                rank = 0
+            elif c_stem_lo == proj_base_lo or proj_stem_lo.startswith(c_stem_lo + "."):
+                rank = 1
+            elif proj_stem_lo in c_path_lo or (proj_dir_lo and proj_dir_lo in c_path_lo):
+                rank = 2
+            else:
+                continue
+            ranked.append((rank, -idx, cand))
+        if ranked:
+            ranked.sort(key=lambda x: (x[0], x[1]))
+            return ranked[0][2]
+
     bin_cfg = proj.parent / "bin" / configuration
     dll_name = f"{proj.stem}.dll"
     if tfm:
         cand = bin_cfg / tfm / dll_name
-        return cand if cand.is_file() else None
-    if not bin_cfg.is_dir():
+        if cand.is_file():
+            return cand
+    elif bin_cfg.is_dir():
+        matches = sorted(bin_cfg.glob(f"*/{dll_name}"))
+        if matches:
+            return matches[0]
+
+    # Fallback for UseArtifactsOutput or custom OutputPath/AssemblyName layouts.
+    tp_cmd = [
+        "dotnet",
+        "msbuild",
+        str(proj),
+        "-getProperty:TargetPath",
+        f"-p:Configuration={configuration}",
+    ]
+    if tfm:
+        tp_cmd.append(f"-p:TargetFramework={tfm}")
+    tp_cmd.append("-nologo")
+    try:
+        tp = _run_dotnet(tp_cmd, cwd=cwd or proj.parent, timeout_sec=30)
+    except (OSError, subprocess.SubprocessError):
         return None
-    matches = sorted(bin_cfg.glob(f"*/{dll_name}"))
-    return matches[0] if matches else None
+    if tp.returncode == 0:
+        for line in reversed(tp.stdout.splitlines()):
+            cand_txt = line.strip().strip('"')
+            if cand_txt.lower().endswith(".dll"):
+                cand = Path(cand_txt)
+                if cand.is_file():
+                    return cand
+    return None
 
 
 def build_cs_vstest_cmd(
@@ -315,7 +370,13 @@ def run_cs_schemata_matrix_for_tests(
         bp = _run_dotnet(build_cs_release_build_cmd(proj, tfm=tfm), cwd=repo_dir, timeout_sec=build_timeout_sec)
         if bp.returncode != 0:
             return False, build_cs_kill_matrix(test_names, [], {}), "schemata_build_failed"
-        test_asm = resolve_cs_test_assembly(proj, tfm=tfm, configuration="Release")
+        test_asm = resolve_cs_test_assembly(
+            proj,
+            tfm=tfm,
+            configuration="Release",
+            build_stdout=(bp.stdout or "") + "\n" + (bp.stderr or ""),
+            cwd=repo_dir,
+        )
         if test_asm is None:
             return False, build_cs_kill_matrix(test_names, [], {}), "missing_test_assembly"
 
@@ -383,9 +444,14 @@ MSBUILD_NO_ZOMBIE_ENV = {
     "UseSharedCompilation": "false",
 }
 MSBUILD_FAST_FLAGS = [
+    "-p:RunAnalyzers=false",
     "-p:RunAnalyzersDuringBuild=false",
+    "-p:EnforceCodeStyleInBuild=false",
+    "-p:GenerateDocumentationFile=false",
     "-p:UseSharedCompilation=false",
     "-p:TreatWarningsAsErrors=false",
+    "-p:WarningsNotAsErrors=",
+    "-p:NoWarn=CS0162%3BCS0168%3BCS0219%3BCS1591",
     "/nr:false",
     "-m:2",
 ]
@@ -413,8 +479,121 @@ _CS_REL_SWAPS: list[tuple[str, str]] = [
 ]
 _CS_IF_RE = re.compile(r"^(\s*(?:else\s+)?if\s*\()(.+)(\)\s*(?:\{)?\s*)$")
 _CS_VAR_RE = re.compile(r"^(\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.+)(;\s*)$")
+_CS_TYPED_LOCAL_RE = re.compile(
+    r"^(\s*(?:(?:scoped|using)\s+)?[\w<>\[\],\.\?]+\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.+)(;\s*)$"
+)
+_CS_TYPED_LOCAL_KW_HEAD_RE = re.compile(
+    r"^(?:return|throw|await|yield|new|case|default|const|ref|out|in|static|public|private|internal|protected|readonly|volatile|override|virtual|abstract|sealed|async|extern|unsafe|partial|else|do|try|catch|finally|if|for|foreach|while|switch|lock|fixed|checked|unchecked)\b"
+)
+_CS_TYPED_LOCAL_STMT_RE = re.compile(
+    r"^(?:(?:readonly|ref|scoped|using)\s+)*[\w<>\[\],\.\?]+\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:=|;)"
+)
+_CS_EXPR_BODY_RE = re.compile(
+    r"^(\s*(?:(?:public|private|protected|internal|static|virtual|override|sealed|new|async|extern|unsafe|partial)\s+)*(?:[\w<>\[\],\.\?]+\s+)+[\w\.<>\[\]]+\s*(?:\([^;{}]*\))?\s*=>\s*)(.+)(;\s*)$"
+)
+_CS_SWITCH_ARM_RE = re.compile(
+    r"^(\s*[^;{}]+?\s*=>\s*)(.+)(,\s*)$"
+)
+_CS_SWITCH_ARM_KW_HEAD_RE = re.compile(
+    r"^(?:public|private|protected|internal|static|var|readonly|const|return|throw|using|namespace|class|struct|record|interface|enum)\b"
+)
 _CS_IF_UNSAFE_RE = re.compile(r"\bout\s+|\bis\s+(?!null\b|not\s+null\b|true\b|false\b)\w+\s+[A-Za-z_]")
-_CS_VAR_UNSAFE_RE = re.compile(r"(Span|stackalloc|\bref\s+|=>|new\s*\()")
+_CS_VAR_UNSAFE_RE = re.compile(r"(Span|stackalloc|\bref\s+|\bout\s+|=>|new\s*\()")
+_CS_DECL_HEADER_RE = re.compile(
+    r"^(?:(?:public|private|protected|internal|static|abstract|sealed|partial|readonly|ref|record|unsafe|new|file)\s+)*(?:class|struct|record|interface|enum)\b"
+)
+_CS_IS_NULL_SWAPS: list[tuple[str, str]] = [
+    (" is not null", " is null"),
+    (" is null", " is not null"),
+    (" is not true", " is true"),
+    (" is true", " is not true"),
+    (" is not false", " is false"),
+    (" is false", " is not false"),
+]
+_CS_ARITH_SWAPS: list[tuple[str, str]] = [
+    (" + ", " - "),
+    (" - ", " + "),
+]
+
+
+def _prev_nonempty_code_line(lines: list[str], ln: int) -> str:
+    """Return stripped text of nearest preceding non-empty, non-comment line (1-indexed ln)."""
+    for idx in range(ln - 2, -1, -1):
+        s = lines[idx].strip()
+        if not s or s.startswith("//") or s.startswith("/*") or s.startswith("*"):
+            continue
+        return s
+    return ""
+
+
+def _is_continuation_prev(prev: str) -> bool:
+    if not prev:
+        return False
+    if prev.startswith("[") and prev.endswith("]"):
+        return False
+    if prev.endswith(("=>", ",", "(", "=", "?", ":", "&&", "||", "??", "+", "-", "*", "/", "|", "&")):
+        return True
+    if not prev.endswith(("{", "}", ";", "]")):
+        return True
+    return False
+
+
+def _is_const_or_non_mutable_header(stripped: str) -> bool:
+    if re.search(r"\bconst\b", stripped):
+        return True
+    if stripped.startswith(("[", "using ", "namespace ", "case ", "default:", "{", "}")):
+        return True
+    if _CS_DECL_HEADER_RE.match(stripped):
+        return True
+    return False
+
+
+def _mutate_cs_expr(expr: str, *, allow_arith: bool = True, allow_num: bool = False, allow_coalesce_default: bool = True) -> list[tuple[str, str]]:
+    """Return deterministic (op_name, mutated_expr) flips for a C# value expression."""
+    out: list[tuple[str, str]] = []
+    e_strip = expr.strip()
+    if not e_strip or e_strip.startswith("throw "):
+        return out
+    if allow_num:
+        if e_strip in ("true", "false"):
+            out.append(("boolean-flip", "false" if e_strip == "true" else "true"))
+            return out
+        m_num = re.fullmatch(r"-?\d+", e_strip)
+        if m_num:
+            out.append(("return-constant", "0" if m_num.group(0) != "0" else "1"))
+            return out
+    for old, new in _CS_IS_NULL_SWAPS:
+        if old in expr:
+            rep = _replace_outside_strings(expr, old, new)
+            if rep is not None:
+                out.append(("null-check-flip", rep))
+                break
+    for old, new in _CS_REL_SWAPS:
+        if old in expr:
+            rep = _replace_outside_strings(expr, old, new)
+            if rep is not None:
+                out.append(("relational-logical-flip", rep))
+                break
+    if allow_arith:
+        for old, new in _CS_ARITH_SWAPS:
+            if old in expr:
+                rep = _replace_outside_strings(expr, old, new)
+                if rep is not None:
+                    out.append(("arith-flip", rep))
+                    break
+    if "true" in expr:
+        rep = _replace_outside_strings(expr, "true", "false", word_boundary=True)
+        if rep is not None:
+            out.append(("boolean-flip", rep))
+    elif "false" in expr:
+        rep = _replace_outside_strings(expr, "false", "true", word_boundary=True)
+        if rep is not None:
+            out.append(("boolean-flip", rep))
+    if allow_coalesce_default and " ?? " in expr and "??=" not in expr:
+        rep = _replace_outside_strings(expr, " ?? ", " ?? ")
+        if rep is not None:
+            out.append(("null-coalesce-default", "default!"))
+    return out
 
 
 def _parens_balanced(expr: str) -> bool:
@@ -623,10 +802,79 @@ def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]
     for ln in range(lo, hi + 1):
         line = lines[ln - 1]
         stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("["):
+        if not stripped or stripped.startswith("//") or stripped.startswith("/*"):
             continue
-        if stripped.startswith(("using ", "namespace ", "public class", "private class", "internal class", "public interface", "{", "}")):
+        if _is_const_or_non_mutable_header(stripped):
             continue
+        # Skip optional parameter lines inside method signatures (no terminating ';', '{', '}', or switch-arm ',')
+        if stripped.endswith(")") and "=" in stripped and not stripped.startswith(("if ", "if(", "else if", "while ", "for ", "foreach ")):
+            continue
+        line_no_nl = line.rstrip("\r\n")
+        nl = "\n" if line.endswith("\n") else ""
+
+        # Modern C#: single-line expression-bodied member (<decl> => <expr>;)
+        m_eb = _CS_EXPR_BODY_RE.match(line_no_nl)
+        if m_eb and _parens_balanced(m_eb.group(1)) and _parens_balanced(m_eb.group(2)) and "=>" not in m_eb.group(2):
+            prefix, orig_expr, suffix = m_eb.group(1), m_eb.group(2), m_eb.group(3)
+            if not orig_expr.strip().startswith("throw ") and not _CS_VAR_UNSAFE_RE.search(orig_expr) and not re.search(r"\bref\b", prefix):
+                is_void = re.search(r"\bvoid\b", prefix) is not None
+                flips = _mutate_cs_expr(orig_expr, allow_arith=not is_void, allow_num=not is_void, allow_coalesce_default=not is_void)
+                for op_name, mut_expr in flips:
+                    mut_line = f"{prefix}{mut_expr}{suffix}{nl}"
+                    mutants.append({
+                        "line": ln,
+                        "op": op_name,
+                        "is_vb": not is_void,
+                        "is_ret": not is_void,
+                        "before": stripped[:160],
+                        "after": mut_line.strip()[:160],
+                        "new_line": mut_line,
+                        "mut_expr": mut_expr,
+                    })
+                if is_void:
+                    mutants.append({
+                        "line": ln,
+                        "op": "delete-statement",
+                        "is_vb": False,
+                        "is_ret": False,
+                        "before": stripped[:160],
+                        "after": "/* deleted */",
+                        "new_line": f"{prefix}/* deleted */{suffix}{nl}",
+                        "mut_expr": "",
+                    })
+                elif orig_expr.strip() not in ("default", "default!", "null"):
+                    mut_line = f"{prefix}default!{suffix}{nl}"
+                    mutants.append({
+                        "line": ln,
+                        "op": "return-default",
+                        "is_vb": True,
+                        "is_ret": True,
+                        "before": stripped[:160],
+                        "after": mut_line.strip()[:160],
+                        "new_line": mut_line,
+                        "mut_expr": "default!",
+                    })
+                continue
+
+        # Modern C#: single-line switch expression arm (<pattern> => <expr>,)
+        m_sw = _CS_SWITCH_ARM_RE.match(line_no_nl)
+        if m_sw and not _CS_SWITCH_ARM_KW_HEAD_RE.match(stripped) and _parens_balanced(m_sw.group(2)) and "=>" not in m_sw.group(2):
+            prefix, orig_expr, suffix = m_sw.group(1), m_sw.group(2), m_sw.group(3)
+            if not orig_expr.strip().startswith("throw ") and not _CS_VAR_UNSAFE_RE.search(orig_expr):
+                for op_name, mut_expr in _mutate_cs_expr(orig_expr, allow_arith=True, allow_num=True, allow_coalesce_default=False):
+                    mut_line = f"{prefix}{mut_expr}{suffix}{nl}"
+                    mutants.append({
+                        "line": ln,
+                        "op": op_name,
+                        "is_vb": True,
+                        "is_ret": False,
+                        "before": stripped[:160],
+                        "after": mut_line.strip()[:160],
+                        "new_line": mut_line,
+                        "mut_expr": mut_expr,
+                    })
+                continue
+
         # Return literal replacements
         m_ret_bool = re.search(r"\breturn\s+(true|false)\s*;", line)
         if m_ret_bool:
@@ -665,6 +913,21 @@ def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]
                 "after": line[: len(line) - len(line.lstrip())] + "return default!;",
                 "new_line": line[: len(line) - len(line.lstrip())] + "return default!;\n",
             })
+        # is null / is not null / is true / is false flips
+        for old, new in _CS_IS_NULL_SWAPS:
+            if old in stripped:
+                rep = _replace_outside_strings(line, old, new)
+                if rep is not None:
+                    mutants.append({
+                        "line": ln,
+                        "op": "null-check-flip",
+                        "is_vb": True,
+                        "is_ret": False,
+                        "before": stripped[:160],
+                        "after": rep.strip()[:160],
+                        "new_line": rep,
+                    })
+                    break
         # Relational / logical flips strictly outside string/char literals
         for old, new in _CS_REL_SWAPS:
             if old in stripped:
@@ -680,6 +943,24 @@ def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]
                         "new_line": rep,
                     })
                     break
+        # Arithmetic + / - flip on value lines (return / var / typed local decl)
+        if stripped.startswith("return ") or _CS_VAR_RE.match(line_no_nl) or (
+            _CS_TYPED_LOCAL_RE.match(line_no_nl) and not _CS_TYPED_LOCAL_KW_HEAD_RE.match(stripped)
+        ):
+            for old, new in _CS_ARITH_SWAPS:
+                if old in stripped:
+                    rep = _replace_outside_strings(line, old, new)
+                    if rep is not None:
+                        mutants.append({
+                            "line": ln,
+                            "op": "arith-flip",
+                            "is_vb": True,
+                            "is_ret": stripped.startswith("return "),
+                            "before": stripped[:160],
+                            "after": rep.strip()[:160],
+                            "new_line": rep,
+                        })
+                        break
         # Simple true/false literal flip outside return and strings
         if "true" in stripped and not stripped.startswith("return "):
             rep = _replace_outside_strings(line, "true", "false", word_boundary=True)
@@ -705,8 +986,13 @@ def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]
                     "after": rep.strip()[:160],
                     "new_line": rep,
                 })
-        # Statement deletion for non-return simple statements
-        if stripped.endswith(";") and not stripped.startswith(("return ", "var ", "if ", "else", "for ", "while ", "throw ")):
+        # Statement deletion for non-return simple statements (never typed local decls or const/continuation lines)
+        if (
+            stripped.endswith(";")
+            and not stripped.startswith(("return ", "var ", "if ", "else", "for ", "while ", "throw ", "yield ", "case ", "default:", ".", ")", "?", ":", "&&", "||", "??", "=>"))
+            and not _CS_TYPED_LOCAL_STMT_RE.match(stripped)
+            and not _is_continuation_prev(_prev_nonempty_code_line(lines, ln))
+        ):
             indent = line[: len(line) - len(line.lstrip())]
             mutants.append({
                 "line": ln,
@@ -727,16 +1013,21 @@ def generate_cs_mutants(src: str, span: list[int] | None) -> list[dict[str, Any]
 def _is_wrappable_stmt(stripped: str) -> bool:
     if not stripped.endswith(";"):
         return False
+    if re.search(r"\bconst\b", stripped.split("=", 1)[0]):
+        return False
     if stripped.startswith((
         "var ", "const ", "if ", "else", "for ", "foreach ", "while ", "using ",
         "case ", "default:", "{", "}", "public ", "private ", "internal ", "protected ",
-        "static ", "readonly ", "event ", "delegate ", "return;",
+        "static ", "readonly ", "event ", "delegate ", "return;", "throw ", "yield ",
         "get;", "get ", "set;", "set ", "init;", "init ",
+        ".", ")", "?", ":", "&&", "||", "??", "=>",
     )):
         return False
     if "=> " in stripped and not stripped.startswith("return "):
         return False
     if "{ get;" in stripped or "{get;" in stripped:
+        return False
+    if not stripped.startswith("return ") and _CS_TYPED_LOCAL_STMT_RE.match(stripped):
         return False
     return stripped.count("(") == stripped.count(")") and stripped.count("{") == stripped.count("}")
 
@@ -761,8 +1052,13 @@ def generate_cs_schemata(src: str, mutants: list[dict[str, Any]]) -> tuple[str, 
         stripped = orig.strip()
         nl = "\n" if orig.endswith("\n") else ""
 
+        orig_no_nl = orig.rstrip("\r\n")
+        if re.search(r"\bconst\b", stripped.split("=", 1)[0]):
+            continue
+        prev_stripped = _prev_nonempty_code_line(lines, ln)
+
         # Branch A: single-line if (...) / else if (...) with ternary condition gate
-        m_if = _CS_IF_RE.match(orig.rstrip("\r\n"))
+        m_if = _CS_IF_RE.match(orig_no_nl)
         if m_if and _parens_balanced(m_if.group(2)) and not any(ch in m_if.group(2) for ch in ";{}") and not _CS_IF_UNSAFE_RE.search(m_if.group(2)):
             prefix, orig_cond, suffix = m_if.group(1), m_if.group(2), m_if.group(3)
             cond_entries: list[tuple[int, str, dict[str, Any]]] = []
@@ -779,13 +1075,17 @@ def generate_cs_schemata(src: str, mutants: list[dict[str, Any]]) -> tuple[str, 
                 out_lines[ln - 1] = f"{prefix}{expr}{suffix}{nl}"
                 continue
 
-        # Branch B: single-line var x = <rhs>; with ternary value gate
-        m_var = _CS_VAR_RE.match(orig.rstrip("\r\n"))
-        if m_var and _parens_balanced(m_var.group(2)) and not _CS_VAR_UNSAFE_RE.search(m_var.group(2)):
+        # Branch B: single-line var x = <rhs>; or typed local declaration <Type> x = <rhs>;
+        m_var = _CS_VAR_RE.match(orig_no_nl)
+        m_var_re = _CS_VAR_RE
+        if m_var is None and not _CS_TYPED_LOCAL_KW_HEAD_RE.match(stripped) and not _is_continuation_prev(prev_stripped):
+            m_var = _CS_TYPED_LOCAL_RE.match(orig_no_nl)
+            m_var_re = _CS_TYPED_LOCAL_RE
+        if m_var and _parens_balanced(m_var.group(2)) and not _CS_VAR_UNSAFE_RE.search(m_var.group(2)) and not m_var.group(2).strip().startswith("throw "):
             prefix, orig_rhs, suffix = m_var.group(1), m_var.group(2), m_var.group(3)
             rhs_entries: list[tuple[int, str, dict[str, Any]]] = []
             for m in line_muts:
-                mm = _CS_VAR_RE.match(m["new_line"].rstrip("\r\n"))
+                mm = m_var_re.match(m["new_line"].rstrip("\r\n"))
                 if mm and mm.group(1) == prefix and mm.group(3) == suffix:
                     rhs_entries.append((next_slot, mm.group(2), m))
                     next_slot += 1
@@ -797,8 +1097,65 @@ def generate_cs_schemata(src: str, mutants: list[dict[str, Any]]) -> tuple[str, 
                 out_lines[ln - 1] = f"{prefix}{expr}{suffix}{nl}"
                 continue
 
-        # Branch C: existing wrappable statements
-        if not _is_wrappable_stmt(stripped):
+        # Branch D: single-line expression-bodied member (<decl> => <expr>;)
+        m_eb = _CS_EXPR_BODY_RE.match(orig_no_nl)
+        if m_eb and _parens_balanced(m_eb.group(1)) and _parens_balanced(m_eb.group(2)) and "=>" not in m_eb.group(2) and not re.search(r"\bref\b", m_eb.group(1)) and not _CS_VAR_UNSAFE_RE.search(m_eb.group(2)) and not m_eb.group(2).strip().startswith("throw "):
+            prefix, orig_expr, suffix = m_eb.group(1), m_eb.group(2), m_eb.group(3)
+            is_void = re.search(r"\bvoid\b", prefix) is not None
+            eb_entries: list[tuple[int, str, dict[str, Any]]] = []
+            for m in line_muts:
+                if "mut_expr" in m:
+                    eb_entries.append((next_slot, str(m["mut_expr"]), m))
+                    next_slot += 1
+                else:
+                    mm = _CS_EXPR_BODY_RE.match(m["new_line"].rstrip("\r\n"))
+                    if mm and mm.group(1) == prefix and mm.group(3) == suffix:
+                        eb_entries.append((next_slot, mm.group(2), m))
+                        next_slot += 1
+            if eb_entries:
+                if is_void:
+                    head = re.sub(r"\s*=>\s*$", " ", prefix)
+                    chain_parts: list[str] = []
+                    for idx, (slot, mut_expr, m) in enumerate(eb_entries):
+                        kw = "if" if idx == 0 else "else if"
+                        body = f"{mut_expr};" if mut_expr.strip() else "/* deleted */"
+                        chain_parts.append(f"{kw} (__TestAuditCov.Slot == {slot}) {{ {body} }}")
+                        entries.append({**m, "slot": slot})
+                    chain_parts.append(f"else if (__TestAuditCov.Slot == -1 || __TestAuditCov.Slot == 0) {{ __TestAuditCov.Hit({ln}); {orig_expr}; }}")
+                    chain_parts.append(f"else {{ {orig_expr}; }}")
+                    out_lines[ln - 1] = f"{head}{{ {' '.join(chain_parts)} }}{nl}"
+                else:
+                    expr = f"__TestAuditCov.HitVal({ln}, ({orig_expr}))"
+                    for slot, mut_expr, m in reversed(eb_entries):
+                        expr = f"__TestAuditCov.Slot == {slot} ? ({mut_expr}) : ({expr})"
+                        entries.append({**m, "slot": slot})
+                    out_lines[ln - 1] = f"{prefix}({expr}){suffix}{nl}"
+                continue
+
+        # Branch E: single-line switch expression arm (<pattern> => <expr>,)
+        m_sw = _CS_SWITCH_ARM_RE.match(orig_no_nl)
+        if m_sw and not _CS_SWITCH_ARM_KW_HEAD_RE.match(stripped) and _parens_balanced(m_sw.group(2)) and "=>" not in m_sw.group(2) and not _CS_VAR_UNSAFE_RE.search(m_sw.group(2)) and not m_sw.group(2).strip().startswith("throw "):
+            prefix, orig_expr, suffix = m_sw.group(1), m_sw.group(2), m_sw.group(3)
+            sw_entries: list[tuple[int, str, dict[str, Any]]] = []
+            for m in line_muts:
+                if "mut_expr" in m:
+                    sw_entries.append((next_slot, str(m["mut_expr"]), m))
+                    next_slot += 1
+                else:
+                    mm = _CS_SWITCH_ARM_RE.match(m["new_line"].rstrip("\r\n"))
+                    if mm and mm.group(1) == prefix and mm.group(3) == suffix:
+                        sw_entries.append((next_slot, mm.group(2), m))
+                        next_slot += 1
+            if sw_entries:
+                expr = f"__TestAuditCov.HitVal({ln}, ({orig_expr}))"
+                for slot, mut_expr, m in reversed(sw_entries):
+                    expr = f"__TestAuditCov.Slot == {slot} ? ({mut_expr}) : ({expr})"
+                    entries.append({**m, "slot": slot})
+                out_lines[ln - 1] = f"{prefix}({expr}){suffix}{nl}"
+                continue
+
+        # Branch C: existing wrappable statements (never continuation lines or typed local decls)
+        if _is_continuation_prev(prev_stripped) or not _is_wrappable_stmt(stripped):
             continue
         indent = orig[: len(orig) - len(orig.lstrip())]
         # Chain if/else-if gates for all mutants on this line + slot -1 coverage probe
