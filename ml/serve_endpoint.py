@@ -16,7 +16,7 @@ per-fold calibrators (calibration.json or meta.json "calibrators") and averages 
 CPU pair micro-batches stay <= 2, or 1 when a sequence exceeds 1,024 tokens. bundle_type "v2_distilled" scores the
 4M_coderank base artifact bundled under base_4m/ plus a student XGBRegressor over [logit(p_4m), 43 v2 features];
 bundle_type "v2_direct_xgb" uses five fold XGBClassifiers with per-fold Platt calibrators over the same features."""
-import argparse, ast, glob, hashlib, json, math, os, re, threading, types
+import argparse, ast, glob, hashlib, json, math, os, re, sys, threading
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,6 +26,9 @@ from transformers import AutoModel, AutoTokenizer
 from xgboost import XGBClassifier, XGBRegressor
 
 CAP, GPU_BATCH, CPU_PAIR_MAX_TOKENS = 2048, 32, 1024
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "v2"))
+from backbones.nomic_bert_fast import NomicBertModel  # noqa: E402
 
 
 def sut_text(rec):
@@ -419,25 +422,14 @@ class CrossStudent(torch.nn.Module):
 V2_BACKBONES = {"gte": "Alibaba-NLP/gte-reranker-modernbert-base", "coderank": "nomic-ai/CodeRankEmbed"}
 
 
-def _add_remote_shims(model):
-    if not hasattr(model, "get_extended_attention_mask"):
-        def _geam(self, attention_mask, input_shape, device=None, dtype=None):
-            ext = attention_mask[:, None, None, :] if attention_mask.dim() == 2 else attention_mask
-            dt = dtype or self.dtype
-            return (1.0 - ext.to(dt)) * torch.finfo(dt).min
-        model.get_extended_attention_mask = types.MethodType(_geam, model)
-    if not hasattr(model, "get_head_mask"):
-        model.get_head_mask = types.MethodType(lambda self, head_mask, n, is_attention_chunked=False: [None] * n, model)
-
-
 def load_v2_cross_bundle(meta, bundle):
     name = meta.get("backbone")
     repo_id = meta.get("backbone_repo") or V2_BACKBONES.get(name)
     if not repo_id:
         raise SystemExit(f"unknown v2 backbone: {name}")
     path = _snapshot(repo_id)
-    trust = bool(meta.get("trust_remote_code", repo_id == "nomic-ai/CodeRankEmbed"))
-    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=trust)
+    is_coderank = repo_id == "nomic-ai/CodeRankEmbed"
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
     pad = tok.pad_token_id if tok.pad_token_id is not None else 0
     folds_dir = bundle / meta.get("folds_dir", "folds")
     fold_paths = sorted(folds_dir.glob("fold*.pt"),
@@ -447,9 +439,10 @@ def load_v2_cross_bundle(meta, bundle):
     device = torch.device("cpu")
     models = []
     for fp in fold_paths:
-        bb = AutoModel.from_pretrained(path, trust_remote_code=trust, dtype=torch.float32).to(device).eval()
-        if trust:
-            _add_remote_shims(bb)
+        if is_coderank:
+            bb = NomicBertModel.from_pretrained(path, dtype=torch.float32, device=device, log_backend=False)
+        else:
+            bb = AutoModel.from_pretrained(path, trust_remote_code=False, dtype=torch.float32).to(device).eval()
         model = CrossStudent(bb, bb.config.hidden_size, torch.float32).to(device)
         state = torch.load(fp, map_location="cpu")
         model.load_state_dict({k: (v.float() if v.is_floating_point() else v) for k, v in state.items()})
@@ -492,20 +485,37 @@ def _v2_cross_margins(cross, pairs):
                             test_cap=int(cross.get("test_cap", 768)))
     batches = _plan_batches([len(e["input_ids"]) for e in encs], device)
     out_all = []
+    pad_mult = 64 if str(device) == "cuda" else 1
     for model in models:
         z = np.zeros(len(pairs), np.float32)
         with torch.no_grad():
             for batch in batches:
                 keys = list(encs[batch[0]].keys())
                 feeds = {}
+                lengths = [len(encs[i].get("input_ids", [])) for i in batch]
+                raw_width = max(lengths)
+                width = raw_width
+                if pad_mult > 1:
+                    width = min(max_len, ((raw_width + pad_mult - 1) // pad_mult) * pad_mult)
+                width = max(width, raw_width)
+                all_valid = all(n == width for n in lengths)
                 for key in keys:
+                    if key == "attention_mask":
+                        if all_valid:
+                            feeds[key] = None
+                            continue
+                        arr = np.zeros((len(batch), width), dtype=np.int64)
+                        for row, n in enumerate(lengths):
+                            arr[row, :n] = 1
+                        feeds[key] = torch.tensor(arr, device=device)
+                        continue
                     seqs = [encs[i].get(key, []) for i in batch]
-                    width = max(len(s) for s in seqs)
                     pad_val = pad if key == "input_ids" else 0
                     arr = np.full((len(batch), width), pad_val, dtype=np.int64)
                     for row, s in enumerate(seqs):
                         if s:
-                            arr[row, :len(s)] = s
+                            take = min(len(s), width)
+                            arr[row, :take] = s[:take]
                     feeds[key] = torch.tensor(arr, device=device)
                 logits = model(**feeds)
                 if isinstance(logits, torch.Tensor):
@@ -563,19 +573,11 @@ def _snapshot(repo_id):
 
 def load_encoder(device=None):
     path = _snapshot("nomic-ai/CodeRankEmbed")
-    tok = AutoTokenizer.from_pretrained(path)
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
-    model = AutoModel.from_pretrained(path, trust_remote_code=True, dtype=dtype).to(device).eval()
-    if not hasattr(model, "get_extended_attention_mask"):
-        def _geam(self, attention_mask, input_shape, device=None, dtype=None):
-            ext = attention_mask[:, None, None, :] if attention_mask.dim() == 2 else attention_mask
-            dt = dtype or self.dtype
-            return (1.0 - ext.to(dt)) * torch.finfo(dt).min
-        model.get_extended_attention_mask = types.MethodType(_geam, model)
-    if not hasattr(model, "get_head_mask"):
-        model.get_head_mask = types.MethodType(lambda self, head_mask, n, is_attention_chunked=False: [None] * n, model)
+    model = NomicBertModel.from_pretrained(path, dtype=dtype, device=device, log_backend=True)
     pad = tok.pad_token_id if tok.pad_token_id is not None else 0
     return tok, model, device, pad
 
@@ -598,14 +600,23 @@ def _plan_batches(lengths, device):
 def encode_texts(tok, model, device, pad, texts):
     ids = tok([t if t.strip() else " " for t in texts], add_special_tokens=True, truncation=True, max_length=CAP)["input_ids"]
     out = np.zeros((len(texts), model.config.hidden_size), np.float32)
+    pad_mult = 64 if str(device) == "cuda" else 1
     for batch in _plan_batches([len(x) for x in ids], device):
-        width = max(len(ids[i]) for i in batch)
+        lengths = [len(ids[i]) for i in batch]
+        raw_width = max(lengths)
+        width = raw_width
+        if pad_mult > 1:
+            width = min(CAP, ((raw_width + pad_mult - 1) // pad_mult) * pad_mult)
+        width = max(width, raw_width)
+        all_valid = all(n == width for n in lengths)
         arr = np.full((len(batch), width), pad, dtype=np.int64)
         mask = np.zeros((len(batch), width), dtype=np.int64)
         for row, i in enumerate(batch):
             arr[row, :len(ids[i])] = ids[i]
             mask[row, :len(ids[i])] = 1
-        h = model(input_ids=torch.tensor(arr, device=device), attention_mask=torch.tensor(mask, device=device))
+        feeds = {"input_ids": torch.tensor(arr, device=device)}
+        feeds["attention_mask"] = None if all_valid else torch.tensor(mask, device=device)
+        h = model(**feeds)
         v = torch.nn.functional.normalize(h.last_hidden_state[:, 0].float(), dim=-1)
         out[batch] = v.cpu().numpy()
     return out
