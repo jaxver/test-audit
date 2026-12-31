@@ -10,13 +10,13 @@ pub use taint::TaintSignals;
 
 use crate::discover::discover_all_files;
 use crate::rules::ToolError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use tree_sitter::Node;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DumpRecord {
     pub schema_version: u32,
     pub repo_id: String,
@@ -26,19 +26,28 @@ pub struct DumpRecord {
     pub file_path: String,
     pub span: [usize; 2],
     pub test_code_normalized: String,
+    #[serde(default)]
     pub inlined_helpers: Vec<String>,
+    #[serde(default)]
     pub resolved_sut: Vec<SutEntry>,
+    #[serde(default)]
     pub resolved_sut_callees: Vec<SutEntry>,
+    #[serde(default)]
     pub module_ids: Vec<String>,
+    #[serde(default)]
     pub module_id: String,
+    #[serde(default)]
     pub module_resolved: bool,
+    #[serde(default)]
     pub sut_file_path: Option<String>,
+    #[serde(default)]
     pub sut_line_span: Option<[usize; 2]>,
     pub static_signals: StaticSignals,
+    #[serde(default)]
     pub taint_signals: TaintSignals,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SutEntry {
     pub path: String,
     pub symbol: String,
@@ -46,13 +55,61 @@ pub struct SutEntry {
     pub line_span: [usize; 2],
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StaticSignals {
     pub assertions: usize,
     pub mock_setups: usize,
     pub mock_verifies: usize,
     pub cannot_fail: bool,
+    #[serde(default)]
     pub rules: Vec<String>,
+}
+
+/// Upgrade an existing DumpRecord in-place to v2.1 (`948a3c9`) static + taint semantics.
+/// Preserves raw test/SUT code, spans, IDs, and rules while filtering non-prod C# SUTs
+/// and recomputing C#/Rust static_signals and all-language taint_signals.
+pub fn reextract_record(rec: &mut DumpRecord) {
+    match rec.language.as_str() {
+        "csharp" => {
+            rec.resolved_sut.retain(|s| !python::is_non_production_cs(&s.path));
+            rec.resolved_sut_callees.retain(|s| !python::is_non_production_cs(&s.path));
+            if let Some(sfp) = rec.sut_file_path.as_deref() {
+                if python::is_non_production_cs(sfp) {
+                    if let Some(first) = rec.resolved_sut.first() {
+                        rec.sut_file_path = Some(first.path.clone());
+                        rec.sut_line_span = Some(first.line_span);
+                    } else {
+                        rec.sut_file_path = None;
+                        rec.sut_line_span = None;
+                    }
+                }
+            }
+            if let Some((a, ms, mv, cf)) = csharp::recompute_cs_static_signals(&rec.test_code_normalized) {
+                rec.static_signals.assertions = a;
+                rec.static_signals.mock_setups = ms;
+                rec.static_signals.mock_verifies = mv;
+                rec.static_signals.cannot_fail = cf;
+            }
+        }
+        "rust" => {
+            if let Some(ss) = rust::recompute_rust_static_signals(&rec.test_code_normalized, &rec.inlined_helpers) {
+                rec.static_signals.assertions = ss.assertions;
+                rec.static_signals.mock_setups = ss.mock_setups;
+                rec.static_signals.mock_verifies = ss.mock_verifies;
+                rec.static_signals.cannot_fail = ss.cannot_fail;
+            }
+        }
+        _ => {}
+    }
+    rec.taint_signals = taint::compute_taint_signals(
+        &rec.language,
+        &rec.test_code_normalized,
+        &rec.inlined_helpers,
+        &rec.resolved_sut,
+        &rec.resolved_sut_callees,
+        rec.sut_file_path.as_deref(),
+        &rec.static_signals,
+    );
 }
 
 pub(super) fn collect_node_ranges(root: Node, kind: &str) -> Vec<(usize, usize)> {
@@ -817,5 +874,63 @@ mod tests {
         let uo = recs.iter().find(|r| r.test_id == "tests::unwrap_only_zero_assertions").expect("uo");
         assert_eq!(uo.static_signals.assertions, 0, ".unwrap() must not inflate assertions: {:?}", uo.static_signals);
         let _ = fs::remove_dir_all(&rs_root);
+    }
+
+    #[test]
+    fn reextract_record_upgrades_v2_to_v2_1_semantics() {
+        let mut cs_rec = DumpRecord {
+            schema_version: 2,
+            repo_id: "r".into(),
+            test_id: "T::M".into(),
+            test_selector: "T.M".into(),
+            language: "csharp".into(),
+            file_path: "App.Tests/T.cs".into(),
+            span: [1, 10],
+            test_code_normalized: "[Fact]\npublic void test_fn() {\n    var clock = new MockClock();\n    var val =\n        calc.Add(clock.Now());\n    Assert.AreEqual(2, val);\n    val.Should().Be(2);\n    StringAssert.Contains(\"2\", val.ToString());\n}".into(),
+            inlined_helpers: vec![],
+            resolved_sut: vec![
+                SutEntry { path: "App.Tests/MockClock.cs".into(), symbol: "MockClock".into(), code: "class MockClock {}".into(), line_span: [1, 1] },
+                SutEntry { path: "App/Calc.cs".into(), symbol: "Calc.Add".into(), code: "public int Add(int x) => x + 1;".into(), line_span: [1, 1] },
+            ],
+            resolved_sut_callees: vec![],
+            module_ids: vec![],
+            module_id: "App/Calc.cs".into(),
+            module_resolved: true,
+            sut_file_path: Some("App.Tests/MockClock.cs".into()),
+            sut_line_span: Some([1, 1]),
+            static_signals: StaticSignals { assertions: 0, mock_setups: 1, mock_verifies: 0, cannot_fail: false, rules: vec![] },
+            taint_signals: TaintSignals::default(),
+        };
+        reextract_record(&mut cs_rec);
+        assert_eq!(cs_rec.resolved_sut.len(), 1);
+        assert_eq!(cs_rec.sut_file_path.as_deref(), Some("App/Calc.cs"));
+        assert_eq!(cs_rec.static_signals.assertions, 3, "{:?}", cs_rec.static_signals);
+        assert_eq!(cs_rec.static_signals.mock_setups, 0, "{:?}", cs_rec.static_signals);
+        assert!(cs_rec.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", cs_rec.taint_signals);
+
+        let mut rs_rec = DumpRecord {
+            schema_version: 2,
+            repo_id: "r".into(),
+            test_id: "tests::f".into(),
+            test_selector: "tests::f".into(),
+            language: "rust".into(),
+            file_path: "src/lib.rs".into(),
+            span: [1, 10],
+            test_code_normalized: "#[test]\nfn test_fn() {\n    let err =\n        parse(\"\").unwrap_err();\n    assert!(parse(\"\").is_err());\n    let out = parse(\"x\").unwrap();\n    let view = format!(\"{out:?}\");\n    assert!(view.contains(\"1\"));\n    assert!(matches!(parse(\"x\"), Ok(_)));\n}".into(),
+            inlined_helpers: vec![],
+            resolved_sut: vec![SutEntry { path: "src/lib.rs".into(), symbol: "parse".into(), code: "pub fn parse(s: &str) -> Result<i32, &str> { Ok(1) }".into(), line_span: [1, 1] }],
+            resolved_sut_callees: vec![],
+            module_ids: vec![],
+            module_id: "src/lib.rs".into(),
+            module_resolved: true,
+            sut_file_path: Some("src/lib.rs".into()),
+            sut_line_span: Some([1, 1]),
+            static_signals: StaticSignals { assertions: 9, mock_setups: 0, mock_verifies: 0, cannot_fail: false, rules: vec![] },
+            taint_signals: TaintSignals::default(),
+        };
+        reextract_record(&mut rs_rec);
+        assert_eq!(rs_rec.static_signals.assertions, 3, "unwrap/unwrap_err excluded: {:?}", rs_rec.static_signals);
+        assert!(rs_rec.taint_signals.sut_ret_value_assert_count >= 1, "{:?}", rs_rec.taint_signals);
+        assert!(rs_rec.taint_signals.sut_ret_smoke_assert_count >= 1, "{:?}", rs_rec.taint_signals);
     }
 }

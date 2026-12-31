@@ -237,6 +237,20 @@ fn cs_line_span(n: Node) -> [usize; 2] {
     [start, end.max(start)]
 }
 
+pub(super) fn recompute_cs_static_signals(test_code: &str) -> Option<(usize, usize, usize, bool)> {
+    let wrapped = format!("class _Wrap {{\n{}\n}}\n", test_code);
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).ok()?;
+    let tree = parser.parse(&wrapped, None)?;
+    let root = tree.root_node();
+    for n in walk_tree_nodes(root) {
+        if n.kind() == "method_declaration" {
+            return Some(cs_test_signal_counts(n, &wrapped));
+        }
+    }
+    Some(cs_test_signal_counts(root, &wrapped))
+}
+
 fn cs_test_signal_counts(method: Node, src: &str) -> (usize, usize, usize, bool) {
     let mut assertions = 0usize;
     let mut setups = 0usize;

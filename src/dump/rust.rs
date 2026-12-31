@@ -498,6 +498,24 @@ fn helper_is_candidate(name: &str, body_text: &str) -> bool {
         .any(|k| body_text.contains(k))
 }
 
+pub(super) fn recompute_rust_static_signals(test_code: &str, helpers_text: &[String]) -> Option<StaticSignals> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_rust::LANGUAGE.into()).ok()?;
+    let tree = parser.parse(test_code, None)?;
+    let root = tree.root_node();
+    let mut attrs: Vec<Node> = Vec::new();
+    let mut target = root;
+    for n in walk_tree_nodes(root) {
+        if n.kind() == "attribute_item" {
+            attrs.push(n);
+        } else if n.kind() == "function_item" {
+            target = n;
+            break;
+        }
+    }
+    Some(collect_rust_signals(target, helpers_text, &attrs, test_code))
+}
+
 fn collect_rust_signals(fn_node: Node, helpers_text: &[String], attrs: &[Node], src: &str) -> StaticSignals {
     let mut assertions = 0usize;
     let mut mock_setups = 0usize;
