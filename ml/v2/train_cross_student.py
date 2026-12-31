@@ -198,7 +198,9 @@ def load_contrastive_twins(path):
             twins.append({
                 "id": str(r.get("id")),
                 "parent_id": str(r.get("parent_id")),
+                "parent_test_id": r.get("parent_test_id"),
                 "repo_id": str(r.get("repo_id") or rec.get("repo_id") or ""),
+                "language": str(r.get("language") or rec.get("language") or ""),
                 "record": rec,
                 "y": int(r.get("y", 1)),
                 "assert_kill_rate": r.get("assert_kill_rate", 0.0),
@@ -535,8 +537,16 @@ def run_training(args):
         if all_twins:
             val_repos = {climb_rows[i]["repo_id"] for i in val_idx} | canary_repos
             fold_twins = contrastive_loss.select_train_twins_for_fold(train_rows, all_twins, val_repos)
+            if not fold_twins:
+                raise RuntimeError(
+                    f"fold {k}: 0/{len(all_twins)} contrastive twins matched train_rows — check parent_id alignment"
+                )
             fold_twin_enc = [twin_enc_by_id[str(t["id"])] for t in fold_twins]
-            print(f"fold {k}: selected {len(fold_twins)} leak-free contrastive twins", flush=True)
+            from collections import Counter
+            tw_langs = dict(sorted(Counter(
+                str((t.get("record") or {}).get("language") or t.get("language") or "?") for t in fold_twins
+            ).items()))
+            print(f"fold {k}: selected {len(fold_twins)} leak-free contrastive twins {tw_langs}", flush=True)
         model = copy.deepcopy(base)
         t0 = time.time()
         if args.head_steps:
@@ -563,7 +573,9 @@ def run_training(args):
               f"elapsed={fold_seconds[-1]:.1f}s", flush=True)
 
     z_oof = np.array([z_margins[fold_climb[j], climb_idx[j]] for j in range(len(climb_rows))], np.float32)
+    fusion_params = {"max_depth": int(args.fusion_max_depth), "colsample_bytree": float(args.fusion_colsample)}
     f_margins, _, fusion_models = fusion_fold_margins(climb_rows, z_oof, y_climb, fold_climb,
+                                                      params=fusion_params,
                                                       device=args.fusion_device, feature_set=args.feature_set,
                                                       row_weight=row_weights)
     w_climb = hillclimb.propensity_weights(climb_rows)
@@ -672,6 +684,8 @@ def run_training(args):
             "pair_order": "assertion_first", "test_cap": 768,
             "features": v2_features.feature_names_for(args.feature_set),
             "freeze_bottom_layers": int(args.freeze_bottom_layers),
+            "fusion_max_depth": int(args.fusion_max_depth),
+            "fusion_colsample": float(args.fusion_colsample),
             "contrastive_twins": str(args.contrastive_twins) if args.contrastive_twins else None,
             "margin_weight": float(args.margin_weight) if args.contrastive_twins else 0.0,
             "pairs_per_batch": int(args.pairs_per_batch) if args.contrastive_twins else 0,
@@ -748,6 +762,8 @@ def main():
     ap.add_argument("--canary-frac", type=float, default=0.2)
     ap.add_argument("--calibration", choices=("platt", "isotonic"), default="platt")
     ap.add_argument("--fusion-device", default="cpu")
+    ap.add_argument("--fusion-max-depth", type=int, default=5)
+    ap.add_argument("--fusion-colsample", type=float, default=0.5)
     ap.add_argument("--feature-set", choices=("v2_43", "v21_clean", "v22_clean"), default="v2_43")
     ap.add_argument("--freeze-bottom-layers", type=int, default=0)
     ap.add_argument("--contrastive-twins", default=None)
