@@ -641,13 +641,16 @@ def generate_contrastive_twins(pool_path, out_path, reextract_bin=None, limit=0)
             weakened, edits = weaken_test_code(code, lang)
             if not edits or weakened == code:
                 continue
-            parent_id = row.get("id") or rec.get("test_id") or row.get("test_selector") or f"row_{total_scanned}"
+            row_idx = total_scanned - 1
+            parent_id = str(row.get("id") or row.get("test_id") or row_idx)
+            parent_test_id = rec.get("test_id") or row.get("test_selector")
             twin = copy.deepcopy(row)
             twin_rec = copy.deepcopy(rec)
             twin_rec["test_code_normalized"] = weakened
             twin["record"] = twin_rec
             twin["id"] = f"{parent_id}::weak_twin"
             twin["parent_id"] = parent_id
+            twin["parent_test_id"] = parent_test_id
             twin["y"] = 1
             twin["label"] = "DEFECT"
             twin["is_contrastive_twin"] = True
@@ -689,6 +692,8 @@ def generate_contrastive_twins(pool_path, out_path, reextract_bin=None, limit=0)
                     new_row[k] = v
             new_row["id"] = orig["id"]
             new_row["parent_id"] = orig["parent_id"]
+            if orig.get("parent_test_id") is not None:
+                new_row["parent_test_id"] = orig["parent_test_id"]
             new_row["y"] = 1
             new_row["label"] = "DEFECT"
             new_row["is_contrastive_twin"] = True

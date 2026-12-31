@@ -86,22 +86,41 @@ def _row_repo(row):
     return row.get("repo_id") or (row.get("record") or {}).get("repo_id")
 
 
-def select_train_twins_for_fold(train_rows, twins, val_repos):
-    val = set(val_repos or ())
-    parent_by_id = {}
+def _build_parent_index(train_rows):
+    by_id = {}
+    by_test_id = {}
+    test_id_counts = {}
     for r in train_rows:
         rid = r.get("id")
         if rid is not None:
-            parent_by_id[rid] = r
+            by_id[str(rid)] = r
+        tid = r.get("test_id") or (r.get("record") or {}).get("test_id")
+        if tid is not None:
+            s = str(tid)
+            test_id_counts[s] = test_id_counts.get(s, 0) + 1
+            by_test_id[s] = r
+    unique_by_test_id = {k: v for k, v in by_test_id.items() if test_id_counts[k] == 1}
+    return by_id, unique_by_test_id
+
+
+def select_train_twins_for_fold(train_rows, twins, val_repos):
+    val = set(val_repos or ())
+    by_id, unique_by_test_id = _build_parent_index(train_rows)
     kept = []
     for t in twins:
         pid = t.get("parent_id")
-        parent = parent_by_id.get(pid)
+        parent = by_id.get(str(pid)) if pid is not None else None
+        if parent is None:
+            ptid = t.get("parent_test_id")
+            if ptid is not None:
+                parent = unique_by_test_id.get(str(ptid))
         if parent is None:
             continue
         if _row_repo(t) in val or _row_repo(parent) in val:
             continue
-        kept.append(t)
+        tc = dict(t)
+        tc["parent_id"] = str(parent["id"])
+        kept.append(tc)
     return kept
 
 
@@ -118,9 +137,9 @@ class ContrastivePairSampler:
         self._rows_by_id = {}
         for r in self.train_rows:
             rid = r.get("id")
-            if rid is not None and rid not in self._rows_by_id:
-                self._rows_by_id[rid] = r
-        self.twins = [t for t in fold_twins if t.get("parent_id") in self._rows_by_id]
+            if rid is not None and str(rid) not in self._rows_by_id:
+                self._rows_by_id[str(rid)] = r
+        self.twins = [t for t in fold_twins if t.get("parent_id") is not None and str(t.get("parent_id")) in self._rows_by_id]
         self.twins.sort(key=lambda t: (str(t.get("parent_id")), str(t.get("id"))))
         self.epoch = 0
 
@@ -149,7 +168,7 @@ class ContrastivePairSampler:
                     break
                 t = twins[cursor % len(twins)]
                 cursor += 1
-                strong = self._rows_by_id[t["parent_id"]]
+                strong = self._rows_by_id[str(t["parent_id"])]
                 sp = len(rows)
                 rows.append(strong)
                 wp = len(rows)
@@ -185,12 +204,12 @@ class StratifiedTwinPairBatcher:
         self._rows_by_id = {}
         for r in train_rows:
             rid = r.get("id")
-            if rid is not None and rid not in self._rows_by_id:
-                self._rows_by_id[rid] = r
+            if rid is not None and str(rid) not in self._rows_by_id:
+                self._rows_by_id[str(rid)] = r
         self._by_lang = {}
         for t in fold_twins:
             pid = t.get("parent_id")
-            if pid not in self._rows_by_id:
+            if pid is None or str(pid) not in self._rows_by_id:
                 continue
             lang = str(t.get("language") or (t.get("record") or {}).get("language") or "unknown").lower()
             self._by_lang.setdefault(lang, []).append(t)
@@ -235,6 +254,6 @@ class StratifiedTwinPairBatcher:
             idx = self._cursors[lang] % len(items)
             self._cursors[lang] += 1
             t = items[idx]
-            strong_rows.append(self._rows_by_id[t["parent_id"]])
+            strong_rows.append(self._rows_by_id[str(t["parent_id"])])
             weak_rows.append(t)
         return strong_rows, weak_rows

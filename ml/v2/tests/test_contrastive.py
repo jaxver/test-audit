@@ -470,6 +470,48 @@ class TestStratifiedTwinPairBatcherAndLossIsolation(unittest.TestCase):
             self.assertEqual(len(ys), 4)
             self.assertEqual(sum(ys), 2.0)
 
+    def test_parent_id_parity_with_hillclimb_load_pool(self):
+        import hillclimb
+
+        raw_rows = [
+            {
+                "label": "OK", "language": "python", "repo_id": "repoA",
+                "sac_counts": {"A": 2, "S": 0},
+                "record": {
+                    "repo_id": "repoA", "language": "python", "module_id": "m1",
+                    "test_id": "tests/a.py::test_one", "file_path": "tests/a.py",
+                    "test_code_normalized": "def test_one():\n    assert sut() == 1\n",
+                    "taint_signals": {"sut_ret_value_assert_count": 1, "sut_ret_smoke_assert_count": 0},
+                },
+            },
+            {
+                "label": "OK", "language": "csharp", "repo_id": "repoB",
+                "sac_counts": {"A": 1, "S": 0},
+                "record": {
+                    "repo_id": "repoB", "language": "csharp", "module_id": "m2",
+                    "test_id": "FooTests::Bar", "file_path": "FooTests.cs",
+                    "test_code_normalized": "Assert.Equal(\"x\", sut.Name);",
+                    "taint_signals": {"sut_ret_value_assert_count": 1, "sut_ret_smoke_assert_count": 0},
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            pool = Path(d) / "pool.jsonl"
+            out = Path(d) / "twins.jsonl"
+            pool.write_text("\n".join(json.dumps(r) for r in raw_rows) + "\n")
+            loaded = hillclimb.load_pool(pool)
+            self.assertEqual([r["id"] for r in loaded], ["0", "1"])
+            cp.generate_contrastive_twins(pool, out)
+            twins = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
+            self.assertEqual([t["parent_id"] for t in twins], ["0", "1"])
+            kept = cl.select_train_twins_for_fold(loaded, twins, set())
+            self.assertEqual(len(kept), 2)
+            # Also verify fallback matching via parent_test_id when legacy twin has non-numeric parent_id
+            legacy_twins = [dict(twins[0], parent_id="tests/a.py::test_one")]
+            kept_fb = cl.select_train_twins_for_fold(loaded, legacy_twins, set())
+            self.assertEqual(len(kept_fb), 1)
+            self.assertEqual(kept_fb[0]["parent_id"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()
