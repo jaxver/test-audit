@@ -303,3 +303,75 @@ fn check_model_bundle_with_verify_runs_without_model_server() {
     assert_ne!(code, 2, "{}", out);
     assert!(!out.contains("ERROR"), "{}", out);
 }
+
+const V22_TREE: &str = r#"{"left_children":[1,-1,-1],"right_children":[2,-1,-1],"split_indices":[41,0,0],"split_conditions":[0.5,0.2,1.2],"default_left":[0,0,0],"base_weights":[0.0,0.0,0.0],"sum_hessian":[4.0,2.0,2.0]}"#;
+
+fn write_v22_bundle(dir: &Path, name: &str) -> PathBuf {
+    let names = [
+        "base_assertions", "base_mock_setups", "base_mock_verifies", "base_cannot_fail",
+        "or_assert_strong", "or_assert_weak", "or_assert_value", "or_raises",
+        "or_raises_unchecked", "or_always_true", "or_try_swallow", "or_strong_ratio",
+        "or_weak_ratio", "or_raises_ratio", "or_sut_calls_unasserted_ratio", "or_n_stmts",
+        "al_has_helpers", "al_has_sut_code", "al_sut_symbol_ratio", "al_mock_targets_sut",
+        "al_mock_targets_ratio", "al_assert_mentions_sut", "al_assert_mentions_ratio",
+        "al_ident_jaccard", "al_ident_overlap", "taint_mock_passthrough_count",
+        "taint_mock_passthrough_ratio", "taint_untouched_literal_count", "taint_sut_ret_value_count",
+        "taint_sut_ret_smoke_count", "taint_mock_targets_resolved_sut",
+        "taint_mock_verify_only_oracle", "taint_sut_return_arity_vs_asserted",
+        "clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio",
+        "v22_wildcard_mock_verify", "v22_stateful_observer_assert", "v22_guarded_or_unawaited_assert",
+        "v22_delegated_helper_assert", "v22_read_mock_verify", "v22_reflection_metadata_only",
+        "v22_constructor_getter_tautology",
+    ];
+    let names_json = names.iter().map(|n| format!("\"{}\"", n)).collect::<Vec<_>>().join(",");
+    let body = format!(
+        "{{\"schema_version\":2,\"feature_names\":[{}],\"calibrators\":[{{\"kind\":\"platt\",\"coef\":1.5,\"intercept\":-0.2}}],\"tau_block\":0.95,\"tau_audit\":0.95,\"tau_by_language\":{{\"python\":{{\"tau_block\":0.85,\"tau_audit\":0.55}}}},\"per_language_offsets\":{{\"python\":0.4}},\"models\":[{{\"base_score\":0.5,\"trees\":[{}]}}]}}",
+        names_json, V22_TREE
+    );
+    let path = dir.join(name);
+    fs::write(&path, body).unwrap();
+    path
+}
+
+#[test]
+fn v22_bundle_offsets_and_language_tau_drive_cli_score_and_shap() {
+    let dir = fixture("v22");
+    fs::write(
+        dir.join("tests/test_reflect.py"),
+        "def test_reflect():\n    assert getattr(object(), \"present\", True)\n",
+    )
+    .unwrap();
+    let bundle = write_v22_bundle(&dir, "v22_bundle.json");
+    let bp = bundle.to_str().unwrap();
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .arg("--root")
+        .arg(dir.to_str().unwrap())
+        .args(["--json", "--explain", "tests/test_add.py", "tests/test_reflect.py", "--model-bundle", bp])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let rows = rows.as_array().unwrap();
+    let reflect = rows.iter().find(|r| r["test"] == "test_reflect").expect("reflect row");
+    assert_eq!(reflect["category"], "model-block");
+    let reasons = reflect["reasons"].as_array().expect("reasons array");
+    let reason = reasons
+        .iter()
+        .find(|r| r["feature"] == "v22_reflection_metadata_only")
+        .expect("v22 reflection reason");
+    assert_eq!(reason["label"], "reflection_metadata_only");
+    let contrib = reason["contribution"].as_f64().unwrap();
+    assert!((contrib - 0.75).abs() < 1e-12, "{}", contrib);
+    let add = rows.iter().find(|r| r["test"] == "test_add").expect("add row");
+    assert_eq!(add["category"], "model-audit");
+    let p_add = 1.0f64 / (1.0 + (-(1.5f64 * 0.2 - 0.2 + 0.4)).exp());
+    let p_reflect = 1.0f64 / (1.0 + (-(1.5f64 * 1.2 - 0.2 + 0.4)).exp());
+    let (code, text) = run(
+        &dir,
+        &["--check", "tests/test_add.py", "tests/test_reflect.py", "--model-bundle", bp],
+    );
+    assert_eq!(code, 1, "{}", text);
+    assert!(text.contains(&format!("probability {:.3}", p_add)), "{}", text);
+    assert!(text.contains(&format!("probability {:.3}", p_reflect)), "{}", text);
+}

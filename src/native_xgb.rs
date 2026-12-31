@@ -1,5 +1,5 @@
 #![warn(clippy::all)]
-//! Pure-Rust Tier-1 scorer for the v2.1 direct_xgb bundle (36 v21_clean features).
+//! Pure-Rust Tier-1 scorer for v2.1/v2.2 direct_xgb bundles (36 or 43 v21/v22 features).
 
 use crate::dump::DumpRecord;
 use crate::model::{ModelFinding, ReasonTag};
@@ -27,6 +27,23 @@ pub const V21_CLEAN_FEATURE_NAMES: [&str; 36] = [
     "clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio",
 ];
 
+pub const V22_CLEAN_FEATURE_NAMES: [&str; 43] = [
+    "base_assertions", "base_mock_setups", "base_mock_verifies", "base_cannot_fail",
+    "or_assert_strong", "or_assert_weak", "or_assert_value", "or_raises",
+    "or_raises_unchecked", "or_always_true", "or_try_swallow", "or_strong_ratio",
+    "or_weak_ratio", "or_raises_ratio", "or_sut_calls_unasserted_ratio", "or_n_stmts",
+    "al_has_helpers", "al_has_sut_code", "al_sut_symbol_ratio", "al_mock_targets_sut",
+    "al_mock_targets_ratio", "al_assert_mentions_sut", "al_assert_mentions_ratio",
+    "al_ident_jaccard", "al_ident_overlap", "taint_mock_passthrough_count",
+    "taint_mock_passthrough_ratio", "taint_untouched_literal_count", "taint_sut_ret_value_count",
+    "taint_sut_ret_smoke_count", "taint_mock_targets_resolved_sut",
+    "taint_mock_verify_only_oracle", "taint_sut_return_arity_vs_asserted",
+    "clean_ret_value_per_sut_branch", "clean_asserts_per_sut_line", "clean_test_to_sut_ratio",
+    "v22_wildcard_mock_verify", "v22_stateful_observer_assert", "v22_guarded_or_unawaited_assert",
+    "v22_delegated_helper_assert", "v22_read_mock_verify", "v22_reflection_metadata_only",
+    "v22_constructor_getter_tautology",
+];
+
 #[derive(Debug, Deserialize)]
 pub struct NativeBundle {
     pub schema_version: u32,
@@ -38,6 +55,8 @@ pub struct NativeBundle {
     pub tau_audit: Option<f64>,
     #[serde(default)]
     pub tau_by_language: HashMap<String, LangThresholds>,
+    #[serde(default)]
+    pub per_language_offsets: HashMap<String, f64>,
     pub models: Vec<NativeModelTreeSet>,
 }
 
@@ -110,12 +129,13 @@ impl NativeModel {
         if bundle.schema_version != 2 {
             return Err(ToolError(format!("unsupported model bundle schema_version: {}", bundle.schema_version)));
         }
-        if bundle.feature_names.len() != 36 {
-            return Err(ToolError(format!("model bundle must name 36 features, got {}", bundle.feature_names.len())));
+        let n_features = bundle.feature_names.len();
+        if n_features != 36 && n_features != 43 {
+            return Err(ToolError(format!("model bundle must name 36 or 43 features, got {}", n_features)));
         }
-        let mut feature_map = Vec::with_capacity(36);
+        let mut feature_map = Vec::with_capacity(n_features);
         for name in &bundle.feature_names {
-            match V21_CLEAN_FEATURE_NAMES.iter().position(|n| n == name) {
+            match V22_CLEAN_FEATURE_NAMES.iter().position(|n| n == name) {
                 Some(i) => feature_map.push(i),
                 None => return Err(ToolError(format!("unknown model feature: {}", name))),
             }
@@ -164,15 +184,13 @@ impl NativeModel {
     }
 
     pub fn score_record(&self, rec: &DumpRecord) -> f64 {
-        let feats = extract_v21_clean_features(rec);
-        let mut x = [0f32; 36];
-        for (i, &src_idx) in self.feature_map.iter().enumerate() {
-            x[i] = feats[src_idx];
-        }
+        let feats = extract_v22_clean_features(rec);
+        let x: Vec<f32> = self.feature_map.iter().map(|&src_idx| feats[src_idx]).collect();
+        let b_lang = self.bundle.per_language_offsets.get(&rec.language).copied().unwrap_or(0.0);
         let mut total = 0.0f64;
         for (k, cal) in self.bundle.calibrators.iter().enumerate() {
             let margin = self.margin(k, &x);
-            let p = 1.0 / (1.0 + (-(cal.coef * margin + cal.intercept)).exp());
+            let p = 1.0 / (1.0 + (-(cal.coef * margin + cal.intercept + b_lang)).exp());
             total += p;
         }
         total / self.bundle.calibrators.len() as f64
@@ -192,9 +210,9 @@ impl NativeModel {
         "ok"
     }
 
-    pub fn raw_tree_shap_fold(&self, fold_idx: usize, features: &[f32; 36]) -> ([f64; 36], f64) {
+    pub fn raw_tree_shap_fold(&self, fold_idx: usize, features: &[f32]) -> (Vec<f64>, f64) {
         let m = &self.bundle.models[fold_idx];
-        let mut phi = [0.0f64; 36];
+        let mut phi = vec![0.0f64; features.len()];
         if m.trees.iter().any(|t| t.sum_hessian.len() != t.left_children.len()) {
             return (phi, self.margin(fold_idx, features));
         }
@@ -215,24 +233,23 @@ impl NativeModel {
     }
 
     pub fn explain_record(&self, rec: &DumpRecord, top_k: usize) -> NativeExplanation {
-        let feats = extract_v21_clean_features(rec);
-        let mut x = [0f32; 36];
-        for (i, &src_idx) in self.feature_map.iter().enumerate() {
-            x[i] = feats[src_idx];
-        }
+        let feats = extract_v22_clean_features(rec);
+        let x: Vec<f32> = self.feature_map.iter().map(|&src_idx| feats[src_idx]).collect();
+        let n_features = x.len();
         let n_folds = self.bundle.models.len();
-        let mut phi = [0.0f64; 36];
+        let b_lang = self.bundle.per_language_offsets.get(&rec.language).copied().unwrap_or(0.0);
+        let mut phi = vec![0.0f64; n_features];
         let mut bias = 0.0f64;
         let mut prob_sum = 0.0f64;
         for k in 0..n_folds {
             let cal = &self.bundle.calibrators[k];
             let fold_margin = self.margin(k, &x);
-            prob_sum += 1.0 / (1.0 + (-(cal.coef * fold_margin + cal.intercept)).exp());
+            prob_sum += 1.0 / (1.0 + (-(cal.coef * fold_margin + cal.intercept + b_lang)).exp());
             let (pk, bk) = self.raw_tree_shap_fold(k, &x);
-            for j in 0..36 {
+            for j in 0..n_features {
                 phi[j] += cal.coef * pk[j];
             }
-            bias += cal.coef * bk + cal.intercept;
+            bias += cal.coef * bk + cal.intercept + b_lang;
         }
         let probability = prob_sum / n_folds as f64;
         let tier = self.tier_for(&rec.language, probability).to_string();
@@ -241,7 +258,7 @@ impl NativeModel {
             *v *= inv;
         }
         bias *= inv;
-        let contributions: Vec<FeatureContribution> = (0..36)
+        let contributions: Vec<FeatureContribution> = (0..n_features)
             .map(|j| {
                 let canonical = self.feature_map[j];
                 FeatureContribution {
@@ -250,8 +267,8 @@ impl NativeModel {
                         .feature_names
                         .get(j)
                         .cloned()
-                        .unwrap_or_else(|| V21_CLEAN_FEATURE_NAMES[canonical].to_string()),
-                    label: V21_REASON_LABELS[canonical].to_string(),
+                        .unwrap_or_else(|| V22_CLEAN_FEATURE_NAMES[canonical].to_string()),
+                    label: reason_label(canonical).to_string(),
                     value: x[j],
                     contribution: phi[j],
                 }
@@ -327,6 +344,20 @@ const V21_REASON_LABELS: [&str; 36] = [
     "sut_return_arity", "ret_value_per_branch", "asserts_per_sut_line",
     "test_to_sut_ratio",
 ];
+
+const V22_REASON_LABELS: [&str; 7] = [
+    "wildcard_mock_verify", "stateful_observer_assert", "guarded_or_unawaited_assert",
+    "delegated_helper_assert", "read_mock_verify", "reflection_metadata_only",
+    "constructor_getter_tautology",
+];
+
+fn reason_label(canonical: usize) -> &'static str {
+    if canonical < V21_REASON_LABELS.len() {
+        V21_REASON_LABELS[canonical]
+    } else {
+        V22_REASON_LABELS[canonical - V21_REASON_LABELS.len()]
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FeatureContribution {
@@ -475,7 +506,7 @@ fn tree_shap(
     parent_zero_fraction: f64,
     parent_one_fraction: f64,
     parent_feature_index: i32,
-    phi: &mut [f64; 36],
+    phi: &mut [f64],
 ) {
     let ptr = parent_ptr + unique_depth + 1;
     path_buf.copy_within(parent_ptr..parent_ptr + unique_depth + 1, ptr);
@@ -489,7 +520,7 @@ fn tree_shap(
             let el = path_buf[ptr + i];
             if el.feature_index >= 0 {
                 let f = el.feature_index as usize;
-                if f < 36 {
+                if f < phi.len() {
                     phi[f] += w * (el.one_fraction - el.zero_fraction) * leaf_value;
                 }
             }
@@ -1059,6 +1090,30 @@ pub fn extract_v21_clean_features(rec: &DumpRecord) -> [f32; 36] {
     out
 }
 
+fn extract_v22_extra_f64(rec: &DumpRecord) -> [f64; 7] {
+    let taint = &rec.taint_signals;
+    [
+        (taint.wildcard_mock_verify_count as f64).ln_1p(),
+        (taint.sut_stateful_observer_assert_count as f64).ln_1p(),
+        (taint.guarded_or_unawaited_assert_count as f64).ln_1p(),
+        (taint.delegated_helper_assert_count as f64).ln_1p(),
+        (taint.read_mock_verify_count as f64).ln_1p(),
+        if taint.reflection_metadata_only { 1.0 } else { 0.0 },
+        if taint.constructor_getter_tautology { 1.0 } else { 0.0 },
+    ]
+}
+
+pub fn extract_v22_clean_features(rec: &DumpRecord) -> [f32; 43] {
+    let base = extract_v21_clean_features(rec);
+    let extra = extract_v22_extra_f64(rec);
+    let mut out = [0f32; 43];
+    out[..36].copy_from_slice(&base);
+    for (i, v) in extra.iter().enumerate() {
+        out[36 + i] = *v as f32;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,6 +1128,7 @@ mod tests {
             tau_block: None,
             tau_audit: None,
             tau_by_language: HashMap::new(),
+            per_language_offsets: HashMap::new(),
             models: vec![NativeModelTreeSet { base_score: 0.5, trees: vec![] }],
         };
         assert!(NativeModel::from_bundle(bundle).is_err());
@@ -1147,7 +1203,7 @@ mod tests {
         let model = NativeModel::from_bundle(bundle).expect("model");
         let x = [0.0f32; 36];
         let (phi, bias) = model.raw_tree_shap_fold(0, &x);
-        assert_eq!(phi, [0.0f64; 36]);
+        assert_eq!(phi, vec![0.0f64; 36]);
         assert_eq!(bias, model.margin(0, &x));
 
         let rec: DumpRecord = serde_json::from_value(serde_json::json!({
@@ -1283,11 +1339,8 @@ mod tests {
             .map(|l| serde_json::from_str(l).expect("DumpRecord line"))
             .collect();
         for (i, rec) in recs.iter().enumerate() {
-            let feats = extract_v21_clean_features(rec);
-            let mut x = [0f32; 36];
-            for (j, &src_idx) in model.feature_map.iter().enumerate() {
-                x[j] = feats[src_idx];
-            }
+            let feats = extract_v22_clean_features(rec);
+            let x: Vec<f32> = model.feature_map.iter().map(|&src_idx| feats[src_idx]).collect();
             for k in 0..model.bundle.models.len() {
                 let (phi, bias) = model.raw_tree_shap_fold(k, &x);
                 let parts: Vec<String> = phi

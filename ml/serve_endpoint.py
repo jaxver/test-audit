@@ -439,7 +439,20 @@ class CrossStudent(torch.nn.Module):
 V2_BACKBONES = {"gte": "Alibaba-NLP/gte-reranker-modernbert-base", "coderank": "nomic-ai/CodeRankEmbed"}
 
 
+def _apply_cpu_thread_env():
+    raw = os.environ.get("TEST_AUDIT_CPU_THREADS")
+    if not raw:
+        return
+    try:
+        n = int(raw)
+    except ValueError:
+        return
+    if n > 0:
+        torch.set_num_threads(n)
+
+
 def load_v2_cross_bundle(meta, bundle):
+    _apply_cpu_thread_env()
     name = meta.get("backbone")
     repo_id = meta.get("backbone_repo") or V2_BACKBONES.get(name)
     if not repo_id:
@@ -495,8 +508,11 @@ def _tokenize_pairs(tok, pairs, max_len, pair_order="legacy", test_cap=768):
 
 
 def _v2_cross_margins(cross, pairs):
+    _apply_cpu_thread_env()
     tok, pad, device, max_len, models = (cross["tok"], cross["pad"], cross["device"],
                                          cross["max_len"], cross["models"])
+    device_type = getattr(device, "type", str(device).split(":")[0])
+    use_bf16 = device_type == "cpu" and os.environ.get("TEST_AUDIT_CPU_BF16") == "1"
     encs = _tokenize_pairs(tok, pairs, max_len,
                             pair_order=cross.get("pair_order", "legacy"),
                             test_cap=int(cross.get("test_cap", 768)))
@@ -534,7 +550,11 @@ def _v2_cross_margins(cross, pairs):
                             take = min(len(s), width)
                             arr[row, :take] = s[:take]
                     feeds[key] = torch.tensor(arr, device=device)
-                logits = model(**feeds)
+                if use_bf16:
+                    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                        logits = model(**feeds)
+                else:
+                    logits = model(**feeds)
                 if isinstance(logits, torch.Tensor):
                     logits = logits.detach().float().cpu().numpy()
                 z[batch] = np.asarray(logits, np.float32).reshape(-1)
@@ -542,7 +562,7 @@ def _v2_cross_margins(cross, pairs):
     return np.stack(out_all) if out_all else np.zeros((0, len(pairs)), np.float32)
 
 
-def apply_calibrator(cal, margins):
+def apply_calibrator(cal, margins, offsets=None):
     m = np.asarray(margins, float)
     if cal.get("kind") == "isotonic":
         return np.interp(m, cal["x"], cal["y"])
@@ -552,7 +572,9 @@ def apply_calibrator(cal, margins):
     intercept = cal.get("intercept", cal.get("platt_intercept"))
     if coef is None or intercept is None:
         raise ValueError("calibrator needs coef/intercept or platt_coef/platt_intercept")
-    return 1.0 / (1.0 + np.exp(-(float(coef) * m + float(intercept))))
+    if offsets is not None:
+        intercept = float(intercept) + np.asarray(offsets, dtype=float)
+    return 1.0 / (1.0 + np.exp(-(float(coef) * m + intercept)))
 
 
 def _threshold(value):
@@ -641,14 +663,27 @@ def encode_texts(tok, model, device, pad, texts):
 
 class Model:
     def __init__(self, artifacts, calibration, encoder=None, cross_loader=None):
-        self.cal = json.loads(calibration.read_text())
+        if isinstance(calibration, dict):
+            self.cal = dict(calibration)
+            digest = hashlib.sha256(json.dumps(self.cal, sort_keys=True).encode()).hexdigest()
+        else:
+            self.cal = json.loads(calibration.read_text())
+            digest = hashlib.sha256(calibration.read_bytes()).hexdigest()
         self.meta = json.loads((artifacts / "meta.json").read_text())
-        digest = hashlib.sha256(calibration.read_bytes()).hexdigest()
-        if self.meta.get("calibration_sha256") and self.meta["calibration_sha256"] != digest:
+        if not isinstance(calibration, dict) and self.meta.get("calibration_sha256") and self.meta["calibration_sha256"] != digest:
             raise SystemExit("calibration.json does not match the sha256 recorded in meta.json")
         self.schema_version = int(self.meta.get("schema_version", 1))
         self.tau_block = _threshold(self.cal.get("tau_block", self.meta.get("tau_block")))
         self.tau_audit = _threshold(self.cal.get("tau_audit", self.meta.get("tau_audit")))
+        self.per_language_offsets = {k: float(v) for k, v in (self.cal.get("per_language_offsets") or {}).items()}
+        self.tau_by_language = {}
+        raw_tau_by_lang = self.cal.get("tau_by_language") or self.meta.get("tau_by_language") or {}
+        for lang, entry in raw_tau_by_lang.items():
+            if isinstance(entry, dict):
+                self.tau_by_language[lang] = (
+                    _threshold(entry.get("tau_block")),
+                    _threshold(entry.get("tau_audit")),
+                )
         self.lock = threading.Lock()
         if self.schema_version == 1:
             self.xgb = XGBClassifier()
@@ -666,10 +701,40 @@ class Model:
             raise SystemExit(f"unknown feature names: {unknown}")
         self.bundle_type = self.meta.get("bundle_type") or (
             "v2_fusion" if (artifacts / "folds").exists() else "v2_xgb")
+        if "stage1_dir" in self.meta and "tau_route" in self.meta:
+            self.bundle_type = "v2_cascade"
         self.device = "cpu"
         if self.bundle_type == "v2_xgb":
             self.xgb = XGBClassifier()
             self.xgb.load_model(str(artifacts / self.meta.get("model_file", "model.ubj")))
+        elif self.bundle_type == "v2_cascade":
+            self.stage1_dir = artifacts / str(self.meta.get("stage1_dir", "stage1"))
+            if not (self.stage1_dir / "meta.json").is_file():
+                raise SystemExit(f"cascade stage1 metadata missing: {self.stage1_dir}")
+            stage1_cal = self._load_stage1_calibration()
+            self.stage1 = Model(self.stage1_dir, stage1_cal, encoder=encoder)
+            raw_tau_route = self.meta.get("tau_route", self.cal.get("tau_route"))
+            if raw_tau_route is None:
+                raise SystemExit("v2 cascade bundle needs tau_route")
+            self.tau_route = float(raw_tau_route)
+            stage2_artifacts = artifacts
+            stage2_meta = self.meta
+            stage2_dir = self.meta.get("stage2_dir")
+            if stage2_dir:
+                stage2_artifacts = artifacts / str(stage2_dir)
+                stage2_meta_path = stage2_artifacts / "meta.json"
+                if stage2_meta_path.is_file():
+                    stage2_meta = {**self.meta, **json.loads(stage2_meta_path.read_text())}
+            loader = cross_loader or load_v2_cross_bundle
+            self.cross = loader(stage2_meta, stage2_artifacts)
+            cals = self.cal.get("calibrators") or self.meta.get("calibrators")
+            if not cals and (stage2_artifacts / "calibration.json").is_file():
+                stage2_cal = json.loads((stage2_artifacts / "calibration.json").read_text())
+                cals = stage2_cal.get("calibrators") or stage2_cal.get("calibrator")
+            if not isinstance(cals, list) or len(cals) != len(self.cross["models"]):
+                raise SystemExit("v2 cascade bundle needs one calibrator per stage2 fold")
+            self.calibrators = cals
+            self.device = str(self.cross["device"])
         elif self.bundle_type == "v2_fusion":
             loader = cross_loader or load_v2_cross_bundle
             self.cross = loader(self.meta, artifacts)
@@ -698,6 +763,28 @@ class Model:
             self.calibrators = cals
         else:
             raise SystemExit(f"unknown v2 bundle_type: {self.bundle_type}")
+
+    def _load_stage1_calibration(self):
+        cal_path = self.stage1_dir / "calibration.json"
+        if cal_path.is_file():
+            return cal_path
+        stage1 = self.cal.get("stage1_calibration")
+        if not isinstance(stage1, dict):
+            stage1 = self.cal.get("stage1")
+        if isinstance(stage1, dict):
+            merged = dict(stage1)
+            for key in ("tau_block", "tau_audit", "tau_by_language", "per_language_offsets"):
+                if key not in merged and key in self.cal:
+                    merged[key] = self.cal[key]
+            return merged
+        stage1_cals = self.cal.get("stage1_calibrators")
+        if isinstance(stage1_cals, list):
+            merged = {"calibrators": stage1_cals}
+            for key in ("tau_block", "tau_audit", "tau_by_language", "per_language_offsets"):
+                if key in self.cal:
+                    merged[key] = self.cal[key]
+            return merged
+        raise SystemExit(f"cascade stage1 calibration missing under {self.stage1_dir}")
 
     def _load_base_4m(self, artifacts, encoder=None):
         base_dir = artifacts / self.meta.get("base_dir", "base_4m")
@@ -728,15 +815,70 @@ class Model:
         return [{"file_path": r["file_path"], "test_id": r["test_id"], "defect_probability": float(p),
                  "category": "model-audit", "tier": "audit" if p >= tau else "ok"} for r, p in zip(recs, prob)]
 
+    def _language_offsets(self, recs):
+        if not self.per_language_offsets:
+            return None
+        return np.array([self.per_language_offsets.get(r.get("language", ""), 0.0) for r in recs], dtype=float)
+
+    def _tier_for(self, language, p):
+        tb, ta = self.tau_by_language.get(language, (None, None))
+        if tb is None:
+            tb = self.tau_block
+        if ta is None:
+            ta = self.tau_audit
+        if tb is not None and p >= tb:
+            return "block"
+        if ta is not None and p >= ta:
+            return "audit"
+        return "ok"
+
+    def _cross_fusion_probs(self, recs):
+        if not recs:
+            return np.zeros(0, dtype=float)
+        pair_fn = pair_texts_v2_assertion_first if self.cross.get("pair_order") == "assertion_first" else pair_texts_v2
+        pairs = [pair_fn(r) for r in recs]
+        z = _v2_cross_margins(self.cross, pairs)
+        if len(self.cross["fusion"]) != len(z):
+            raise SystemExit(f"fusion models {len(self.cross['fusion'])} != fold margins {len(z)}")
+        X = np.array([v2_vector(r, self.feature_names) for r in recs], dtype=np.float32)
+        offs = self._language_offsets(recs)
+        per_fold = []
+        for k, fusion_model in enumerate(self.cross["fusion"]):
+            Xk = np.hstack([z[k][:, None].astype(np.float32), X])
+            p_raw = np.clip(fusion_model.predict_proba(Xk)[:, 1], 1e-6, 1.0 - 1e-6)
+            margin = np.log(p_raw / (1.0 - p_raw)).astype(np.float32)
+            per_fold.append(apply_calibrator(self.calibrators[k], margin, offs))
+        return np.mean(per_fold, axis=0) if per_fold else np.full(len(recs), 0.5)
+
     def _score_v2(self, recs):
         X = np.array([v2_vector(r, self.feature_names) for r in recs], dtype=np.float32)
+        offs = self._language_offsets(recs)
         if self.bundle_type == "v2_xgb":
             margin = self.xgb.predict(X, output_margin=True)
             cal = self.cal.get("calibrator") or self.cal
-            prob = apply_calibrator(cal, margin)
-        elif self.bundle_type in ("v2_distilled", "v2_direct_xgb"):
-            if self.bundle_type == "v2_direct_xgb" and not self.include_logit_p4:
-                per = [apply_calibrator(cal, m.predict(X, output_margin=True))
+            prob = apply_calibrator(cal, margin, offs)
+        elif self.bundle_type == "v2_distilled":
+            tests = [r["test_code_normalized"] + ("\n" + "\n".join(r.get("inlined_helpers") or []) if r.get("inlined_helpers") else "") for r in recs]
+            suts = [sut_text(r) for r in recs]
+            has = [bool(s.strip()) for s in suts]
+            T = encode_texts(self.tok, self.model, self.device, self.pad, tests)
+            S = encode_texts(self.tok, self.model, self.device, self.pad, [s if h else " " for s, h in zip(suts, has)])
+            S[~np.array(has)] = 0.0
+            cos = (T * S).sum(1, keepdims=True).astype(np.float32)
+            P = ((S - self.mean) @ self.components.T).astype(np.float32)
+            Xv1 = X[:, :len(V2_COLS)].astype(np.float32) if self.feature_names == V2_FEATURE_NAMES else np.array([vector(r) for r in recs], dtype=np.float32)
+            X4 = np.hstack([T, Xv1, cos, P]).astype(np.float32)
+            margin4 = self.base_xgb.predict(X4, output_margin=True)
+            p4 = 1.0 / (1.0 + np.exp(-(self.base_cal["platt_coef"] * margin4 + self.base_cal["platt_intercept"])))
+            p4 = np.clip(p4, 1e-6, 1.0 - 1e-6)
+            p4l = np.log(p4 / (1.0 - p4))[:, None].astype(np.float32)
+            Xst = np.hstack([p4l, X]).astype(np.float32)
+            raw = self.student.predict(Xst)
+            cal = self.cal.get("calibrator") or self.cal
+            prob = apply_calibrator(cal, raw, offs)
+        elif self.bundle_type == "v2_direct_xgb":
+            if not self.include_logit_p4:
+                per = [apply_calibrator(cal, m.predict(X, output_margin=True), offs)
                        for m, cal in zip(self.direct_models, self.calibrators)]
                 prob = np.mean(per, axis=0)
             else:
@@ -758,38 +900,23 @@ class Model:
                 p4 = np.clip(p4, 1e-6, 1.0 - 1e-6)
                 p4l = np.log(p4 / (1.0 - p4))[:, None].astype(np.float32)
                 Xst = np.hstack([p4l, X]).astype(np.float32)
-                if self.bundle_type == "v2_distilled":
-                    raw = self.student.predict(Xst)
-                    cal = self.cal.get("calibrator") or self.cal
-                    prob = apply_calibrator(cal, raw)
-                else:
-                    per = [apply_calibrator(cal, m.predict(Xst, output_margin=True))
-                           for m, cal in zip(self.direct_models, self.calibrators)]
-                    prob = np.mean(per, axis=0)
+                per = [apply_calibrator(cal, m.predict(Xst, output_margin=True), offs)
+                       for m, cal in zip(self.direct_models, self.calibrators)]
+                prob = np.mean(per, axis=0)
+        elif self.bundle_type == "v2_cascade":
+            p1 = np.array([float(r["defect_probability"]) for r in self.stage1.score(recs)], dtype=float)
+            prob = p1.copy()
+            routed = np.where(p1 >= self.tau_route)[0]
+            if len(routed):
+                sub = [recs[i] for i in routed]
+                prob[routed] = self._cross_fusion_probs(sub)
         else:
-            pair_fn = pair_texts_v2_assertion_first if self.cross.get("pair_order") == "assertion_first" else pair_texts_v2
-            pairs = [pair_fn(r) for r in recs]
-            z = _v2_cross_margins(self.cross, pairs)
-            if len(self.cross["fusion"]) != len(z):
-                raise SystemExit(f"fusion models {len(self.cross['fusion'])} != fold margins {len(z)}")
-            per_fold = []
-            for k, fusion_model in enumerate(self.cross["fusion"]):
-                Xk = np.hstack([z[k][:, None].astype(np.float32), X])
-                p_raw = np.clip(fusion_model.predict_proba(Xk)[:, 1], 1e-6, 1.0 - 1e-6)
-                margin = np.log(p_raw / (1.0 - p_raw)).astype(np.float32)
-                per_fold.append(apply_calibrator(self.calibrators[k], margin))
-            prob = np.mean(per_fold, axis=0) if per_fold else np.full(len(recs), 0.5)
+            prob = self._cross_fusion_probs(recs)
         results = []
         for r, p in zip(recs, prob):
             p = float(p)
-            if self.tau_block is not None and p >= self.tau_block:
-                tier = "block"
-            elif self.tau_audit is not None and p >= self.tau_audit:
-                tier = "audit"
-            else:
-                tier = "ok"
             results.append({"file_path": r["file_path"], "test_id": r["test_id"], "defect_probability": p,
-                            "category": "model-audit", "tier": tier})
+                            "category": "model-audit", "tier": self._tier_for(r.get("language", ""), p)})
         return results
 
 
