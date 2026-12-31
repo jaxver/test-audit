@@ -115,6 +115,7 @@ mod tests {
             sut_line_span: None,
             static_signals: crate::dump::StaticSignals { assertions: 1, mock_setups: 0, mock_verifies: 0, cannot_fail: false, rules: vec![] },
             taint_signals: crate::dump::TaintSignals::default(),
+            assertion_sites: Vec::new(),
         }
     }
 

@@ -24,6 +24,17 @@ fn default_extractor_version() -> String {
 
 pub const CURRENT_EXTRACTOR_VERSION: &str = "2.2.1";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertionSite {
+    pub file: String,
+    pub line_span: [usize; 2],
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_group_id: Option<u32>,
+    #[serde(default)]
+    pub inside_raises_body: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DumpRecord {
     pub schema_version: u32,
@@ -59,6 +70,8 @@ pub struct DumpRecord {
     pub static_signals: StaticSignals,
     #[serde(default)]
     pub taint_signals: TaintSignals,
+    #[serde(default)]
+    pub assertion_sites: Vec<AssertionSite>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -499,6 +512,516 @@ pub(super) fn module_fields(resolved: &[SutEntry], file_path: &str) -> (Vec<Stri
     (ids, best, true)
 }
 
+fn parse_src_lang(language: &str, src: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    let ok = match language {
+        "python" | "py" => parser.set_language(&tree_sitter_python::LANGUAGE.into()).is_ok(),
+        "csharp" | "cs" => parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).is_ok(),
+        "rust" | "rs" => parser.set_language(&tree_sitter_rust::LANGUAGE.into()).is_ok(),
+        "typescript" | "ts" | "tsx" => parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()).is_ok(),
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    parser.parse(src, None)
+}
+
+fn call_function_node<'t>(language: &str, n: Node<'t>) -> Option<Node<'t>> {
+    let ok = match language {
+        "python" | "py" => n.kind() == "call",
+        "csharp" | "cs" => n.kind() == "invocation_expression",
+        "rust" | "rs" | "typescript" | "ts" | "tsx" => n.kind() == "call_expression",
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    n.child_by_field_name("function")
+}
+
+fn simple_callee_name(language: &str, func: Node, src: &str) -> Option<String> {
+    let mut txt = node_text(&func, src).trim().to_string();
+    if language == "csharp" || language == "cs" {
+        if let Some(pos) = txt.find('<') {
+            txt = txt[..pos].to_string();
+        }
+    }
+    let txt = txt.trim().trim_end_matches('!');
+    let last = txt
+        .rsplit('.')
+        .next()
+        .unwrap_or(txt)
+        .rsplit("::")
+        .next()
+        .unwrap_or(txt)
+        .trim();
+    if !last.is_empty() && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some(last.to_string())
+    } else {
+        None
+    }
+}
+
+fn cs_invocation_parts(func: Node, src: &str) -> (String, String) {
+    let clean_member = |raw: &str| {
+        let s = raw.trim();
+        s.split('<').next().unwrap_or(s).trim().to_string()
+    };
+    if func.kind() == "member_access_expression" {
+        let recv = func
+            .child_by_field_name("expression")
+            .map(|n| node_text(&n, src).trim().to_lowercase())
+            .unwrap_or_default();
+        let member = func
+            .child_by_field_name("name")
+            .map(|n| clean_member(node_text(&n, src)))
+            .unwrap_or_default();
+        (recv, member)
+    } else {
+        let member = clean_member(node_text(&func, src));
+        (String::new(), member)
+    }
+}
+
+fn classify_assertion_node(language: &str, n: Node, src: &str, file: &str) -> Option<AssertionSite> {
+    let span = line_span(n);
+    let mk = |kind: &str| {
+        Some(AssertionSite {
+            file: file.to_string(),
+            line_span: span,
+            kind: kind.to_string(),
+            branch_group_id: None,
+            inside_raises_body: false,
+        })
+    };
+    match language {
+        "python" | "py" => match n.kind() {
+            "assert_statement" => {
+                let txt = node_text(&n, src).trim();
+                let rest = txt.strip_prefix("assert").unwrap_or("").trim_start();
+                let is_false = rest.strip_prefix("False").is_some_and(|tail| {
+                    tail.is_empty()
+                        || tail.starts_with(',')
+                        || tail.starts_with('#')
+                        || tail.chars().next().is_some_and(|c| c.is_whitespace())
+                });
+                if is_false {
+                    return None;
+                }
+                mk("direct")
+            }
+            "call" => {
+                let func = n.child_by_field_name("function")?;
+                let dotted = node_text(&func, src).trim();
+                let last = dotted.rsplit('.').next().unwrap_or(dotted).trim();
+                if matches!(last, "fail" | "skip" | "skipTest") {
+                    return None;
+                }
+                if matches!(last, "raises" | "warns")
+                    || last.starts_with("assertRaises")
+                    || last.starts_with("assertWarns")
+                    || dotted.ends_with("pytest.raises")
+                    || dotted.ends_with("pytest.warns")
+                {
+                    return mk("expected_exception");
+                }
+                if last.starts_with("assert") && last != "assert" {
+                    return mk("direct");
+                }
+                None
+            }
+            _ => None,
+        },
+        "csharp" | "cs" => match n.kind() {
+            "invocation_expression" => {
+                let func = n.child_by_field_name("function")?;
+                let (recv, member) = cs_invocation_parts(func, src);
+                if member == "Fail" || member == "Skip" || member.eq_ignore_ascii_case("fail") {
+                    return None;
+                }
+                let is_assert_recv = recv == "assert"
+                    || recv.ends_with(".assert")
+                    || recv == "stringassert"
+                    || recv.ends_with(".stringassert")
+                    || recv == "collectionassert"
+                    || recv.ends_with(".collectionassert")
+                    || recv == "classicassert"
+                    || recv.ends_with(".classicassert");
+                let assert_names: &[&str] = &[
+                    "Equal", "NotEqual", "True", "False", "Null", "NotNull", "Same", "NotSame",
+                    "Throws", "ThrowsAsync", "ThrowsAny", "ThrowsAnyAsync", "DoesNotThrow",
+                    "DoesNotThrowAsync", "Catch", "CatchAsync", "Contains", "DoesNotContain",
+                    "Empty", "NotEmpty", "Greater", "GreaterOrEqual", "Less", "LessOrEqual",
+                    "StartsWith", "EndsWith", "Matches", "Single", "IsType", "IsNotType",
+                    "InRange", "NotInRange", "Subset", "ProperSubset", "Superset",
+                    "ProperSuperset", "Equivalent", "Collection", "Property", "That",
+                    "AreEqual", "AreNotEqual", "AreSame", "AreNotSame", "IsTrue", "IsFalse",
+                    "IsNull", "IsNotNull", "IsEmpty", "IsNotEmpty", "IsInstanceOf",
+                    "IsNotInstanceOf", "IsInstanceOfType", "IsNotInstanceOfType",
+                ];
+                if is_assert_recv && assert_names.contains(&member.as_str()) {
+                    if member.starts_with("Throws") || matches!(member.as_str(), "Catch" | "CatchAsync") {
+                        return mk("expected_exception");
+                    }
+                    return mk("direct");
+                }
+                if member.starts_with("ShouldThrow") {
+                    return mk("expected_exception");
+                }
+                if recv.contains("should()")
+                    && (member == "Throw"
+                        || member == "ThrowExactly"
+                        || member == "ThrowAsync"
+                        || member == "ThrowExactlyAsync")
+                {
+                    return mk("expected_exception");
+                }
+                if recv.contains("should()") && matches!(member.as_str(), "NotThrow" | "NotThrowAsync") {
+                    return mk("direct");
+                }
+                if member == "Should"
+                    || member.starts_with("ShouldBe")
+                    || member.starts_with("ShouldNotBe")
+                    || member.starts_with("ShouldContain")
+                    || member.starts_with("ShouldNotContain")
+                    || member.starts_with("ShouldNotThrow")
+                {
+                    if member == "Should" && n.parent().map(|p| p.kind()) == Some("member_access_expression") {
+                        return None;
+                    }
+                    return mk("direct");
+                }
+                None
+            }
+            _ => None,
+        },
+        "rust" | "rs" => match n.kind() {
+            "macro_invocation" => {
+                let mname = n
+                    .child_by_field_name("macro")
+                    .map(|m| node_text(&m, src).trim().to_string())
+                    .unwrap_or_default();
+                let short = mname.rsplit("::").next().unwrap_or(&mname).trim();
+                if matches!(
+                    short,
+                    "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                        | "assert_matches"
+                        | "prop_assert"
+                        | "prop_assert_eq"
+                        | "prop_assert_ne"
+                ) {
+                    if short == "assert" {
+                        if let Some(tt) = named_noncomment(n).into_iter().find(|c| c.kind() == "token_tree") {
+                            let inner = node_text(&tt, src)
+                                .trim()
+                                .trim_start_matches('(')
+                                .trim_end_matches(')')
+                                .trim()
+                                .trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .trim();
+                            if inner == "false" {
+                                return None;
+                            }
+                        }
+                    }
+                    return mk("direct");
+                }
+                None
+            }
+            "attribute_item" => {
+                let txt = node_text(&n, src);
+                if txt.contains("should_panic") { mk("expected_exception") } else { None }
+            }
+            _ => None,
+        },
+        "typescript" | "ts" | "tsx" => match n.kind() {
+            "call_expression" => {
+                let func = n.child_by_field_name("function")?;
+                let ftxt = node_text(&func, src).trim();
+                if func.kind() == "identifier" {
+                    if matches!(ftxt, "fail" | "skip") {
+                        return None;
+                    }
+                    if ftxt == "assert" || ftxt.starts_with("assert.") {
+                        return mk("direct");
+                    }
+                    return None;
+                }
+                if func.kind() == "member_expression" {
+                    let prop = func
+                        .child_by_field_name("property")
+                        .map(|p| node_text(&p, src).trim())
+                        .unwrap_or("");
+                    let obj_txt = func
+                        .child_by_field_name("object")
+                        .map(|o| node_text(&o, src).trim())
+                        .unwrap_or("");
+                    if matches!(prop, "fail" | "skip") {
+                        return None;
+                    }
+                    let expect_chain = ftxt.contains("expect(") || obj_txt.starts_with("expect(") || obj_txt.contains("expect(");
+                    if prop.starts_with("to") && expect_chain {
+                        if prop.starts_with("toThrow") {
+                            if ftxt.contains(".not.") {
+                                return mk("direct");
+                            }
+                            return mk("expected_exception");
+                        }
+                        return mk("direct");
+                    }
+                    if ftxt.starts_with("assert.") {
+                        if prop.contains("throws") || prop.contains("rejects") {
+                            return mk("expected_exception");
+                        }
+                        return mk("direct");
+                    }
+                }
+                None
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_inside_raises(language: &str, n: Node, src: &str) -> bool {
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        match language {
+            "python" | "py" => {
+                if p.kind() == "with_statement" {
+                    let txt = node_text(&p, src);
+                    if txt.contains("pytest.raises") || txt.contains("assertRaises") || txt.contains("raises(") {
+                        return true;
+                    }
+                }
+            }
+            "csharp" | "cs" => {
+                if p.kind() == "invocation_expression" {
+                    if let Some(func) = p.child_by_field_name("function") {
+                        let (_, member) = cs_invocation_parts(func, src);
+                        if member.starts_with("Throws") || member.starts_with("ShouldThrow") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "typescript" | "ts" | "tsx" if p.kind() == "call_expression" => {
+                let ftxt = p
+                    .child_by_field_name("function")
+                    .map(|f| node_text(&f, src))
+                    .unwrap_or("");
+                if ftxt.contains("toThrow") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn collect_helper_defs<'t>(language: &str, root: Node<'t>, src: &str) -> HashMap<String, Node<'t>> {
+    let mut out: HashMap<String, Node<'t>> = HashMap::new();
+    for n in walk_tree_nodes(root) {
+        let (is_fn, name_node) = match language {
+            "python" | "py" => (n.kind() == "function_definition", n.child_by_field_name("name")),
+            "csharp" | "cs" => (
+                matches!(n.kind(), "method_declaration" | "local_function_statement"),
+                n.child_by_field_name("name"),
+            ),
+            "rust" | "rs" => (n.kind() == "function_item", n.child_by_field_name("name")),
+            "typescript" | "ts" | "tsx" => match n.kind() {
+                "function_declaration" | "generator_function_declaration" | "method_definition" => {
+                    (true, n.child_by_field_name("name"))
+                }
+                "variable_declarator" => {
+                    let ok = n
+                        .child_by_field_name("value")
+                        .map(|v| matches!(v.kind(), "arrow_function" | "function_expression" | "function"))
+                        .unwrap_or(false);
+                    (ok, n.child_by_field_name("name"))
+                }
+                _ => (false, None),
+            },
+            _ => (false, None),
+        };
+        if !is_fn {
+            continue;
+        }
+        let Some(nn) = name_node else { continue };
+        let name = node_text(&nn, src).trim().to_string();
+        if name.is_empty() || out.contains_key(&name) {
+            continue;
+        }
+        let mut has_assert = false;
+        for sub in walk_tree_nodes(n) {
+            if classify_assertion_node(language, sub, src, "").is_some() {
+                has_assert = true;
+                break;
+            }
+        }
+        if has_assert {
+            out.insert(name, n);
+        }
+    }
+    out
+}
+
+fn collect_arm_ranges(node: Node, out: &mut Vec<(usize, usize)>) {
+    let arm_markers = ["match_arm", "case_clause", "switch_section", "switch_case", "switch_default", "switch_expression_arm", "default_case"];
+    for c in named_noncomment(node) {
+        let k = c.kind();
+        if arm_markers.iter().any(|m| k.contains(m)) {
+            out.push((c.start_byte(), c.end_byte()));
+        } else {
+            collect_arm_ranges(c, out);
+        }
+    }
+}
+
+fn branch_children(node: Node) -> Vec<(usize, usize)> {
+    let cond = node
+        .child_by_field_name("condition")
+        .or_else(|| node.child_by_field_name("subject"))
+        .or_else(|| node.child_by_field_name("value"));
+    let cond_range = cond.map(|c| (c.start_byte(), c.end_byte()));
+    let kind = node.kind();
+    let mut arms = Vec::new();
+    if kind.contains("match") || kind.contains("switch") {
+        collect_arm_ranges(node, &mut arms);
+    }
+    if arms.len() >= 2 {
+        return arms;
+    }
+    let mut out = Vec::new();
+    for k in named_noncomment(node) {
+        let r = (k.start_byte(), k.end_byte());
+        if Some(r) == cond_range || cond_range.map(|(cs, ce)| r.0 >= cs && r.1 <= ce).unwrap_or(false) {
+            continue;
+        }
+        out.push(r);
+    }
+    out
+}
+
+pub(super) fn extract_assertion_sites(language: &str, file: &str, src: &str, span: [usize; 2]) -> Vec<AssertionSite> {
+    let Some(tree) = parse_src_lang(language, src) else {
+        return Vec::new();
+    };
+    let root = tree.root_node();
+    let helpers = collect_helper_defs(language, root, src);
+    let mut temp: Vec<(usize, usize, AssertionSite)> = Vec::new();
+    let mut helper_queue: Vec<String> = Vec::new();
+    let mut seen_helpers: HashSet<String> = HashSet::new();
+
+    for n in walk_tree_nodes(root) {
+        let ls = line_span(n);
+        if ls[0] < span[0] || ls[1] > span[1] {
+            continue;
+        }
+        let classified = classify_assertion_node(language, n, src, file);
+        if let Some(mut site) = classified.clone() {
+            if site.kind == "direct" && is_inside_raises(language, n, src) {
+                site.inside_raises_body = true;
+            }
+            temp.push((n.start_byte(), n.end_byte(), site));
+        }
+        if let Some(func) = call_function_node(language, n) {
+            if let Some(name) = simple_callee_name(language, func, src) {
+                if helpers.contains_key(&name) && classified.is_none() {
+                    let site = AssertionSite {
+                        file: file.to_string(),
+                        line_span: ls,
+                        kind: "helper_call".to_string(),
+                        branch_group_id: None,
+                        inside_raises_body: false,
+                    };
+                    temp.push((n.start_byte(), n.end_byte(), site));
+                    if seen_helpers.insert(name.clone()) {
+                        helper_queue.push(name);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut qi = 0usize;
+    while qi < helper_queue.len() {
+        let hname = helper_queue[qi].clone();
+        qi += 1;
+        let Some(hnode) = helpers.get(&hname).copied() else { continue };
+        for hn in walk_tree_nodes(hnode) {
+            if let Some(mut site) = classify_assertion_node(language, hn, src, file) {
+                site.kind = "in_helper".to_string();
+                site.branch_group_id = None;
+                site.inside_raises_body = false;
+                if is_inside_raises(language, hn, src) {
+                    site.inside_raises_body = true;
+                }
+                temp.push((hn.start_byte(), hn.end_byte(), site));
+            }
+            if let Some(hf) = call_function_node(language, hn) {
+                if let Some(n2) = simple_callee_name(language, hf, src) {
+                    if helpers.contains_key(&n2) && seen_helpers.insert(n2.clone()) {
+                        helper_queue.push(n2);
+                    }
+                }
+            }
+        }
+    }
+
+    let branch_kinds = ["if_statement", "if_expression", "match_statement", "match_expression", "switch_statement", "switch_expression"];
+    let mut group_id = 1u32;
+    for b in walk_tree_nodes(root) {
+        if !branch_kinds.contains(&b.kind()) {
+            continue;
+        }
+        let ls = line_span(b);
+        if ls[0] < span[0] || ls[1] > span[1] {
+            continue;
+        }
+        let branches = branch_children(b);
+        if branches.len() < 2 {
+            continue;
+        }
+        let mut hits: Vec<Vec<usize>> = Vec::new();
+        for (bs, be) in branches {
+            let idxs: Vec<usize> = temp
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, e, site))| site.kind != "in_helper" && *s >= bs && *e <= be)
+                .map(|(i, _)| i)
+                .collect();
+            if !idxs.is_empty() {
+                hits.push(idxs);
+            }
+        }
+        if hits.len() >= 2 {
+            for idxs in hits {
+                for i in idxs {
+                    if temp[i].2.branch_group_id.is_none() {
+                        temp[i].2.branch_group_id = Some(group_id);
+                    }
+                }
+            }
+            group_id += 1;
+        }
+    }
+
+    let mut sites: Vec<AssertionSite> = temp.into_iter().map(|(_, _, s)| s).collect();
+    sites.sort_by(|a, b| (a.line_span, a.kind.as_str(), a.file.as_str()).cmp(&(b.line_span, b.kind.as_str(), b.file.as_str())));
+    sites
+}
+
 pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, ToolError> {
     let all_files = discover_all_files(root)?;
     let mut records = Vec::new();
@@ -514,6 +1037,65 @@ pub fn build_records(root: &Path, repo_id: &str) -> Result<Vec<DumpRecord>, Tool
         ))
     });
     Ok(records)
+}
+
+pub fn extract_test_records_from_str(
+    language: &str,
+    file_path: &str,
+    src: &str,
+    sut_context: &[SutEntry],
+) -> Vec<DumpRecord> {
+    let repo_id = "base";
+    let mut recs = match language {
+        "python" | "py" => python::extract_records_from_str(file_path, src, repo_id),
+        "csharp" | "cs" => csharp::extract_records_from_str(file_path, src, repo_id),
+        "rust" | "rs" => rust::extract_records_from_str(file_path, src, repo_id),
+        "typescript" | "ts" | "tsx" => typescript::extract_records_from_str(file_path, src, repo_id),
+        _ => Vec::new(),
+    };
+    if !sut_context.is_empty() {
+        let counts: HashMap<(String, String), usize> = HashMap::new();
+        for rec in &mut recs {
+            let mut body = rec.test_code_normalized.clone();
+            for h in &rec.inlined_helpers {
+                body.push('\n');
+                body.push_str(h);
+            }
+            let matching: Vec<SutEntry> = sut_context
+                .iter()
+                .filter(|e| {
+                    let short = e
+                        .symbol
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&e.symbol)
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&e.symbol);
+                    !short.is_empty() && body.contains(short)
+                })
+                .cloned()
+                .collect();
+            rec.resolved_sut = matching;
+            let (module_ids, module_id, module_resolved) = module_fields(&rec.resolved_sut, &rec.file_path);
+            let (sut_file_path, sut_line_span) = sut_fields(&rec.resolved_sut, &counts, &module_id, module_resolved);
+            rec.module_ids = module_ids;
+            rec.module_id = module_id;
+            rec.module_resolved = module_resolved;
+            rec.sut_file_path = sut_file_path;
+            rec.sut_line_span = sut_line_span;
+            rec.taint_signals = taint::compute_taint_signals(
+                &rec.language,
+                &rec.test_code_normalized,
+                &rec.inlined_helpers,
+                &rec.resolved_sut,
+                &rec.resolved_sut_callees,
+                rec.sut_file_path.as_deref(),
+                &rec.static_signals,
+            );
+        }
+    }
+    recs
 }
 
 #[cfg(test)]
@@ -1013,6 +1595,7 @@ mod tests {
             helper_line_spans: vec![],
             diff_reason: None,
             taint_signals: TaintSignals::default(),
+            assertion_sites: vec![],
         };
         reextract_record(&mut cs_rec);
         assert_eq!(cs_rec.resolved_sut.len(), 1);
@@ -1043,6 +1626,7 @@ mod tests {
             helper_line_spans: vec![],
             diff_reason: None,
             taint_signals: TaintSignals::default(),
+            assertion_sites: vec![],
         };
         reextract_record(&mut rs_rec);
         assert_eq!(rs_rec.static_signals.assertions, 3, "unwrap/unwrap_err excluded: {:?}", rs_rec.static_signals);
@@ -1676,5 +2260,166 @@ def test_company_not_wildcard(mock_client):
         assert_eq!(rec.schema_version, 2);
         assert_eq!(rec.extractor_version, CURRENT_EXTRACTOR_VERSION);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod w25b_tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_repo(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("test-audit-{}-{}-{}", name, std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_file(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+        fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn assertion_sites_python_raw_lines_raises_branch_helper() {
+        let root = temp_repo("as-py");
+        write_file(
+            &root,
+            "tests/test_sites.py",
+            "import pytest\n\ndef _check_positive(v):\n    assert v > 0\n\ndef test_sites():\n    # raw comment line\n    assert 1 == 1\n    if True:\n        assert 2 == 2\n    else:\n        assert 3 == 3\n    with pytest.raises(ValueError):\n        int('x')\n        assert True\n    _check_positive(2)\n    with pytest.raises(ValueError):\n        assert False\n    self.fail('boom')\n",
+        );
+        let records = build_records(&root, "as-py").unwrap();
+        let rec = records.iter().find(|r| r.test_id == "test_sites").expect("py record");
+        let direct: Vec<_> = rec.assertion_sites.iter().filter(|s| s.kind == "direct").collect();
+        assert!(direct.iter().any(|s| s.line_span == [8, 8]), "{:?}", rec.assertion_sites);
+        assert!(direct.iter().any(|s| s.line_span == [15, 15] && s.inside_raises_body), "{:?}", rec.assertion_sites);
+        assert!(!direct.iter().any(|s| s.line_span[0] == 18), "assert False excluded: {:?}", rec.assertion_sites);
+        assert!(!rec.assertion_sites.iter().any(|s| s.line_span[0] == 19), "fail excluded: {:?}", rec.assertion_sites);
+        let exp: Vec<_> = rec.assertion_sites.iter().filter(|s| s.kind == "expected_exception").collect();
+        assert!(exp.iter().any(|s| s.line_span[0] == 13), "{:?}", rec.assertion_sites);
+        let g10 = rec.assertion_sites.iter().find(|s| s.line_span == [10, 10]).expect("line10");
+        let g12 = rec.assertion_sites.iter().find(|s| s.line_span == [12, 12]).expect("line12");
+        assert!(g10.branch_group_id.is_some(), "{:?}", rec.assertion_sites);
+        assert_eq!(g10.branch_group_id, g12.branch_group_id);
+        assert!(rec.assertion_sites.iter().any(|s| s.kind == "helper_call" && s.line_span[0] == 16), "{:?}", rec.assertion_sites);
+        assert!(rec.assertion_sites.iter().any(|s| s.kind == "in_helper" && s.line_span == [4, 4]), "{:?}", rec.assertion_sites);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assertion_sites_csharp_rust_typescript_raw_lines() {
+        let root = temp_repo("as-multi");
+        write_file(
+            &root,
+            "App.Tests/SiteTests.cs",
+            "using Xunit;\npublic class SiteTests {\n    [Fact]\n    public void M() {\n        Assert.Equal(1, 1);\n        if (true) { Assert.Equal(2, 2); } else { Assert.Equal(3, 3); }\n        Assert.Throws<System.ArgumentException>(() => { throw new System.ArgumentException(); });\n        Assert.Throws<System.ArgumentException>(() => { Assert.Equal(4, 4); });\n        Assert.Fail(\"no\");\n    }\n}\n",
+        );
+        write_file(
+            &root,
+            "src/lib.rs",
+            "#[cfg(test)]\nmod tests {\n    fn check(v: i32) { assert!(v > 0); }\n    #[test]\n    fn test_sites() {\n        assert_eq!(1, 1);\n        if true { assert!(true); } else { assert_eq!(1, 1); }\n        check(1);\n        panic!(\"no\");\n    }\n    #[test]\n    #[should_panic(expected = \"boom\")]\n    fn test_panic() { panic!(\"boom\"); }\n}\n",
+        );
+        write_file(
+            &root,
+            "src/sites.test.ts",
+            "import { describe, it, expect } from 'vitest';\nfunction helper(v: number) { expect(v).toBeGreaterThan(0); }\ndescribe('s', () => {\n  it('t', () => {\n    expect(1).toBe(1);\n    if (true) { expect(2).toBe(2); } else { expect(3).toBe(3); }\n    expect(() => { throw new Error('x'); }).toThrow();\n    expect(() => { expect(1).toBe(1); }).toThrow();\n    helper(1);\n  });\n});\n",
+        );
+        let records = build_records(&root, "as-multi").unwrap();
+        let cs = records.iter().find(|r| r.test_id == "SiteTests::M").expect("cs record");
+        assert!(cs.assertion_sites.iter().any(|s| s.kind == "direct" && s.line_span[0] == 5), "{:?}", cs.assertion_sites);
+        let cs6: Vec<_> = cs.assertion_sites.iter().filter(|s| s.line_span[0] == 6 && s.kind == "direct").collect();
+        assert!(cs6.len() >= 2 && cs6[0].branch_group_id.is_some(), "{:?}", cs.assertion_sites);
+        assert!(cs.assertion_sites.iter().any(|s| s.kind == "expected_exception" && s.line_span[0] == 7), "{:?}", cs.assertion_sites);
+        assert!(cs.assertion_sites.iter().any(|s| s.kind == "direct" && s.line_span[0] == 8 && s.inside_raises_body), "{:?}", cs.assertion_sites);
+        assert!(!cs.assertion_sites.iter().any(|s| s.line_span[0] == 9), "Assert.Fail excluded: {:?}", cs.assertion_sites);
+
+        let rs = records.iter().find(|r| r.test_id == "tests::test_sites").expect("rs record");
+        assert!(rs.assertion_sites.iter().any(|s| s.kind == "direct" && s.line_span[0] == 6), "{:?}", rs.assertion_sites);
+        let rs7: Vec<_> = rs.assertion_sites.iter().filter(|s| s.line_span[0] == 7 && s.kind == "direct").collect();
+        assert!(rs7.len() >= 2 && rs7[0].branch_group_id.is_some(), "{:?}", rs.assertion_sites);
+        assert!(rs.assertion_sites.iter().any(|s| s.kind == "helper_call" && s.line_span[0] == 8), "{:?}", rs.assertion_sites);
+        assert!(rs.assertion_sites.iter().any(|s| s.kind == "in_helper" && s.line_span[0] == 3), "{:?}", rs.assertion_sites);
+        assert!(!rs.assertion_sites.iter().any(|s| s.line_span[0] == 9), "panic excluded: {:?}", rs.assertion_sites);
+        let rs_panic = records.iter().find(|r| r.test_id == "tests::test_panic").expect("rs panic");
+        assert!(rs_panic.assertion_sites.iter().any(|s| s.kind == "expected_exception" && s.line_span[0] == 12), "{:?}", rs_panic.assertion_sites);
+
+        let ts = records.iter().find(|r| r.test_id == "s > t").expect("ts record");
+        assert!(ts.assertion_sites.iter().any(|s| s.kind == "direct" && s.line_span[0] == 5), "{:?}", ts.assertion_sites);
+        let ts6: Vec<_> = ts.assertion_sites.iter().filter(|s| s.line_span[0] == 6 && s.kind == "direct").collect();
+        assert!(ts6.len() >= 2 && ts6[0].branch_group_id.is_some(), "{:?}", ts.assertion_sites);
+        assert!(ts.assertion_sites.iter().any(|s| s.kind == "expected_exception" && s.line_span[0] == 7), "{:?}", ts.assertion_sites);
+        assert!(ts.assertion_sites.iter().any(|s| s.kind == "direct" && s.line_span[0] == 8 && s.inside_raises_body), "{:?}", ts.assertion_sites);
+        assert!(ts.assertion_sites.iter().any(|s| s.kind == "helper_call" && s.line_span[0] == 9), "{:?}", ts.assertion_sites);
+        assert!(ts.assertion_sites.iter().any(|s| s.kind == "in_helper" && s.line_span[0] == 2), "{:?}", ts.assertion_sites);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outside_method_sut_indexing_python_ts_csharp() {
+        let root = temp_repo("outside");
+        write_file(&root, "pkg/config.py", "MAX_RETRIES = 3\nSECRET = 'x'\n");
+        write_file(
+            &root,
+            "pkg/tests/test_cfg.py",
+            "from pkg.config import MAX_RETRIES\n\ndef test_cfg():\n    assert MAX_RETRIES == 3\n",
+        );
+        write_file(
+            &root,
+            "src/config.ts",
+            "export const SETTINGS = { retries: 3 };\nexport enum Mode { Fast = 1, Slow = 2 }\n",
+        );
+        write_file(
+            &root,
+            "src/config.test.ts",
+            "import { describe, it, expect } from 'vitest';\nimport { SETTINGS, Mode } from './config';\ndescribe('cfg', () => {\n  it('loads', () => {\n    expect(SETTINGS.retries).toBe(3);\n    expect(Mode.Fast).toBe(1);\n  });\n});\n",
+        );
+        write_file(
+            &root,
+            "App/Config.cs",
+            "namespace App;\npublic class Config\n{\n    public const int MaxRetries = 3;\n    public static readonly string Name = \"app\";\n    public int Limit { get; } = 5;\n}\n",
+        );
+        write_file(
+            &root,
+            "App.Tests/ConfigTests.cs",
+            "using Xunit;\nusing App;\nnamespace App.Tests;\npublic class ConfigTests\n{\n    [Fact]\n    public void ReadsConfig()\n    {\n        Assert.Equal(3, Config.MaxRetries);\n        Assert.Equal(\"app\", Config.Name);\n        Assert.Equal(5, new Config().Limit);\n    }\n}\n",
+        );
+        let records = build_records(&root, "outside").unwrap();
+        let py = records.iter().find(|r| r.test_id == "test_cfg").expect("py");
+        assert!(py.resolved_sut.iter().any(|s| s.path == "pkg/config.py" && s.symbol == "MAX_RETRIES"), "{:?}", py.resolved_sut);
+        let ts = records.iter().find(|r| r.test_id == "cfg > loads").expect("ts");
+        assert!(ts.resolved_sut.iter().any(|s| s.path == "src/config.ts" && s.symbol == "SETTINGS"), "{:?}", ts.resolved_sut);
+        assert!(ts.resolved_sut.iter().any(|s| s.path == "src/config.ts" && s.symbol == "Mode"), "{:?}", ts.resolved_sut);
+        let cs = records.iter().find(|r| r.test_id == "ConfigTests::ReadsConfig").expect("cs");
+        assert!(cs.resolved_sut.iter().any(|s| s.path == "App/Config.cs" && s.symbol == "Config.MaxRetries"), "{:?}", cs.resolved_sut);
+        assert!(cs.resolved_sut.iter().any(|s| s.path == "App/Config.cs" && s.symbol == "Config.Name"), "{:?}", cs.resolved_sut);
+        assert!(cs.resolved_sut.iter().any(|s| s.path == "App/Config.cs" && s.symbol == "Config.Limit"), "{:?}", cs.resolved_sut);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+}
+
+#[cfg(test)]
+mod w25b_from_str_tests {
+    use super::{extract_test_records_from_str, SutEntry};
+
+    #[test]
+    fn extract_test_records_from_str_attaches_matching_sut_context() {
+        let src = "def test_fn():\n    assert compute(1) == 2\n";
+        let sut = vec![SutEntry {
+            path: "src/calc.py".into(),
+            symbol: "compute".into(),
+            code: "def compute(x):\n    return x + 1\n".into(),
+            line_span: [1, 2],
+        }];
+        let recs = extract_test_records_from_str("python", "tests/test_x.py", src, &sut);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].test_id, "test_fn");
+        assert_eq!(recs[0].assertion_sites.len(), 1);
+        assert_eq!(recs[0].assertion_sites[0].line_span, [2, 2]);
+        assert!(recs[0].resolved_sut.iter().any(|s| s.symbol == "compute"));
+        assert!(recs[0].taint_signals.sut_ret_value_assert_count >= 1, "{:?}", recs[0].taint_signals);
     }
 }

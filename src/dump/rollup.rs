@@ -130,6 +130,7 @@ mod tests {
                 sut_stateful_observer_assert_count: obs,
                 ..TaintSignals::default()
             },
+            assertion_sites: Vec::new(),
         }
     }
 
