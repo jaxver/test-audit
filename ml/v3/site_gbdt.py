@@ -480,7 +480,12 @@ _CONTROL_RE = re.compile(
 )
 _CMP_OPS = _BOUNDARY_OPS | frozenset({"==", "!=", "===", "!=="})
 _FUNC_DECL_RE = re.compile(
-    r"\b(?:def|function|fn|func)\b|\b(?:public|private|protected|internal|static|async|virtual|override)\b[^;{}]*\("
+    r"\b(?:def|function|fn|func)\b"
+    r"|\b(?:public|private|protected|internal|static|async|virtual|override|export)\b[^;{}]*\("
+    r"|\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)"
+    r"\s*(?::\s*[^=;]+?)?=>"
+    r"|\b[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::\s*[^=;]+?)?=>"
+    r"|^\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*\([^;]*\)\s*(?::\s*[^{;]+)?\{\s*$"
 )
 _BOOL_CONSTS = ("true", "false", "True", "False")
 
@@ -563,10 +568,18 @@ def _brace_function_ranges(lines: list[str], depths: list[int]) -> list[tuple[in
             continue
         start_depth = depths[i]
         end = j
+
+        def _post_depth(idx: int, clean_line: str) -> int:
+            return depths[idx] + clean_line.count("{") - clean_line.count("}")
+
+        clean_j = re.sub(r"\"[^\"\n]*\"|'[^'\n]*'", "", lines[j])
+        if _post_depth(j, clean_j) <= start_depth and "}" in clean_j:
+            ranges.append((i, end))
+            continue
         for k in range(j + 1, len(lines)):
             end = k
             clean = re.sub(r"\"[^\"\n]*\"|'[^'\n]*'", "", lines[k])
-            if depths[k] <= start_depth and "}" in clean:
+            if _post_depth(k, clean) <= start_depth and "}" in clean:
                 break
         ranges.append((i, end))
     return ranges
@@ -581,7 +594,9 @@ def _brace_structural(lines: list[str], depths: list[int], rel: int) -> tuple[bo
         if not lines[j].strip():
             continue
         clean = re.sub(r"\"[^\"\n]*\"|'[^'\n]*'", "", lines[j])
-        if clean.count("{") > clean.count("}") and depths[j] <= rel_depth:
+        opens = clean.count("{") > clean.count("}")
+        same_line_reopen = clean.rstrip().endswith("{") and clean.lstrip().startswith("}")
+        if (opens and depths[j] < rel_depth) or (same_line_reopen and depths[j] == rel_depth):
             parent_text = lines[j]
             if lines[j].strip() == "{":
                 for k in range(j - 1, -1, -1):
@@ -787,7 +802,7 @@ def extract_site_features(
     )
     cmp_b = _ops_set(tok_b, _CMP_OPS)
     cmp_a = _ops_set(tok_a, _CMP_OPS)
-    skel_cmp_to_cmp = 1.0 if (cmp_b and cmp_a and skel_b != skel_a) else 0.0
+    skel_cmp_to_cmp = 1.0 if (cmp_b and cmp_a and cmp_b != cmp_a) else 0.0
 
     sut_branch_count = _num(ts.get("sut_branch_count"))
     ret_asserts = _num(ts.get("sut_ret_value_assert_count"))
@@ -1085,6 +1100,7 @@ def _candidate_site(cand: Any, rec: dict[str, Any]) -> dict[str, Any]:
             "lhs",
             "scrub_tag",
             "verdict",
+            "hits_number",
         ):
             if key in cand:
                 site[key] = cand.get(key)
@@ -1095,7 +1111,7 @@ def _candidate_site(cand: Any, rec: dict[str, Any]) -> dict[str, Any]:
     else:
         site["op"] = str(getattr(cand, "op", "") or "")
         line = getattr(cand, "line", None)
-        for key in ("before", "after", "mut_char_span", "mut_rel_line"):
+        for key in ("before", "after", "mut_char_span", "mut_rel_line", "hits_number"):
             if hasattr(cand, key):
                 site[key] = getattr(cand, key)
     if site.get("mut_rel_line") is None and line is not None:
@@ -1221,6 +1237,45 @@ def _shallow_gbdt_oof_scores(fold_items: list[dict[str, Any]], feature_fn: Any, 
     return scores
 
 
+def _expected_ranking_metrics(labels: list[int], scores: list[float]) -> dict[str, float]:
+    """Tie-aware exact expected metrics over uniform random tie-break permutations."""
+    groups: dict[float, list[int]] = {}
+    for y, s in zip(labels, scores):
+        groups.setdefault(round(float(s), 12), []).append(int(y))
+    tiers = [(len(groups[s]), sum(groups[s])) for s in sorted(groups, reverse=True)]
+    n = len(labels)
+    if sum(k for _, k in tiers) == 0:
+        return {"hit@1": 0.0, "hit@3": 0.0, "mrr": 0.0, "probes_to_first_survivor": float(n + 1)}
+
+    def _q(m: int) -> float:
+        if m <= 0:
+            return 1.0
+        prob = 1.0
+        rem = m
+        for ng, kg in tiers:
+            if rem <= 0:
+                break
+            d = min(rem, ng)
+            if ng - kg < d:
+                return 0.0
+            prob *= math.comb(ng - kg, d) / math.comb(ng, d)
+            rem -= d
+        return prob
+
+    hit1 = tiers[0][1] / tiers[0][0]
+    hit3 = 1.0 - _q(3)
+    mrr = 0.0
+    probes = 0.0
+    prev_q = 1.0
+    for r in range(1, n + 1):
+        q = _q(r)
+        p = prev_q - q
+        mrr += p / r
+        probes += p * r
+        prev_q = q
+    return {"hit@1": hit1, "hit@3": hit3, "mrr": mrr, "probes_to_first_survivor": probes}
+
+
 def evaluate_negative_controls(
     fold_items: list[dict[str, Any]], seed: int = 0
 ) -> dict[str, Any]:
@@ -1242,7 +1297,10 @@ def evaluate_negative_controls(
         if raw.get("span_len") is not None:
             span_len = _num(raw.get("span_len"))
         elif isinstance(span, list | tuple) and len(span) == 2:
-            span_len = _finite(abs(int(span[1]) - int(span[0])))
+            try:
+                span_len = _finite(abs(int(span[1]) - int(span[0])))
+            except (TypeError, ValueError):
+                span_len = 0.0
         else:
             span_len = 0.0
         rec_feats = raw.get("record_feats")
@@ -1289,7 +1347,7 @@ def evaluate_negative_controls(
         for _rid, grp in mixed_groups:
             labels = [it["y"] for it in grp]
             s = [float(scores[it["_idx"]]) for it in grp]
-            per_row.append(ranking_metrics(labels, s))
+            per_row.append(_expected_ranking_metrics(labels, s))
         return aggregate_metrics(per_row)
 
     def _random_expectation(n: int, k: int) -> dict[str, float]:
@@ -1525,6 +1583,12 @@ def evaluate_sibling_test_ordering(
         killer_ids: set[str] = set()
         site: Any = None
         sibling_ids: Any = None
+        site_by_test: dict[str, dict[str, Any]] = {}
+
+        def _site_of(sub: dict[str, Any]) -> dict[str, Any]:
+            nested = sub.get("site")
+            return nested if isinstance(nested, dict) else sub
+
         if isinstance(entry, dict):
             for key in killer_keys:
                 raw = entry.get(key)
@@ -1537,16 +1601,24 @@ def evaluate_sibling_test_ordering(
             ) and entry:
                 sibling_ids = list(entry.keys())
                 for tid, sub in entry.items():
+                    site_by_test[str(tid)] = _site_of(sub)
                     if _is_kill(sub):
                         killer_ids.add(str(tid))
-                site = next(iter(entry.values()))
+                site = next(iter(site_by_test.values()))
         elif isinstance(entry, list | tuple):
-            site = next((e for e in entry if isinstance(e, dict)), None)
             for sub in entry:
-                if isinstance(sub, dict) and _is_kill(sub):
-                    tid = sub.get("test_id") or sub.get("row_id") or sub.get("id")
-                    if tid is not None:
-                        killer_ids.add(str(tid))
+                if not isinstance(sub, dict):
+                    continue
+                tid = sub.get("test_id") or sub.get("row_id") or sub.get("id")
+                sub_site = _site_of(sub)
+                if tid is not None:
+                    site_by_test[str(tid)] = sub_site
+                if site is None:
+                    site = sub_site
+                if tid is not None and _is_kill(sub):
+                    killer_ids.add(str(tid))
+            if site_by_test:
+                sibling_ids = [t for t in site_by_test if t in tests]
         if not isinstance(site, dict):
             continue
         if isinstance(sibling_ids, list | tuple) and sibling_ids:
@@ -1561,13 +1633,14 @@ def evaluate_sibling_test_ordering(
         aff_scores: list[float] = []
         for tid in test_ids:
             trec = tests[tid]
+            cand_site = site_by_test.get(tid, site)
             try:
-                surv = float(rank_candidate_sites_gbdt(bundle, trec, [site])[0])
+                surv = float(rank_candidate_sites_gbdt(bundle, trec, [cand_site])[0])
             except Exception:
                 surv = 0.5
             gbdt_scores.append(surv)
             try:
-                aff = float(affinity_fn(trec, site))
+                aff = float(affinity_fn(trec, cand_site))
             except Exception:
                 aff = 0.0
             aff_scores.append(aff if math.isfinite(aff) else 0.0)
@@ -1917,7 +1990,7 @@ def train(args: argparse.Namespace) -> int:
         },
         "by_language": summary["by_language"],
         "before_recovery_stats": before_stats,
-        "exclude_oos": bool(exclude_oos),
+        "exclude_oos": bool(exclude_oos and not keep_real_e1),
         "keep_real_e1": bool(keep_real_e1),
         "latency_ms_per_site": latency_ms_per_site,
         "folds": chosen["folds"],

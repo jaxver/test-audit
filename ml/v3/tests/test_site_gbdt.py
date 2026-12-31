@@ -833,6 +833,32 @@ class TestNegativeControls(unittest.TestCase):
         # record-only within-SUT features are identical per row -> ~random
         self.assertLessEqual(clean["before_empty_only"]["mrr"], clean["random"]["mrr"] + 0.02)
 
+    def test_tie_aware_controls_pass_clean_all_survivor_first_pool(self):
+        items = []
+        for i in range(10):
+            fold = i % 5
+            rid = f"row{i}"
+            for y in (1, 0):
+                items.append(
+                    {
+                        "row_id": rid,
+                        "fold": fold,
+                        "y": y,
+                        "op": "relational-flip",
+                        "before": "x = 1",
+                        "after": "x",
+                        "mut_char_span": [0, 5],
+                        "language": "python",
+                    }
+                )
+        clean = g.evaluate_negative_controls(items, seed=0)
+        gate = clean["provenance_gate"]
+        self.assertTrue(gate["passed"], gate["failures"])
+        self.assertEqual(gate["failures"], [])
+        self.assertAlmostEqual(clean["random"]["mrr"], 0.75, places=6)
+        self.assertAlmostEqual(clean["before_empty_only"]["mrr"], clean["random"]["mrr"], places=6)
+        self.assertAlmostEqual(clean["record_only"]["mrr"], clean["random"]["mrr"], places=6)
+
 
 class TestRegimeAndSiblingEvaluation(unittest.TestCase):
     def test_all_regime_calibration(self):
@@ -1024,6 +1050,24 @@ class TestKeepRealE1RegimeMetrics(unittest.TestCase):
                     "scrub_tag": "OUT_OF_SCOPE_FOCUSED_TEST",
                 }
             )
+            equiv_repo = climb_repos[-1]
+            equiv_row_id = f"{equiv_repo}#1"
+            site_rows.append(
+                {
+                    "row_id": equiv_row_id,
+                    "repo_id": equiv_repo,
+                    "language": lang_of[equiv_repo],
+                    "mut_line": 2,
+                    "mut_rel_line": 1,
+                    "mut_char_span": None,
+                    "op": "relational-flip",
+                    "before": "x > 0",
+                    "after": "x >= 0",
+                    "verdict": "SURVIVED",
+                    "provenance": "real_survivor",
+                    "scrub_tag": "EQUIVALENT_OR_BENIGN",
+                }
+            )
             with open(site_path, "w", encoding="utf-8") as fh:
                 for row in site_rows:
                     fh.write(json.dumps(row) + "\n")
@@ -1045,16 +1089,22 @@ class TestKeepRealE1RegimeMetrics(unittest.TestCase):
             metrics = json.loads((out_dir / "site_gbdt_metrics.json").read_text(encoding="utf-8"))
             oof = json.loads((out_dir / "oof_site_scores.json").read_text(encoding="utf-8"))
             self.assertTrue(metrics["keep_real_e1"])
+            self.assertFalse(metrics["exclude_oos"])
             self.assertIn("regime_metrics", metrics)
             for regime in ("raw_e1", "equiv_scrubbed"):
                 self.assertIn(regime, metrics["regime_metrics"])
                 self.assertIn("model", metrics["regime_metrics"][regime])
                 self.assertIn("xmt", metrics["regime_metrics"][regime])
-            expected_sites = len(climb_repos) * 4 + 1
+            expected_sites = len(climb_repos) * 4 + 2
             self.assertEqual(metrics["regime_metrics"]["raw_e1"]["n_sites"], expected_sites)
-            self.assertEqual(metrics["regime_metrics"]["equiv_scrubbed"]["n_sites"], expected_sites)
+            self.assertEqual(
+                metrics["regime_metrics"]["equiv_scrubbed"]["n_sites"], expected_sites - 1
+            )
             oof_row_ids = {entry["row_id"] for entry in oof["sites"]}
             self.assertIn(f"{oos_repo}#oos", oof_row_ids)
+            self.assertEqual(
+                sum(1 for entry in oof["sites"] if entry["row_id"] == equiv_row_id), 3
+            )
             for key in ("n_sites", "n_rows", "n_mixed", "n_all_kill", "n_all_survive",
                         "auroc", "brier", "mean_pred", "mean_y"):
                 self.assertIn(key, metrics["all_regime_calibration"])
