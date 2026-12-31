@@ -81,7 +81,7 @@ def train_direct_xgb(pool_path, incumbent_score_path, out_dir, base_4m_dir, base
                      lang_balance_weight=False, include_logit_p4=False, feature_set="v2_43",
                      downweight_vb_ret=False, repo_balanced_weight=False):
     out_dir = Path(out_dir)
-    rows = hillclimb.load_pool(pool_path)
+    rows = tc.load_pool_enriched(pool_path)
     climb, canary = hillclimb.partition(rows, canary_frac=canary_frac, seed=seed)
     ci = np.where(climb)[0]
     cani = np.where(canary)[0]
