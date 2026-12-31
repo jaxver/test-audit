@@ -40,6 +40,7 @@ VALUE_BRANCH_OPS = frozenset({
     "relational-flip",
     "negate-condition",
     "remove-not",
+    "constant-flip",
 })
 RETURN_REPLACE_OPS = frozenset({"return-constant"})
 MOCK_TOKEN_RE = re.compile(r"\b(mock|MagicMock|AsyncMock|monkeypatch|patch)\b", re.IGNORECASE)
@@ -96,13 +97,56 @@ def body_lines(tree: ast.AST) -> set[int]:
                 lines.update(range(stmt.lineno, end + 1))
     return lines
 
+def _outside_constant_nodes(tree: ast.AST) -> list[ast.Constant]:
+    """Constants in function defaults and class/module Assign/AnnAssign values."""
+    out: list[ast.Constant] = []
+    seen: set[int] = set()
 
-def candidates(tree: ast.AST, lines: set[int]) -> list[tuple[int, str, int]]:
+    def _add_constants(expr: ast.AST | None) -> None:
+        if expr is None:
+            return
+        for child in ast.walk(expr):
+            if isinstance(child, ast.Constant) and id(child) not in seen:
+                val = child.value
+                if isinstance(val, (bool, int, float, str)) or val is None:
+                    seen.add(id(child))
+                    out.append(child)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = node.args
+            for default in list(args.defaults) + [d for d in args.kw_defaults if d is not None]:
+                _add_constants(default)
+        elif isinstance(node, (ast.Module, ast.ClassDef)):
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign):
+                    _add_constants(stmt.value)
+                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                    _add_constants(stmt.value)
+    return out
+
+
+def outside_method_lines(tree: ast.AST) -> set[int]:
+    """Line numbers carrying mutable function-default or class/module constants."""
+    return {int(c.lineno) for c in _outside_constant_nodes(tree)}
+
+
+def candidates(
+    tree: ast.AST,
+    lines: set[int],
+    include_outside_method: bool = False,
+) -> list[tuple[int, str, int]]:
     """Return (walk_index, operator, line) for deterministic AST mutants on covered lines."""
     out: list[tuple[int, str, int]] = []
+    outside_ids: set[int] = set()
+    if include_outside_method:
+        outside_ids = {id(c) for c in _outside_constant_nodes(tree)}
     for idx, node in enumerate(ast.walk(tree)):
         line = getattr(node, "lineno", None)
         if line not in lines:
+            continue
+        if id(node) in outside_ids and isinstance(node, ast.Constant):
+            out.append((idx, "constant-flip", int(line)))
             continue
         if isinstance(node, ast.Compare) and node.ops and type(node.ops[0]) in _COMPARE_OP_SWAPS:
             out.append((idx, "relational-flip", line))
@@ -133,6 +177,22 @@ def apply_mutant(tree: ast.AST, idx: int, op: str) -> tuple[str, str, str]:
         node.op = ast.Or() if isinstance(node.op, ast.And) else ast.And()  # type: ignore[attr-defined]
     elif op == "negate-condition":
         node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)  # type: ignore[attr-defined]
+    elif op == "constant-flip":
+        if not isinstance(node, ast.Constant):
+            raise RuntimeError("constant-flip target is not a Constant")
+        val = node.value
+        if isinstance(val, bool):
+            node.value = not val
+        elif isinstance(val, float):
+            node.value = 0.0 if val != 0 else 1.0
+        elif isinstance(val, int):
+            node.value = 0 if val != 0 else 1
+        elif isinstance(val, str):
+            node.value = "" if val else "__mutated__"
+        elif val is None:
+            node.value = 0
+        else:
+            node.value = None
     elif op == "return-constant":
         val = node.value  # type: ignore[attr-defined]
         if isinstance(val, ast.Constant) and isinstance(val.value, bool):
@@ -161,7 +221,6 @@ def apply_mutant(tree: ast.AST, idx: int, op: str) -> tuple[str, str, str]:
         node = replacement
     ast.fix_missing_locations(new)
     return ast.unparse(new), before, ast.unparse(node).split("\n")[0][:160]
-
 
 def clean_pycache(work: Path) -> None:
     for cache in work.rglob("__pycache__"):
@@ -685,6 +744,38 @@ def classify_case_verdict(
     return label, reason, stats
 
 
+def extract_all_executed_lines(
+    cov_json: Path,
+    work: Path,
+    subdir: str | None = None,
+    *,
+    non_production_only: bool = False,
+) -> dict[str, set[int]]:
+    """Return rel_path -> raw executed lines for all in-work files from coverage json."""
+    out: dict[str, set[int]] = {}
+    if not cov_json.is_file():
+        return out
+    try:
+        files = json.loads(cov_json.read_text(encoding="utf-8")).get("files") or {}
+    except (OSError, json.JSONDecodeError):
+        return out
+    work_resolved = work.resolve()
+    for name, info in files.items():
+        path = Path(name)
+        if not path.is_absolute():
+            path = (work / subdir / name) if subdir else (work / name)
+        resolved = path.resolve()
+        if work_resolved not in resolved.parents:
+            continue
+        rel = str(resolved.relative_to(work_resolved))
+        if non_production_only and is_production(rel):
+            continue
+        lines = {int(x) for x in (info.get("executed_lines") or [])}
+        if lines:
+            out[rel] = lines
+    return out
+
+
 def run_baseline(
     repo: str,
     file_path: str,
@@ -698,6 +789,7 @@ def run_baseline(
     extra_ro_mounts: dict[str, list[str]] | None = None,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     use_image_python: bool = False,
+    extra_executed: dict[str, set[int]] | None = None,
 ) -> tuple[bool, dict[str, set[int]], str, int]:
     python_bin = str(venv / "bin/python")
     (out / "rc").write_text(
@@ -761,6 +853,10 @@ def run_baseline(
             lines = set(info.get("executed_lines") or []) & body_lines(tree)
             if lines:
                 executed[rel] = lines
+    if extra_executed is not None:
+        extra_executed.update(
+            extract_all_executed_lines(cov_json, work, subdir, non_production_only=True)
+        )
     return True, executed, (proc.stdout + proc.stderr)[-600:], external_work_hits
 
 
@@ -779,6 +875,7 @@ def run_case(
     work_dir_override: Path | None = None,
     batch_mode: bool = True,
     use_image_python: bool = False,
+    include_outside_method: bool = False,
 ) -> dict[str, Any]:
     """Run baseline coverage + deterministic AST mutation probe for a single test record."""
     avail = mem_available_gib()
@@ -800,6 +897,7 @@ def run_case(
 
     with tempfile.TemporaryDirectory(prefix="pymut_") as tmp:
         out = Path(tmp)
+        extra_executed: dict[str, set[int]] = {}
         try:
             passed, executed, tail, external_work_hits = run_baseline(
                 repo,
@@ -813,6 +911,7 @@ def run_case(
                 extra_ro_mounts=extra_ro_mounts,
                 docker_image=docker_image,
                 use_image_python=in_image,
+                extra_executed=extra_executed,
             )
         except subprocess.TimeoutExpired:
             return {"case": f"{repo}::{selector}", "runnable": False, "mutants": [], "tail": "baseline timeout"}
@@ -823,6 +922,8 @@ def run_case(
             "mutants": [],
             "executed_files": sorted(executed),
             "executed_line_count": sum(len(v) for v in executed.values()),
+            "extra_executed_files": sorted(extra_executed),
+            "extra_executed_line_count": sum(len(v) for v in extra_executed.values()),
             "external_work_hits": external_work_hits,
         }
         if not passed:
@@ -864,7 +965,7 @@ def run_case(
                     trees[f] = ast.parse((work / f).read_text(encoding="utf-8", errors="replace"))
                 except SyntaxError:
                     continue
-            every = [(f, *c) for f, tree in trees.items() for c in candidates(tree, pool[f])]
+            every = [(f, *c) for f, tree in trees.items() for c in candidates(tree, pool[f], include_outside_method=include_outside_method)]
             vb_cands = [c for c in every if c[2] in VALUE_BRANCH_OPS]
             del_cands = [c for c in every if c[2] not in VALUE_BRANCH_OPS]
             picked = rng.sample(vb_cands, min(stage_cap, len(vb_cands)))
