@@ -1,0 +1,31 @@
+{
+ "schema_version": 2,
+ "extractor_version": "2.2.1",
+ "source": "climb_cv OOF only (never tuned on canary_dev, holdout_v2, or v1_holdout)",
+ "tau_route_block": 0.55,
+ "tau_route_block_climb_stats": {
+  "routed_frac": 0.187,
+  "routed_n": 967,
+  "total_n": 5162,
+  "tb_tp": 187,
+  "tb_total": 187,
+  "tp_retention": 1.0
+ },
+ "tau_route_audit": 0.2,
+ "tau_route_audit_climb_stats": {
+  "routed_frac": 0.574,
+  "routed_n": 2961,
+  "total_n": 5162,
+  "ta_tp": 1091,
+  "ta_total": 1114,
+  "tp_retention": 0.9794
+ },
+ "tau_route_balanced": 0.15,
+ "tau_route_balanced_climb_stats": {
+  "routed_frac": 0.667,
+  "routed_n": 3441,
+  "total_n": 5162,
+  "tb_tp": 187,
+  "ta_tp": 1107
+ }
+}

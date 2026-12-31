@@ -1371,4 +1371,51 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn frozen_v221_stage1_bundle_loads_and_scores() {
+        let bundle_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("models")
+            .join("direct_v221_mono_lang_bundle.json");
+        assert!(bundle_path.is_file(), "missing {}", bundle_path.display());
+        let model = NativeModel::from_path(&bundle_path).expect("load Stage-1 bundle");
+        assert_eq!(model.bundle.feature_names.len(), 43);
+        assert_eq!(model.bundle.models.len(), 5);
+        assert!(
+            model
+                .bundle
+                .per_language_offsets
+                .values()
+                .any(|&v| v.abs() > 1e-6),
+            "expected non-zero per-language Platt offsets"
+        );
+        let rec: DumpRecord = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "extractor_version": "2.2.1",
+            "repo_id": "test/repo",
+            "test_id": "test_sample",
+            "test_selector": "test_sample",
+            "language": "python",
+            "file_path": "test_sample.py",
+            "span": [1, 3],
+            "test_code_normalized": "def test_sample():\n    out = calc(1)\n    assert out == 2\n",
+            "inlined_helpers": [],
+            "resolved_sut": [{
+                "path": "sut.py",
+                "symbol": "calc",
+                "line_span": [1, 2],
+                "code": "def calc(x):\n    return x * 2\n"
+            }],
+            "static_signals": {
+                "assertions": 1,
+                "mock_setups": 0,
+                "mock_verifies": 0,
+                "cannot_fail": false,
+                "rules": []
+            }
+        }))
+        .expect("sample DumpRecord");
+        let p = model.score_record(&rec);
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p), "bad prob: {p}");
+    }
 }
