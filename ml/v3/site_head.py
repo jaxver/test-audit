@@ -163,6 +163,53 @@ def aggregate_metrics(per_row: list[dict[str, float]]) -> dict[str, float]:
     return {k: float(np.mean([row[k] for row in per_row])) for k in keys}
 
 
+_REAL_OUTCOME_PROVENANCES = frozenset({"real_survivor", "real_assert_kill"})
+
+
+def _is_real_e1_pool(site_rows: list[dict]) -> bool:
+    provs = {str(s.get("provenance") or "").strip() for s in site_rows if isinstance(s, dict)}
+    return bool(provs) and provs <= _REAL_OUTCOME_PROVENANCES
+
+
+def compute_regime_metrics(oof_rows: list[dict]) -> dict[str, dict]:
+    """raw_e1 (exclude nothing) vs equiv_scrubbed (exclude only EQUIVALENT_OR_BENIGN)."""
+
+    def _agg(exclude_tags: set[str]) -> dict:
+        rows = [
+            r
+            for r in oof_rows
+            if str(r.get("scrub_tag") or "").strip().upper() not in exclude_tags
+        ]
+        grouped: dict[str, list[dict]] = {}
+        for r in rows:
+            grouped.setdefault(str(r.get("row_id") or ""), []).append(r)
+        model_rows: list[dict[str, float]] = []
+        xmt_rows: list[dict[str, float]] = []
+        for items in grouped.values():
+            labels = [int(r["y"]) for r in items]
+            if 0 in labels and 1 in labels:
+                model_rows.append(
+                    ranking_metrics(labels, [float(r.get("logit", 0.0)) for r in items])
+                )
+                xmt_rows.append(
+                    ranking_metrics(
+                        labels, [-float(xmt_priority(r.get("op") or "")) for r in items]
+                    )
+                )
+        return {
+            "n_sites": len(rows),
+            "n_rows": len(grouped),
+            "n_mixed_suts": len(model_rows),
+            "model": aggregate_metrics(model_rows),
+            "xmt": aggregate_metrics(xmt_rows),
+        }
+
+    return {
+        "raw_e1": _agg(set()),
+        "equiv_scrubbed": _agg({"EQUIVALENT_OR_BENIGN"}),
+    }
+
+
 def _by_language_metrics(model_rows: list[dict], xmt_rows: list[dict]) -> dict[str, dict]:
     model_by_lang: dict[str, list[dict[str, float]]] = {}
     xmt_by_lang: dict[str, list[dict[str, float]]] = {}
@@ -520,7 +567,9 @@ def rank_candidate_sites(model, tok, rec: dict, candidates: list[dict], device: 
         model.train(was_training)
 
 
-def _site_excluded(site: dict, exclude_oos: bool = True) -> bool:
+def _site_excluded(site: dict, exclude_oos: bool = True, keep_real_e1: bool = False) -> bool:
+    if keep_real_e1:
+        return False
     tag = str(site.get("scrub_tag") or "").strip().upper()
     if tag == "EQUIVALENT_OR_BENIGN":
         return True
@@ -563,10 +612,11 @@ def assign_repo_folds(repo_languages: dict[str, str], n_folds: int = 5, seed: in
 
 
 def build_dataset(tok, site_rows: list[dict], pool_rows_by_id: dict[str, dict], rope_mode: str,
-                  test_cap: int = TEST_CAP, max_len: int = MAX_LEN, exclude_oos: bool = True):
+                  test_cap: int = TEST_CAP, max_len: int = MAX_LEN, exclude_oos: bool = True,
+                  keep_real_e1: bool = False):
     grouped: dict[str, list[dict]] = {}
     for site in site_rows:
-        if _site_excluded(site, exclude_oos):
+        if _site_excluded(site, exclude_oos, keep_real_e1):
             continue
         verdict = str(site.get("verdict") or "").strip().upper()
         if verdict not in ("SURVIVED", "KILLED"):
@@ -626,7 +676,8 @@ def _encode_batch(model, batch: list[dict], device, max_len: int, pad_multiple: 
     return input_ids, attn, sep, tt
 
 
-def compute_batch_loss(model, batch: list[dict], lang_weights: dict[str, float], args, device):
+def compute_batch_loss(model, batch: list[dict], lang_weights: dict[str, float], args, device,
+                       keep_real_e1: bool = False):
     input_ids, attn, sep, tt = _encode_batch(model, batch, device, args.max_len, _pad_multiple(device))
     with _autocast(device):
         hidden = model.encode_sequences(input_ids, attn, sep, tt)
@@ -639,7 +690,11 @@ def compute_batch_loss(model, batch: list[dict], lang_weights: dict[str, float],
             spans.append((bi, site["tok_start"], site["tok_end"], site["op"]))
             labels.append(int(site["y"]))
             w = float(lang_weights.get(row["language"], 1.0))
-            if str(site.get("scrub_tag") or "").strip().upper() == "OUT_OF_SCOPE_FOCUSED_TEST":
+            bypass_oos_weight = bool(keep_real_e1) or bool(getattr(args, "keep_real_e1", False))
+            if (
+                not bypass_oos_weight
+                and str(site.get("scrub_tag") or "").strip().upper() == "OUT_OF_SCOPE_FOCUSED_TEST"
+            ):
                 w *= float(args.oos_weight)
             weights.append(w)
         row_sizes.append(len(row["sites"]))
@@ -682,10 +737,11 @@ def _sigmoid(z: float) -> float:
     return float(1.0 / (1.0 + math.exp(-max(min(float(z), 50.0), -50.0))))
 
 
-def evaluate_rows(model, rows: list[dict], device, max_len: int, fold: int, exclude_oos: bool = True):
+def evaluate_rows(model, rows: list[dict], device, max_len: int, fold: int, exclude_oos: bool = True,
+                  keep_real_e1: bool = False):
     kept = []
     for row in rows:
-        sites = [s for s in row["sites"] if not _site_excluded(s, exclude_oos)]
+        sites = [s for s in row["sites"] if not _site_excluded(s, exclude_oos, keep_real_e1)]
         if not sites:
             continue
         kept.append(row if len(sites) == len(row["sites"]) else {**row, "sites": sites})
@@ -714,6 +770,7 @@ def evaluate_rows(model, rows: list[dict], device, max_len: int, fold: int, excl
                 "logit": float(z),
                 "prob": _sigmoid(z),
                 "mixed_row": mixed,
+                "scrub_tag": site.get("scrub_tag"),
             })
         if mixed:
             mm = ranking_metrics(labels, logits)
@@ -798,8 +855,12 @@ def train(args) -> int:
 
     tok = load_tokenizer()
     exclude_oos = not bool(args.include_oos)
+    keep_real_e1 = bool(getattr(args, "keep_real_e1", False)) or (
+        (not bool(args.include_oos)) and _is_real_e1_pool(site_rows)
+    )
     dataset = build_dataset(tok, site_rows, by_id, args.rope_mode, test_cap=args.test_cap,
-                            max_len=args.max_len, exclude_oos=exclude_oos)
+                            max_len=args.max_len, exclude_oos=exclude_oos,
+                            keep_real_e1=keep_real_e1)
     assert dataset, "no mapped site rows"
     for row in dataset:
         assert row["repo_id"] in climb_repos, f"leak repo {row['repo_id']}"
@@ -858,7 +919,9 @@ def train(args) -> int:
             n_batches = 0
             for batch_idx in sampler:
                 batch = [train_rows[i] for i in batch_idx]
-                loss, _, _ = compute_batch_loss(model, batch, lang_weights, args, device)
+                loss, _, _ = compute_batch_loss(
+                    model, batch, lang_weights, args, device, keep_real_e1=keep_real_e1
+                )
                 optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -873,6 +936,7 @@ def train(args) -> int:
         model.eval()
         fold_metrics, fold_oof, model_rows, xmt_rows = evaluate_rows(
             model, val_rows, device, max_len=args.max_len, fold=k, exclude_oos=exclude_oos,
+            keep_real_e1=keep_real_e1,
         )
         save_site_model(model, out_dir / f"site_fold{k}.pt")
         metrics["folds"][str(k)] = fold_metrics
@@ -894,6 +958,9 @@ def train(args) -> int:
         "xmt": aggregate_metrics(all_xmt_rows),
         "by_language": _by_language_metrics(all_model_rows, all_xmt_rows),
     }
+    metrics["keep_real_e1"] = bool(keep_real_e1)
+    if keep_real_e1:
+        metrics["regime_metrics"] = compute_regime_metrics(all_oof)
     (out_dir / "site_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     (out_dir / "oof_site_scores.json").write_text(
         json.dumps({"rope_mode": args.rope_mode, "sites": all_oof}, indent=2) + "\n",
@@ -920,6 +987,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--oos-weight", type=float, default=0.5)
     ap.add_argument("--include-oos", action="store_true",
                     help="include OUT_OF_SCOPE_FOCUSED_TEST sites (downweighted by --oos-weight)")
+    ap.add_argument("--keep-real-e1", action="store_true",
+                    help="keep all E=1 sites incl. OUT_OF_SCOPE and report raw_e1/equiv_scrubbed")
     ap.add_argument("--test-cap", type=int, default=TEST_CAP)
     ap.add_argument("--max-len", type=int, default=MAX_LEN)
     ap.add_argument("--seed", type=int, default=0)
