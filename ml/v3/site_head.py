@@ -163,6 +163,23 @@ def aggregate_metrics(per_row: list[dict[str, float]]) -> dict[str, float]:
     return {k: float(np.mean([row[k] for row in per_row])) for k in keys}
 
 
+def _by_language_metrics(model_rows: list[dict], xmt_rows: list[dict]) -> dict[str, dict]:
+    model_by_lang: dict[str, list[dict[str, float]]] = {}
+    xmt_by_lang: dict[str, list[dict[str, float]]] = {}
+    for m, x in zip(model_rows, xmt_rows):
+        lang = str(m.get("language") or "unknown")
+        model_by_lang.setdefault(lang, []).append(m)
+        xmt_by_lang.setdefault(lang, []).append(x)
+    return {
+        lang: {
+            "n_mixed_suts": len(model_by_lang[lang]),
+            "model": aggregate_metrics(model_by_lang[lang]),
+            "xmt": aggregate_metrics(xmt_by_lang[lang]),
+        }
+        for lang in sorted(model_by_lang)
+    }
+
+
 def _snapshot(repo_id: str = CODERANK_REPO) -> str:
     hub = os.environ.get("HF_HUB_CACHE") or os.path.expanduser("~/.cache/huggingface/hub")
     found = glob.glob(f"{hub}/models--{repo_id.replace('/', '--')}/snapshots/*")
@@ -503,8 +520,11 @@ def rank_candidate_sites(model, tok, rec: dict, candidates: list[dict], device: 
         model.train(was_training)
 
 
-def _site_excluded(site: dict) -> bool:
-    return str(site.get("scrub_tag") or "").strip().upper() == "EQUIVALENT_OR_BENIGN"
+def _site_excluded(site: dict, exclude_oos: bool = True) -> bool:
+    tag = str(site.get("scrub_tag") or "").strip().upper()
+    if tag == "EQUIVALENT_OR_BENIGN":
+        return True
+    return bool(exclude_oos) and tag == "OUT_OF_SCOPE_FOCUSED_TEST"
 
 
 def _load_jsonl(path: str | os.PathLike[str]) -> list[dict]:
@@ -543,10 +563,10 @@ def assign_repo_folds(repo_languages: dict[str, str], n_folds: int = 5, seed: in
 
 
 def build_dataset(tok, site_rows: list[dict], pool_rows_by_id: dict[str, dict], rope_mode: str,
-                  test_cap: int = TEST_CAP, max_len: int = MAX_LEN):
+                  test_cap: int = TEST_CAP, max_len: int = MAX_LEN, exclude_oos: bool = True):
     grouped: dict[str, list[dict]] = {}
     for site in site_rows:
-        if _site_excluded(site):
+        if _site_excluded(site, exclude_oos):
             continue
         verdict = str(site.get("verdict") or "").strip().upper()
         if verdict not in ("SURVIVED", "KILLED"):
@@ -662,7 +682,14 @@ def _sigmoid(z: float) -> float:
     return float(1.0 / (1.0 + math.exp(-max(min(float(z), 50.0), -50.0))))
 
 
-def evaluate_rows(model, rows: list[dict], device, max_len: int, fold: int):
+def evaluate_rows(model, rows: list[dict], device, max_len: int, fold: int, exclude_oos: bool = True):
+    kept = []
+    for row in rows:
+        sites = [s for s in row["sites"] if not _site_excluded(s, exclude_oos)]
+        if not sites:
+            continue
+        kept.append(row if len(sites) == len(row["sites"]) else {**row, "sites": sites})
+    rows = kept
     logits_all = score_rows(model, rows, device, max_len=max_len)
     model_per_row = []
     xmt_per_row = []
@@ -689,14 +716,19 @@ def evaluate_rows(model, rows: list[dict], device, max_len: int, fold: int):
                 "mixed_row": mixed,
             })
         if mixed:
-            model_per_row.append(ranking_metrics(labels, logits))
+            mm = ranking_metrics(labels, logits)
+            mm["language"] = row["language"]
+            model_per_row.append(mm)
             xmt_scores = [-float(xmt_priority(s["op"])) for s in row["sites"]]
-            xmt_per_row.append(ranking_metrics(labels, xmt_scores))
+            xm = ranking_metrics(labels, xmt_scores)
+            xm["language"] = row["language"]
+            xmt_per_row.append(xm)
     fold_metrics = {
         "n_val_rows": len(rows),
         "n_mixed_suts": len(model_per_row),
         "model": aggregate_metrics(model_per_row),
         "xmt": aggregate_metrics(xmt_per_row),
+        "by_language": _by_language_metrics(model_per_row, xmt_per_row),
     }
     return fold_metrics, oof, model_per_row, xmt_per_row
 
@@ -765,7 +797,9 @@ def train(args) -> int:
     assert site_repos <= climb_repos, f"site pool repos outside climb_cv: {sorted(site_repos - climb_repos)[:5]}"
 
     tok = load_tokenizer()
-    dataset = build_dataset(tok, site_rows, by_id, args.rope_mode, test_cap=args.test_cap, max_len=args.max_len)
+    exclude_oos = not bool(args.include_oos)
+    dataset = build_dataset(tok, site_rows, by_id, args.rope_mode, test_cap=args.test_cap,
+                            max_len=args.max_len, exclude_oos=exclude_oos)
     assert dataset, "no mapped site rows"
     for row in dataset:
         assert row["repo_id"] in climb_repos, f"leak repo {row['repo_id']}"
@@ -838,7 +872,7 @@ def train(args) -> int:
 
         model.eval()
         fold_metrics, fold_oof, model_rows, xmt_rows = evaluate_rows(
-            model, val_rows, device, max_len=args.max_len, fold=k,
+            model, val_rows, device, max_len=args.max_len, fold=k, exclude_oos=exclude_oos,
         )
         save_site_model(model, out_dir / f"site_fold{k}.pt")
         metrics["folds"][str(k)] = fold_metrics
@@ -858,6 +892,7 @@ def train(args) -> int:
         "n_mixed_suts": len(all_model_rows),
         "model": aggregate_metrics(all_model_rows),
         "xmt": aggregate_metrics(all_xmt_rows),
+        "by_language": _by_language_metrics(all_model_rows, all_xmt_rows),
     }
     (out_dir / "site_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     (out_dir / "oof_site_scores.json").write_text(
@@ -883,6 +918,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--pair-loss-weight", type=float, default=1.0)
     ap.add_argument("--bce-weight", type=float, default=0.5)
     ap.add_argument("--oos-weight", type=float, default=0.5)
+    ap.add_argument("--include-oos", action="store_true",
+                    help="include OUT_OF_SCOPE_FOCUSED_TEST sites (downweighted by --oos-weight)")
     ap.add_argument("--test-cap", type=int, default=TEST_CAP)
     ap.add_argument("--max-len", type=int, default=MAX_LEN)
     ap.add_argument("--seed", type=int, default=0)

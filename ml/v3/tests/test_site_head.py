@@ -2,11 +2,15 @@
 """Unit tests for anchored_768 segment RoPE and the span-level site-survival head."""
 
 import glob
+import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import numpy as np
 import torch
 
 HERE = Path(__file__).resolve().parent
@@ -356,6 +360,166 @@ class TestRankingMetrics(unittest.TestCase):
         folds = sh.assign_repo_folds(repo_langs, n_folds=5, seed=0)
         self.assertEqual(set(folds), set(repo_langs))
         self.assertTrue(set(folds.values()) <= {0, 1, 2, 3, 4})
+
+
+class TestScopeExclusion(unittest.TestCase):
+    def test_site_excluded_rules(self):
+        self.assertTrue(sh._site_excluded({"scrub_tag": "EQUIVALENT_OR_BENIGN"}))
+        self.assertTrue(sh._site_excluded({"scrub_tag": "equivalent_or_benign"}, exclude_oos=False))
+        self.assertTrue(sh._site_excluded({"scrub_tag": "OUT_OF_SCOPE_FOCUSED_TEST"}))
+        self.assertFalse(sh._site_excluded({"scrub_tag": "OUT_OF_SCOPE_FOCUSED_TEST"}, exclude_oos=False))
+        self.assertFalse(sh._site_excluded({"scrub_tag": None}))
+        self.assertFalse(sh._site_excluded({}))
+
+    def test_build_dataset_excludes_oos_by_default(self):
+        tok = find_tokenizer()
+        if tok is None:
+            self.skipTest("CodeRankEmbed tokenizer snapshot unavailable")
+        sut_code = "def add(a, b):\n    if a > b:\n        return a + b\n    return a - b\n"
+        rec = synthetic_rec("def test_add():\n    assert add(1, 2) == 3\n", sut_code)
+        start = sut_code.index("a + b")
+        base_site = {"mut_char_span": [start, start + len("a + b")], "op": "return_replace",
+                     "verdict": "SURVIVED"}
+        site_rows = [
+            {"row_id": "keep", "repo_id": "synthetic/repo", "scrub_tag": None, **base_site},
+            {"row_id": "oos", "repo_id": "synthetic/repo", "scrub_tag": "OUT_OF_SCOPE_FOCUSED_TEST", **base_site},
+            {"row_id": "equiv", "repo_id": "synthetic/repo", "scrub_tag": "EQUIVALENT_OR_BENIGN", **base_site},
+        ]
+        pool = {
+            rid: {"id": rid, "repo_id": "synthetic/repo", "language": "python", "record": rec}
+            for rid in ("keep", "oos", "equiv")
+        }
+        ds_default = sh.build_dataset(tok, site_rows, pool, "anchored_768")
+        self.assertEqual([r["row_id"] for r in ds_default], ["keep"])
+        ds_all = sh.build_dataset(tok, site_rows, pool, "anchored_768", exclude_oos=False)
+        self.assertEqual(sorted(r["row_id"] for r in ds_all), ["keep", "oos"])
+
+
+class TestEvaluateRowsScopeAndLanguage(unittest.TestCase):
+    def _toy_model(self):
+        torch.manual_seed(6)
+        return sh.SiteSurvivalModel(NomicBertModel(tiny_config()), rope_mode="anchored_768").eval()
+
+    @staticmethod
+    def _row(row_id, language, sites, length=8, sep=2):
+        return {
+            "row_id": row_id,
+            "repo_id": "repo/" + row_id,
+            "language": language,
+            "input_ids": np.ones(length, dtype=np.int64),
+            "token_type_ids": np.zeros(length, dtype=np.int64),
+            "sep_idx": sep,
+            "length": length,
+            "sites": sites,
+        }
+
+    @staticmethod
+    def _site(start, y, tag=None):
+        return {"tok_start": start, "tok_end": start + 2, "op": "return_replace", "y": int(y),
+                "scrub_tag": tag}
+
+    def test_filters_oos_preserves_four_values_and_groups_language(self):
+        model = self._toy_model()
+        rows = [
+            self._row("r1", "python", [self._site(2, 1), self._site(4, 0)]),
+            self._row("r2", "python", [self._site(2, 1, "OUT_OF_SCOPE_FOCUSED_TEST"), self._site(4, 0)]),
+            self._row("r3", "csharp", [self._site(2, 0, "EQUIVALENT_OR_BENIGN"),
+                                       self._site(4, 1), self._site(6, 0)]),
+        ]
+        out = sh.evaluate_rows(model, rows, "cpu", max_len=8, fold=0, exclude_oos=True)
+        self.assertEqual(len(out), 4)
+        fold_metrics, oof, model_rows, xmt_rows = out
+        self.assertEqual(fold_metrics["n_mixed_suts"], 2)
+        self.assertEqual(set(fold_metrics["by_language"]), {"python", "csharp"})
+        self.assertEqual(fold_metrics["by_language"]["python"]["n_mixed_suts"], 1)
+        self.assertEqual(fold_metrics["by_language"]["csharp"]["n_mixed_suts"], 1)
+        for entry in fold_metrics["by_language"].values():
+            self.assertEqual(set(entry["model"]), {"hit@1", "hit@3", "mrr", "probes_to_first_survivor"})
+        r3_oof = [o for o in oof if o["row_id"] == "r3"]
+        self.assertEqual(len(r3_oof), 2)
+        self.assertEqual(len(model_rows), len(xmt_rows))
+
+        out_all = sh.evaluate_rows(model, rows, "cpu", max_len=8, fold=0, exclude_oos=False)
+        fold_all, oof_all, _, _ = out_all
+        self.assertEqual(fold_all["n_mixed_suts"], 3)
+        self.assertEqual(fold_all["by_language"]["python"]["n_mixed_suts"], 2)
+        self.assertEqual(len([o for o in oof_all if o["row_id"] == "r3"]), 2)
+
+    def test_by_language_metrics_helper(self):
+        model_rows = [{"hit@1": 1.0, "hit@3": 1.0, "mrr": 1.0, "probes_to_first_survivor": 1.0,
+                       "language": "python"}]
+        xmt_rows = [{"hit@1": 0.0, "hit@3": 0.0, "mrr": 0.5, "probes_to_first_survivor": 2.0,
+                     "language": "python"}]
+        grouped = sh._by_language_metrics(model_rows, xmt_rows)
+        self.assertEqual(grouped["python"]["n_mixed_suts"], 1)
+        self.assertEqual(grouped["python"]["model"]["mrr"], 1.0)
+        self.assertEqual(grouped["python"]["xmt"]["mrr"], 0.5)
+
+
+class TestTrainScopeAndLanguageMetrics(unittest.TestCase):
+    def _run_train(self, out_dir, extra_args):
+        repos = [f"repo{i}" for i in range(5)]
+        langs = ["python", "csharp", "typescript", "rust", "python"]
+        pool_rows = [{"id": f"r{i}", "repo_id": repos[i]} for i in range(5)]
+        dataset = []
+        for i, repo in enumerate(repos):
+            dataset.append({
+                "row_id": f"r{i}",
+                "repo_id": repo,
+                "language": langs[i],
+                "input_ids": np.ones(8, dtype=np.int64),
+                "token_type_ids": np.zeros(8, dtype=np.int64),
+                "sep_idx": 2,
+                "length": 8,
+                "sites": [
+                    {"tok_start": 2, "tok_end": 4, "op": "return_replace", "y": 1, "scrub_tag": None},
+                    {"tok_start": 4, "tok_end": 6, "op": "flip", "y": 0, "scrub_tag": None},
+                ],
+            })
+        site_pool_path = Path(out_dir) / "sites.jsonl"
+        site_pool_path.write_text(json.dumps({"repo_id": "repo0", "row_id": "r0"}) + "\n",
+                                  encoding="utf-8")
+        dataset_calls = []
+
+        def fake_build_dataset(tok, site_rows, pool_by_id, rope_mode, **kwargs):
+            dataset_calls.append(kwargs)
+            return dataset
+
+        argv = ["--site-pool", str(site_pool_path), "--pool", "unused", "--out", str(out_dir),
+                "--epochs", "0", "--device", "cpu"] + list(extra_args)
+        args = sh.build_arg_parser().parse_args(argv)
+        torch.manual_seed(7)
+        backbone_cfg = tiny_config()
+        with mock.patch.object(sh.hillclimb, "block_holdout"), \
+                mock.patch.object(sh.hillclimb, "load_pool", return_value=pool_rows), \
+                mock.patch.object(sh.hillclimb, "partition",
+                                  return_value=(np.ones(len(pool_rows), dtype=bool),
+                                                np.zeros(len(pool_rows), dtype=bool))), \
+                mock.patch.object(sh, "load_tokenizer", return_value=object()), \
+                mock.patch.object(sh, "build_dataset", side_effect=fake_build_dataset), \
+                mock.patch.object(sh, "load_backbone",
+                                  side_effect=lambda *a, **k: NomicBertModel(backbone_cfg)), \
+                mock.patch.object(sh, "assign_repo_folds",
+                                  return_value={r: i for i, r in enumerate(repos)}), \
+                mock.patch.object(sh, "save_site_model"):
+            rc = sh.train(args)
+        self.assertEqual(rc, 0)
+        return dataset_calls, json.loads((Path(out_dir) / "site_metrics.json").read_text(encoding="utf-8"))
+
+    def test_train_excludes_oos_by_default_and_logs_by_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls, metrics = self._run_train(tmp, [])
+            self.assertTrue(calls[0]["exclude_oos"])
+            self.assertIn("by_language", metrics["overall"])
+            self.assertIn("python", metrics["overall"]["by_language"])
+            self.assertIn("csharp", metrics["overall"]["by_language"])
+            for fold_metrics in metrics["folds"].values():
+                self.assertIn("by_language", fold_metrics)
+
+    def test_train_include_oos_flag_disables_exclusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls, _ = self._run_train(tmp, ["--include-oos"])
+            self.assertFalse(calls[0]["exclude_oos"])
 
 
 if __name__ == "__main__":
