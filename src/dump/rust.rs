@@ -474,6 +474,7 @@ struct RustTestRaw {
     span: [usize; 2],
     normalized: String,
     inlined_helpers: Vec<String>,
+    helper_line_spans: Vec<[usize; 2]>,
     fn_text: String,
     body_node_calls: Vec<String>,
     scoped_calls: Vec<String>,
@@ -976,6 +977,7 @@ fn collect_rust_tests_in_container(
 
                 // Collect transitive helper functions in same module/file
                 let mut inlined_helpers = Vec::new();
+                let mut helper_line_spans: Vec<[usize; 2]> = Vec::new();
                 let mut seen: HashSet<String> = HashSet::new();
                 let mut queue: VecDeque<String> = free_calls.iter().cloned().collect();
                 while let Some(cname) = queue.pop_front() {
@@ -986,6 +988,7 @@ fn collect_rust_tests_in_container(
                         let hraw = strip_rust_comments(src, hnode.start_byte(), hnode.end_byte(), comments);
                         if helper_is_candidate(&cname, &hraw) {
                             inlined_helpers.push(replace_ident(&hraw, &fn_name, "test_fn"));
+                            helper_line_spans.push([hnode.start_position().row + 1, hnode.end_position().row + 1]);
                             for sub in hcalls {
                                 queue.push_back(sub.clone());
                             }
@@ -1000,6 +1003,7 @@ fn collect_rust_tests_in_container(
                     span: fn_span_with_attrs(child),
                     normalized,
                     inlined_helpers,
+                    helper_line_spans,
                     fn_text: fn_name,
                     body_node_calls: free_calls,
                     scoped_calls,
@@ -1266,6 +1270,8 @@ pub(super) fn collect_records(
             span: raw.span,
             test_code_normalized: raw.normalized.clone(),
             inlined_helpers: raw.inlined_helpers.clone(),
+            helper_line_spans: raw.helper_line_spans.clone(),
+            diff_reason: None,
             resolved_sut,
             resolved_sut_callees,
             module_ids,

@@ -101,6 +101,8 @@ mod tests {
             span: [1, 2],
             test_code_normalized: "assert_eq!(x, 1)".into(),
             inlined_helpers: vec![],
+            helper_line_spans: vec![],
+            diff_reason: None,
             resolved_sut: sym
                 .map(|s| vec![SutEntry {
                     path: path.unwrap_or("src/lib.rs").into(),

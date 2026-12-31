@@ -473,6 +473,7 @@ struct CsHelperInfo {
     calls: Vec<String>,
     candidate: bool,
     call_sites: Vec<CsCall>,
+    span: [usize; 2],
 }
 
 struct CsTestRaw {
@@ -484,6 +485,7 @@ struct CsTestRaw {
     span: [usize; 2],
     normalized: String,
     inlined_helpers: Vec<String>,
+    helper_line_spans: Vec<[usize; 2]>,
     local_env: HashMap<String, CsTypeHint>,
     calls: Vec<CsCall>,
     assertions: usize,
@@ -736,7 +738,8 @@ fn finish_cs_type_body(
         let candidate = lname.contains("assert") || lname.contains("verify") || lname.contains("check")
             || lname.contains("expect") || lname.contains("validate") || has_assert_call;
         let call_sites = extract_cs_calls(*m, src);
-        helpers.insert(mname.clone(), CsHelperInfo { code, calls, candidate, call_sites });
+        let hspan = [m.start_position().row + 1, m.end_position().row + 1];
+        helpers.insert(mname.clone(), CsHelperInfo { code, calls, candidate, call_sites, span: hspan });
     }
 
     // Infer return types of test-class factory helpers like `private FooService CreateSut() => new FooService(...)`
@@ -802,6 +805,7 @@ fn finish_cs_type_body(
         let calls = extract_cs_calls(m, src);
         // helpers transitive
         let mut inlined: Vec<String> = Vec::new();
+        let mut helper_line_spans: Vec<[usize; 2]> = Vec::new();
         let mut queued: VecDeque<String> = VecDeque::new();
         let mut queued_set: HashSet<String> = HashSet::new();
         for c in &calls {
@@ -818,6 +822,7 @@ fn finish_cs_type_body(
             if let Some(h) = helpers.get(&hname) {
                 let hcode = h.code.replace(&mname, "test_fn");
                 inlined.push(hcode);
+                helper_line_spans.push(h.span);
                 for cname in &h.calls {
                     if let Some(h2) = helpers.get(cname) {
                         if h2.candidate && queued_set.insert(cname.clone()) { queued.push_back(cname.clone()); }
@@ -842,6 +847,7 @@ fn finish_cs_type_body(
             span: [start_line, end_line.max(start_line)],
             normalized: norm,
             inlined_helpers: inlined,
+            helper_line_spans,
             local_env,
             calls: all_calls,
             assertions,
@@ -1052,6 +1058,8 @@ pub(super) fn collect_records(
             span: raw.span,
             test_code_normalized: raw.normalized.clone(),
             inlined_helpers: raw.inlined_helpers.clone(),
+            helper_line_spans: raw.helper_line_spans.clone(),
+            diff_reason: None,
             resolved_sut,
             resolved_sut_callees,
             module_ids,

@@ -300,14 +300,14 @@ def _verify_rust(rec: dict[str, Any], work: Path, timeout_sec: int, max_mutants:
         sut_spans[sut_file] = [(int(span[0]), int(span[1]))]
     if isinstance(listed, list) and all(isinstance(m, dict) for m in listed):
         listed = order_mutants_xmt(listed, lang="rust")
-    outcomes = rs.run_schemata_for_test(
+    ok_sch, outcomes, filt_cnt, _note = rs.run_schemata_for_test(
         work, sut_file, test_sel, cov, listed,
         build_jobs=2, per_mutant_timeout=timeout_sec, sandbox_docker=False,
         max_arms=max_mutants, sut_spans=sut_spans or None,
     )
-    if outcomes is None:
+    if not ok_sch or outcomes is None:
         return "schemata_failed"
-    label, reason, stats = rm.parse_schemata_outcomes(outcomes, 0, rec=rec)
+    label, reason, stats = rm.parse_schemata_outcomes(outcomes, filt_cnt, rec=rec)
     return {"label": label, "reason": reason, "stats": stats}
 
 
@@ -457,11 +457,15 @@ def _load_scores(path: Path | None) -> dict[tuple[str, str], tuple[float, str]]:
 def _rank_key(rec: dict[str, Any], scores: dict[tuple[str, str], tuple[float, str]]) -> tuple[int, float]:
     fp = str(rec.get("file_path") or "")
     tid = str(rec.get("test_id") or "")
+
+    def tier_rank(t: Any) -> int:
+        return {"block": 3, "audit": 2, "ok": 1}.get(str(t or ""), 0)
+
     if rec.get("defect_probability") is not None:
-        return (2 if rec.get("tier") == "audit" else 1, float(rec["defect_probability"]))
+        return (tier_rank(rec.get("tier")), float(rec["defect_probability"]))
     sc = scores.get((fp, tid)) or scores.get((fp, str(rec.get("test_selector") or "")))
     if sc is not None:
-        return (2 if sc[1] == "audit" else 1, sc[0])
+        return (tier_rank(sc[1]), sc[0])
     return (0, float(taint_suspicion_score(rec)))
 
 
@@ -506,13 +510,27 @@ def main() -> int:
         if selected:
             tmp_root = _copy_isolated(root)
             work = tmp_root / "repo"
+            grouped: dict[tuple[str, str], Any] = {}
+            cs_items = [r for r in selected if str(r.get("language") or "").lower() in ("csharp", "c#")]
+            rust_items = [r for r in selected if str(r.get("language") or "").lower() == "rust"]
+            try:
+                import schemata_batch as sb
+                if len(cs_items) >= 2:
+                    grouped.update(sb.group_verify_csharp(cs_items, work, args.timeout, args.max_mutants, fail_fast=args.fail_fast))
+                if len(rust_items) >= 2:
+                    grouped.update(sb.group_verify_rust(rust_items, work, args.timeout, args.max_mutants, fail_fast=args.fail_fast))
+            except Exception as exc:
+                _log(f"grouped verify failed, falling back: {exc}")
             for r in selected:
                 lang = str(r.get("language") or "").lower()
                 fp = str(r.get("file_path") or "")
                 tid = str(r.get("test_id") or "")
                 ts_start = time.monotonic()
                 try:
-                    if lang == "python":
+                    res = grouped.get((fp, tid))
+                    if res is not None:
+                        pass
+                    elif lang == "python":
                         res = _verify_python(r, root, work, args.timeout, args.max_mutants, fail_fast=args.fail_fast)
                     elif lang == "rust":
                         res = _verify_rust(r, work, args.timeout, args.max_mutants)

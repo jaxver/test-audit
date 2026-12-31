@@ -480,12 +480,13 @@ impl<'a> PyHelperCollector<'a> {
         test_node: &Rc<PyNode>,
         owner: Option<&Rc<PyNode>>,
         bindings: &HashMap<String, String>,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Vec<[usize; 2]>) {
         let local_defs = collect_py_defs(test_file, owner);
         let conftests = self.conftests(&test_file.path);
         let conftest_defs: Vec<PyDefs> = conftests.iter().map(|c| collect_py_defs(c, None)).collect();
         let mut seen: HashSet<(String, usize)> = HashSet::new();
         let mut out: Vec<String> = Vec::new();
+        let mut spans: Vec<[usize; 2]> = Vec::new();
         let mut queue: VecDeque<(Rc<PySourceFile>, Rc<PyNode>)> = VecDeque::new();
         let mut queued: HashSet<(String, usize)> = HashSet::new();
         let test_orig_name = py_fn_name(test_node).unwrap_or("").to_string();
@@ -559,6 +560,9 @@ impl<'a> PyHelperCollector<'a> {
             let key = (f.path.clone(), n.start_byte);
             if !seen.insert(key) { continue; }
             let norm = normalize_python_code(&f, n.full_start_byte_py(), n.end_byte, &test_orig_name);
+            if f.path == test_file.path {
+                spans.push([n.line, n.end_line.max(n.line)]);
+            }
             out.push(norm);
             // transitive calls and fixture params in helper
             let defs = collect_py_defs(&f, None);
@@ -598,7 +602,7 @@ impl<'a> PyHelperCollector<'a> {
                 }
             }
         }
-        out
+        (out, spans)
     }
 }
 
@@ -1021,7 +1025,7 @@ pub(super) fn collect_records(
             let full_start_byte = match &fn_node.kind { PyKind::FunctionDef { full_start_byte, .. } => *full_start_byte, _ => fn_node.start_byte };
             let normalized = normalize_python_code(&sf, full_start_byte, fn_node.end_byte, &orig_name);
             // helper nodes collected for inlined helpers + signals
-            let helper_sources = helper_collector.collect_for_test(&sf, &fn_node, owner.as_ref(), &bindings);
+            let (helper_sources, helper_line_spans) = helper_collector.collect_for_test(&sf, &fn_node, owner.as_ref(), &bindings);
             // For call resolution include same-file helper/fixture nodes referenced; approximate: gather local helper params & callable local defs that were included by scanning test + local defs
             let mut helper_nodes: Vec<(Rc<PySourceFile>, Rc<PyNode>)> = Vec::new();
             {
@@ -1127,6 +1131,8 @@ pub(super) fn collect_records(
                 span: [span_start, span_end],
                 test_code_normalized: normalized,
                 inlined_helpers: helper_sources,
+                helper_line_spans,
+                diff_reason: None,
                 resolved_sut,
                 resolved_sut_callees,
                 module_ids,

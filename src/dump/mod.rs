@@ -29,6 +29,10 @@ pub struct DumpRecord {
     pub test_code_normalized: String,
     #[serde(default)]
     pub inlined_helpers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helper_line_spans: Vec<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_reason: Option<String>,
     #[serde(default)]
     pub resolved_sut: Vec<SutEntry>,
     #[serde(default)]
@@ -995,6 +999,8 @@ mod tests {
             sut_file_path: Some("App.Tests/MockClock.cs".into()),
             sut_line_span: Some([1, 1]),
             static_signals: StaticSignals { assertions: 0, mock_setups: 1, mock_verifies: 0, cannot_fail: false, rules: vec![] },
+            helper_line_spans: vec![],
+            diff_reason: None,
             taint_signals: TaintSignals::default(),
         };
         reextract_record(&mut cs_rec);
@@ -1022,6 +1028,8 @@ mod tests {
             sut_file_path: Some("src/lib.rs".into()),
             sut_line_span: Some([1, 1]),
             static_signals: StaticSignals { assertions: 9, mock_setups: 0, mock_verifies: 0, cannot_fail: false, rules: vec![] },
+            helper_line_spans: vec![],
+            diff_reason: None,
             taint_signals: TaintSignals::default(),
         };
         reextract_record(&mut rs_rec);

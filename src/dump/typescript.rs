@@ -705,7 +705,7 @@ impl TsProdIndex {
     }
 }
 
-fn collect_file_top_mocks(root: Node, src: &str, comments: &[(usize, usize)]) -> Vec<String> {
+fn collect_file_top_mocks(root: Node, src: &str, comments: &[(usize, usize)]) -> Vec<(String, [usize; 2])> {
     let mut out = Vec::new();
     for child in named_noncomment(root) {
         if !matches!(
@@ -726,7 +726,8 @@ fn collect_file_top_mocks(root: Node, src: &str, comments: &[(usize, usize)]) ->
         }
         let code = strip_ts_comments(src, child.start_byte(), child.end_byte(), comments);
         if FILE_TOP_MOCK_MARKERS.iter().any(|m| code.contains(m)) {
-            out.push(code);
+            let span = [child.start_position().row + 1, child.end_position().row + 1];
+            out.push((code, span));
         }
     }
     out
@@ -1120,7 +1121,7 @@ fn walk_ts_tests(
     repo_id: &str,
     comments: &[(usize, usize)],
     suite_stack: &[String],
-    file_top_mocks: &[String],
+    file_top_mocks: &[(String, [usize; 2])],
     local_helpers: &HashMap<String, (Node, Vec<String>)>,
     bindings: &HashMap<String, (String, Option<String>)>,
     idx: &TsProdIndex,
@@ -1143,7 +1144,8 @@ fn walk_ts_tests(
                                 if child.kind() == "expression_statement" {
                                     let txt = strip_ts_comments(src, child.start_byte(), child.end_byte(), comments);
                                     if txt.contains("beforeEach(") || txt.contains("beforeAll(") {
-                                        next_mocks.push(txt);
+                                        let span = [child.start_position().row + 1, child.end_position().row + 1];
+                                        next_mocks.push((txt, span));
                                     }
                                 }
                             }
@@ -1175,7 +1177,8 @@ fn walk_ts_tests(
                         let call_info = extract_ts_call_info(node, src);
 
                         // Inlined helpers: file-top mocks/setup + transitively called local helpers
-                        let mut inlined_helpers = file_top_mocks.to_vec();
+                        let mut inlined_helpers: Vec<String> = file_top_mocks.iter().map(|(s, _)| s.clone()).collect();
+                        let mut helper_line_spans: Vec<[usize; 2]> = file_top_mocks.iter().map(|(_, sp)| *sp).collect();
                         let mut local_helper_codes = Vec::new();
                         let mut seen: HashSet<String> = HashSet::new();
                         let mut queue: VecDeque<String> = call_info.free_calls.iter().cloned().collect();
@@ -1185,11 +1188,13 @@ fn walk_ts_tests(
                             }
                             if let Some((hnode, hcalls)) = local_helpers.get(&cname) {
                                 let mut hcode = strip_ts_comments(src, hnode.start_byte(), hnode.end_byte(), comments);
+                                let hspan = [hnode.start_position().row + 1, hnode.end_position().row + 1];
                                 if raw_title.len() > 8 {
                                     hcode = hcode.replace(&raw_title, "test_fn");
                                 }
                                 if is_ts_helper_candidate(&cname, &hcode) {
                                     local_helper_codes.push(hcode.clone());
+                                    helper_line_spans.push(hspan);
                                     inlined_helpers.push(hcode);
                                     for sub in hcalls {
                                         queue.push_back(sub.clone());
@@ -1278,7 +1283,8 @@ fn walk_ts_tests(
                         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, path);
                         let (sut_file_path, sut_line_span) =
                             sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
-                        let static_signals = count_ts_signals(node, file_top_mocks, &local_helper_codes, src);
+                        let mock_codes: Vec<String> = file_top_mocks.iter().map(|(s, _)| s.clone()).collect();
+                        let static_signals = count_ts_signals(node, &mock_codes, &local_helper_codes, src);
                         let taint_signals = compute_taint_signals(
                             "typescript",
                             &normalized,
@@ -1299,6 +1305,8 @@ fn walk_ts_tests(
                             span: line_span(node),
                             test_code_normalized: normalized,
                             inlined_helpers,
+                            helper_line_spans,
+                            diff_reason: None,
                             resolved_sut,
                             resolved_sut_callees,
                             module_ids,

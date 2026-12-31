@@ -67,6 +67,14 @@ pub struct VerifyItem {
     pub early_exit: bool,
     #[serde(default)]
     pub elapsed_s: f64,
+    #[serde(default)]
+    pub ml_tier_in: Option<String>,
+    #[serde(default)]
+    pub final_tier: Option<String>,
+    #[serde(default)]
+    pub transition: Option<String>,
+    #[serde(default)]
+    pub cached: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -234,6 +242,10 @@ mod tests {
                     mutants_run: None,
                     early_exit: false,
                     elapsed_s: 0.5,
+                    ml_tier_in: None,
+                    final_tier: None,
+                    transition: None,
+                    cached: false,
                 },
                 VerifyItem {
                     file_path: "a.py".into(),
@@ -248,6 +260,10 @@ mod tests {
                     mutants_run: Some(1),
                     early_exit: true,
                     elapsed_s: 0.4,
+                    ml_tier_in: None,
+                    final_tier: None,
+                    transition: None,
+                    cached: false,
                 },
             ],
             skipped: vec![VerifySkipped { file_path: "b.ts".into(), test_id: "t3".into(), reason: "missing_tool:stryker".into() }],
