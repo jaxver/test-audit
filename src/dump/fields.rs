@@ -354,7 +354,16 @@ fn cs_lvalue_field(node: Node, src: &str) -> Option<(String, String)> {
 }
 
 fn mutated_fields_for_var(lang: Lang, at_node: Node, var: &str, src: &str) -> BTreeSet<String> {
+    use std::cell::RefCell;
+    thread_local! {
+        static ACTIVE_VARS: RefCell<HashSet<(usize, String)>> = RefCell::new(HashSet::new());
+    }
     let scope = enclosing_scope(lang, at_node);
+    let key = (scope.id(), var.to_string());
+    let inserted = ACTIVE_VARS.with(|set| set.borrow_mut().insert(key.clone()));
+    if !inserted {
+        return BTreeSet::new();
+    }
     let mut out = BTreeSet::new();
     let empty_classes: HashSet<String> = HashSet::new();
     walk_scope(lang, scope, true, &mut |n| match lang {
@@ -474,6 +483,9 @@ fn mutated_fields_for_var(lang: Lang, at_node: Node, var: &str, src: &str) -> BT
                 }
             }
         }
+    });
+    ACTIVE_VARS.with(|set| {
+        set.borrow_mut().remove(&key);
     });
     out
 }
