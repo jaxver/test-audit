@@ -647,6 +647,7 @@ def run_repo(
 
         s_cnt = a_cnt = c_cnt = inv_cnt = vb_valid = ret_valid = ret_survived = del_assert_kills = 0
         surviving_diffs: list[dict[str, Any]] = []
+        all_mutant_outcomes: list[dict[str, Any]] = []
         covered_lines: set[int] = set()
         test_file = str(rec.get("file_path") or "")
         test_span = rec.get("span")
@@ -720,6 +721,16 @@ def run_repo(
                                 if outcome == "invalid":
                                     inv_cnt += 1
                                     continue
+                                verdict = {"S": "SURVIVED", "A": "ASSERT_KILL", "C": "CRASH_KILL"}.get(outcome)
+                                if verdict:
+                                    all_mutant_outcomes.append({
+                                        "file": str(rec.get("sut_file_path") or ""),
+                                        "line": m.get("line"),
+                                        "op": str(m.get("op") or ""),
+                                        "before": str(m.get("before") or "")[:500],
+                                        "after": str(m.get("after") or "")[:500],
+                                        "verdict": verdict,
+                                    })
                                 if m["is_vb"]:
                                     vb_valid += 1
                                     if m["is_ret"]:
@@ -764,6 +775,7 @@ def run_repo(
             test_selector=rec["test_selector"],
         )
         stats["covered_mutant_lines"] = len(covered_lines)
+        stats["all_mutant_outcomes"] = all_mutant_outcomes
         if label is not None:
             row = {
                 "repo_id": repo_id,
