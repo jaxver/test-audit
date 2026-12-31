@@ -344,5 +344,165 @@ class TestBuildSitePoolEndToEnd(unittest.TestCase):
             self.assertEqual(esp.load_exclude_repos(p), {"repo_a", "repo_b"})
 
 
+class TestMixedAndTwinRecovery(unittest.TestCase):
+    def _parent_row(self, row_id="p1", repo_id="repo_a", code=None, **counts):
+        code = code or "def f(x, y):\n    if x > y:\n        return y\n    return x\n"
+        sac = {"S": 0, "A": 0, "C": 0}
+        sac.update(counts)
+        return {
+            "id": row_id, "label": "DEFECT", "language": "python", "repo_id": repo_id,
+            "sac_counts": sac, "stats": {**sac},
+            "record": {
+                "repo_id": repo_id, "language": "python", "test_id": "test_parent",
+                "sut_line_span": [10, 14],
+                "resolved_sut": [{"path": "pkg/m.py", "symbol": "f", "line_span": [10, 14], "code": code}],
+            },
+        }
+
+    def test_strict_mixed_kill_excludes_survivor_line(self):
+        code = "def f(x, y):\n    if x > y:\n        return y\n    return x\n"
+        row = self._parent_row("r_mix", "repo_mix", code=code, S=1, A=2, C=0, vb_valid=3)
+        row["stats"]["surviving_diffs"] = [
+            {"file": "pkg/m.py", "line": 11, "op": "comparison", "before": "x > y", "after": "x <= y"},
+        ]
+        row["record"]["resolved_sut"][0]["line_span"] = [10, 14]
+        row["record"]["sut_line_span"] = [10, 14]
+        sites, audit = esp.build_site_pool([row])
+        mixed = [s for s in sites if s["provenance"] == "inferred_mixed_kill"]
+        self.assertEqual(len(mixed), 2)
+        self.assertTrue(all(s["verdict"] == "KILLED" for s in mixed))
+        self.assertTrue(all(s["scrub_tag"] == "NA_KILLED" for s in mixed))
+        self.assertTrue(all(s["mut_rel_line"] != 1 for s in mixed))
+        self.assertTrue(all(s["mut_line"] != 11 for s in mixed))
+        self.assertTrue(all(s["row_id"] == "r_mix" for s in mixed))
+        self.assertTrue(any(s["op"] == "return_replace" for s in mixed))
+        self.assertEqual(audit["dual_label_sut_counts"]["overall"], 1)
+        self.assertEqual(audit["dual_label_sut_counts"]["by_language"]["python"], 1)
+
+    def test_mixed_ret_recovery(self):
+        code = "def f(x, y):\n    if x > y:\n        return y\n    return x\n"
+        row = self._parent_row("r_ret", "repo_ret", code=code, S=1, A=1, C=0, vb_valid=2,
+                               ret_valid=2, ret_survived=1)
+        row["stats"]["ret_valid"] = 2
+        row["stats"]["ret_survived"] = 1
+        row["stats"]["surviving_diffs"] = [
+            {"file": "pkg/m.py", "line": 12, "op": "return_replace", "before": "y", "after": "None"},
+        ]
+        sites, _ = esp.build_site_pool([row])
+        self.assertEqual([s for s in sites if s["provenance"] == "inferred_mixed_kill"], [])
+        ret_sites = [s for s in sites if s["provenance"] == "inferred_mixed_kill_ret"]
+        self.assertEqual(len(ret_sites), 1)
+        self.assertEqual(ret_sites[0]["verdict"], "KILLED")
+        self.assertEqual(ret_sites[0]["mut_rel_line"], 3)
+        self.assertEqual(ret_sites[0]["op"], "return_replace")
+        self.assertEqual(ret_sites[0]["scrub_tag"], "NA_KILLED")
+
+    def test_contrastive_twins_emit_paired_flips_and_reject_leaks(self):
+        parent = self._parent_row("p1", "repo_a")
+        twin = {
+            "id": "p1::weak_twin", "parent_id": "p1", "parent_test_id": "test_parent",
+            "repo_id": "repo_a", "language": "python", "y": 1, "label": "DEFECT",
+            "record": {
+                "repo_id": "repo_a", "language": "python", "test_selector": "test_weak",
+                "sut_line_span": [10, 14],
+                "resolved_sut": [{"path": "pkg/m.py", "symbol": "f", "line_span": [10, 14],
+                                  "code": parent["record"]["resolved_sut"][0]["code"]}],
+            },
+        }
+        sites, audit = esp.build_site_pool([parent], contrastive_twins=[twin])
+        flips = [s for s in sites if s["provenance"] == "contrastive_twin_flip"]
+        self.assertEqual(len(flips), 2)
+        by_verdict = {s["verdict"]: s for s in flips}
+        self.assertEqual(set(by_verdict), {"KILLED", "SURVIVED"})
+        self.assertEqual(by_verdict["KILLED"]["test_id"], "test_parent")
+        self.assertEqual(by_verdict["SURVIVED"]["test_id"], "test_weak")
+        self.assertEqual(by_verdict["KILLED"]["mut_char_span"], by_verdict["SURVIVED"]["mut_char_span"])
+        self.assertEqual(by_verdict["KILLED"]["mut_rel_line"], by_verdict["SURVIVED"]["mut_rel_line"])
+        self.assertEqual(by_verdict["SURVIVED"]["scrub_tag"], "TRUE_UNCHECKED_DEFECT")
+        dual = audit["dual_label_sut_counts"]
+        self.assertEqual(dual["overall"], 1)
+        self.assertEqual(dual["by_language"], {"python": 1})
+        self.assertEqual(dual["counts_by_provenance_and_language"]["contrastive_twin_flip"]["python"], 2)
+
+        with self.assertRaises(AssertionError):
+            esp.build_site_pool([parent], canary_rows=[{"id": "p1", "repo_id": "repo_b"}], contrastive_twins=[twin])
+        with self.assertRaises(AssertionError):
+            esp.build_site_pool([parent], exclude_repos={"repo_a"}, contrastive_twins=[twin])
+
+        orphan = {**twin, "parent_id": "missing_parent"}
+        sites2, _ = esp.build_site_pool([parent], contrastive_twins=[orphan])
+        self.assertEqual([s for s in sites2 if s["provenance"] == "contrastive_twin_flip"], [])
+
+    def test_audit_scrub_tag_counts_and_dual_label_counts_present(self):
+        code = "def f(x):\n    if x > 0:\n        return x + 1\n    return 0\n"
+        row = self._parent_row("r_audit", "repo_audit", code=code, S=1, A=0, C=1)
+        row["stats"]["surviving_diffs"] = [
+            {"file": "pkg/m.py", "line": 12, "op": "arithmetic", "before": "x + 1", "after": "x - 1"},
+        ]
+        sites, audit = esp.build_site_pool([row])
+        self.assertIn("scrub_tag_counts", audit)
+        self.assertEqual(set(audit["scrub_tag_counts"]["overall"].keys()), set(esp.SCRUB_TAGS))
+        self.assertIn("python", audit["scrub_tag_counts"]["by_language"])
+        self.assertIn("dual_label_sut_counts", audit)
+        self.assertIn("overall", audit["dual_label_sut_counts"])
+        self.assertIn("by_language", audit["dual_label_sut_counts"])
+        self.assertIn("counts_by_provenance_and_language", audit["dual_label_sut_counts"])
+        self.assertIn("logged_survivor", audit["counts_by_provenance_and_language"])
+        for bucket in audit["overall"]["buckets"].values():
+            for sample in bucket["samples"]:
+                self.assertIn("equivalence_bucket", sample)
+        self.assertEqual(len(sites), 1)
+        self.assertIn(sites[0]["scrub_tag"], esp.SCRUB_TAGS)
+
+
+class TestScrubTagClassification(unittest.TestCase):
+    def test_equivalent_or_benign_including_empty_before(self):
+        self.assertEqual(esp.classify_scrub_tag(
+            {"verdict": "SURVIVED", "language": "rust", "before": "Vec::new()",
+             "after": "Vec::with_capacity(n)"}), "EQUIVALENT_OR_BENIGN")
+        rs_code = ("pub fn check(items: &[u8]) -> bool {\n"
+                   "    if items.len() > 0 {\n"
+                   "        return true;\n"
+                   "    }\n"
+                   "    false\n"
+                   "}\n")
+        rs_site = {"verdict": "SURVIVED", "language": "rust", "sut_s_count": 1,
+                   "op": "FnValue", "before": "", "after": "true",
+                   "mut_rel_line": 2, "mut_line": 9, "sut_span": [7, 12]}
+        self.assertEqual(esp.classify_scrub_tag(rs_site, rs_code), "EQUIVALENT_OR_BENIGN")
+
+        ts_code = ("export function ok(x: number): number {\n"
+                   "  if (x > 0) {\n"
+                   "    return x;\n"
+                   "  }\n"
+                   "  return 0;\n"
+                   "}\n")
+        ts_site = {"verdict": "SURVIVED", "language": "typescript", "sut_s_count": 1,
+                   "op": "StringLiteral", "before": "", "after": "x", "mut_rel_line": 2}
+        self.assertEqual(esp.classify_scrub_tag(ts_site, ts_code), "EQUIVALENT_OR_BENIGN")
+
+    def test_out_of_scope_focused_test(self):
+        self.assertEqual(esp.classify_scrub_tag(
+            {"verdict": "SURVIVED", "language": "rust", "sut_s_count": 1,
+             "op": "return_replace", "before": "value", "after": "None", "mut_rel_line": 1}),
+            "OUT_OF_SCOPE_FOCUSED_TEST")
+        code = "def parse(x):\n    if x <= 0:\n        return None\n    return x + 1\n"
+        site = {"verdict": "SURVIVED", "language": "python", "sut_s_count": 2,
+                "op": "arithmetic", "before": "x + 1", "after": "x - 1",
+                "mut_rel_line": 3, "test_id": "test_parse_raises_on_invalid"}
+        row = {"record": {"language": "python", "test_id": "test_parse_raises_on_invalid"}}
+        self.assertEqual(esp.classify_scrub_tag(site, code, row), "OUT_OF_SCOPE_FOCUSED_TEST")
+
+    def test_true_unchecked_defect_and_killed(self):
+        code = "def parse(x):\n    if x <= 0:\n        return None\n    return x + 1\n"
+        site = {"verdict": "SURVIVED", "language": "python", "sut_s_count": 2,
+                "op": "arithmetic", "before": "x + 1", "after": "x - 1",
+                "mut_rel_line": 3, "test_id": "test_parse_valid"}
+        row = {"record": {"language": "python", "test_id": "test_parse_valid"}}
+        self.assertEqual(esp.classify_scrub_tag(site, code, row), "TRUE_UNCHECKED_DEFECT")
+        self.assertEqual(esp.classify_scrub_tag(
+            {"verdict": "KILLED", "language": "python"}), "NA_KILLED")
+
+
 if __name__ == "__main__":
     unittest.main()
