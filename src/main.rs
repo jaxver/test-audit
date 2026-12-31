@@ -1333,6 +1333,7 @@ fn run() -> i32 {
     if args.model_endpoint.is_some() && args.dump_pairs {
         usage_error("--model-endpoint cannot be combined with --dump-pairs");
     }
+    let mut resolved_model_bundle: Option<PathBuf> = None;
     let native_model: Option<test_audit::native_xgb::NativeModel> = match &args.model_bundle {
         Some(pb) => {
             if args.model_endpoint.is_some() {
@@ -1352,7 +1353,10 @@ fn run() -> i32 {
                 usage_error(&format!("--model-bundle file not found: {}", resolved_pb.display()));
             }
             match test_audit::native_xgb::NativeModel::from_path(&resolved_pb) {
-                Ok(m) => Some(m),
+                Ok(m) => {
+                    resolved_model_bundle = Some(resolved_pb);
+                    Some(m)
+                }
                 Err(e) => { eprintln!("ERROR {}", e); return 2; }
             }
         }
@@ -1405,8 +1409,7 @@ fn run() -> i32 {
         min_branch_pressure: args.rollup_min_branch_pressure,
     };
     let ref_cfg = if args.verify {
-        let null_tau_block_languages = args
-            .model_bundle
+        let null_tau_block_languages = resolved_model_bundle
             .as_deref()
             .map(load_null_tau_block_languages)
             .unwrap_or_default();
