@@ -334,6 +334,7 @@ def main():
     ap.add_argument("--holdout-repos-v2", default=None)
     ap.add_argument("--adjudication", default=str(HERE / "mock_bypass_adjudication.jsonl"))
     ap.add_argument("--fail-under-positives", type=int, default=0)
+    ap.add_argument("--summary-only", action="store_true", help="compute summary without writing outputs")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -511,9 +512,10 @@ def main():
     pool_rows = sorted(pool.values(), key=lambda r: (r["record"].get("language", ""), r["record"].get("repo_id", ""), r["record"].get("file_path", ""), r["record"].get("test_id", "")))
     skip_rows = sorted(skipped.values(), key=lambda r: (r["record"].get("language", ""), r["record"].get("repo_id", ""), r["record"].get("file_path", ""), r["record"].get("test_id", "")))
     q_rows = sorted(quarantined.values(), key=lambda r: (r["record"].get("language", ""), r["record"].get("repo_id", ""), r["record"].get("file_path", ""), r["record"].get("test_id", "")))
-    write_rows_atomic(out_pool, pool_rows)
-    write_rows_atomic(out_skip, skip_rows)
-    write_rows_atomic(out_q, q_rows)
+    if not args.summary_only:
+        write_rows_atomic(out_pool, pool_rows)
+        write_rows_atomic(out_skip, skip_rows)
+        write_rows_atomic(out_q, q_rows)
 
     by_lang = {}
     by_sub = Counter()
