@@ -1,0 +1,592 @@
+"""Diff-scoped schemata helpers: per-test coverage, single-compile commands, fork isolation, fault matrix."""
+from __future__ import annotations
+
+import math
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import types
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+TESTAUDIT_MUTANT_ID_ENV = "TESTAUDIT_MUTANT_ID"
+
+OUTCOME_SURVIVED = "SURVIVED"
+OUTCOME_ASSERT_KILL = "ASSERT_KILL"
+OUTCOME_CRASH_KILL = "CRASH_KILL"
+OUTCOME_NOT_REACHED = "NOT_REACHED"
+VALID_OUTCOMES = frozenset(
+    {OUTCOME_SURVIVED, OUTCOME_ASSERT_KILL, OUTCOME_CRASH_KILL, OUTCOME_NOT_REACHED}
+)
+
+
+# ---------------------------------------------------------------------------
+# Diff-scoped per-test coverage
+# ---------------------------------------------------------------------------
+
+TestPair = tuple[str, Callable[[], Any]]
+
+
+def _normalize_tests(test_fn_or_cmd: Any) -> list[TestPair]:
+    if callable(test_fn_or_cmd):
+        return [(getattr(test_fn_or_cmd, "__name__", "test"), test_fn_or_cmd)]
+    if isinstance(test_fn_or_cmd, Mapping):
+        items = list(test_fn_or_cmd.items())
+    elif (
+        isinstance(test_fn_or_cmd, tuple)
+        and len(test_fn_or_cmd) == 2
+        and isinstance(test_fn_or_cmd[0], str)
+        and callable(test_fn_or_cmd[1])
+    ):
+        items = [test_fn_or_cmd]
+    else:
+        items = list(test_fn_or_cmd)
+    pairs: list[TestPair] = []
+    for item in items:
+        if callable(item):
+            pairs.append((getattr(item, "__name__", f"test_{len(pairs)}"), item))
+            continue
+        test_id, fn = item
+        if not callable(fn):
+            raise TypeError(f"test {test_id!r} is not callable")
+        pairs.append((str(test_id), fn))
+    return pairs
+
+
+def _normalize_code_objects(touched_code_objects: Any) -> set[types.CodeType]:
+    if isinstance(touched_code_objects, types.CodeType | types.FunctionType | types.MethodType):
+        items = [touched_code_objects]
+    else:
+        items = list(touched_code_objects)
+    codes: set[types.CodeType] = set()
+    for obj in items:
+        code = obj if isinstance(obj, types.CodeType) else getattr(obj, "__code__", None)
+        if not isinstance(code, types.CodeType):
+            raise TypeError(f"not a code object or Python function: {obj!r}")
+        codes.add(code)
+    return codes
+
+
+def _acquire_monitoring_tool_id(name: str = "schemata-v3") -> int | None:
+    mon = getattr(sys, "monitoring", None)
+    if mon is None:
+        return None
+    for tool_id in (5, 4, 3, 2, 1, 0):
+        try:
+            if mon.get_tool(tool_id) is not None:
+                continue
+            mon.use_tool_id(tool_id, name)
+            return tool_id
+        except (ValueError, RuntimeError):
+            continue
+    return None
+
+
+def _trace_py312(pairs: Sequence[TestPair], codes: set[types.CodeType]) -> dict[str, set[int]] | None:
+    mon = sys.monitoring
+    tool_id = _acquire_monitoring_tool_id()
+    if tool_id is None:
+        return None
+    covered: dict[str, set[int]] = {test_id: set() for test_id, _ in pairs}
+    current: dict[str, str | None] = {"test_id": None}
+
+    def _on_line(code: types.CodeType, line_number: int) -> Any:
+        test_id = current["test_id"]
+        if test_id is not None:
+            covered[test_id].add(int(line_number))
+        return mon.DISABLE
+
+    try:
+        mon.register_callback(tool_id, mon.events.LINE, _on_line)
+        for code in codes:
+            mon.set_local_events(tool_id, code, mon.events.LINE)
+        for test_id, fn in pairs:
+            current["test_id"] = test_id
+            mon.restart_events()
+            try:
+                fn()
+            finally:
+                current["test_id"] = None
+    finally:
+        try:
+            for code in codes:
+                try:
+                    mon.set_local_events(tool_id, code, 0)
+                except (ValueError, RuntimeError):
+                    pass
+        finally:
+            try:
+                mon.register_callback(tool_id, mon.events.LINE, None)
+            except (ValueError, RuntimeError):
+                pass
+            try:
+                mon.free_tool_id(tool_id)
+            except (ValueError, RuntimeError):
+                pass
+    return covered
+
+
+def _trace_with_settrace(pairs: Sequence[TestPair], codes: set[types.CodeType]) -> dict[str, set[int]]:
+    covered: dict[str, set[int]] = {test_id: set() for test_id, _ in pairs}
+    current: dict[str, str | None] = {"test_id": None}
+
+    def _tracer(frame: Any, event: str, arg: Any) -> Any:
+        if event == "call":
+            return _tracer if frame.f_code in codes else None
+        if event == "line" and frame.f_code in codes:
+            test_id = current["test_id"]
+            if test_id is not None:
+                covered[test_id].add(int(frame.f_lineno))
+        return _tracer
+
+    for test_id, fn in pairs:
+        current["test_id"] = test_id
+        previous = sys.gettrace()
+        sys.settrace(_tracer)
+        try:
+            fn()
+        finally:
+            sys.settrace(previous)
+            current["test_id"] = None
+    return covered
+
+
+def trace_test_coverage_py(
+    test_fn_or_cmd: Any,
+    touched_code_objects: Any,
+) -> dict[str, set[int]]:
+    """Run tests in-process and return test_id -> hit line numbers in touched code objects.
+
+    Uses sys.monitoring local LINE events on Python 3.12+ with DISABLE and
+    restart_events at each test boundary; falls back to sys.settrace.
+    """
+    pairs = _normalize_tests(test_fn_or_cmd)
+    codes = _normalize_code_objects(touched_code_objects)
+    if not codes:
+        return {test_id: set() for test_id, _ in pairs}
+    if sys.version_info >= (3, 12) and hasattr(sys, "monitoring"):
+        result = _trace_py312(pairs, codes)
+        if result is not None:
+            return result
+    return _trace_with_settrace(pairs, codes)
+
+
+# ---------------------------------------------------------------------------
+# Timeout clamping and single-compile command builders
+# ---------------------------------------------------------------------------
+
+def clamp_timeout(
+    baseline_s: float,
+    mult: float = 3.0,
+    min_s: float = 2.0,
+    max_s: float = 60.0,
+) -> float:
+    """Clamp baseline * mult into [min_s, max_s]; multiplier must be within 2x..5x."""
+    try:
+        baseline = float(baseline_s)
+        factor = float(mult)
+        lo = float(min_s)
+        hi = float(max_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout arguments must be numeric") from exc
+    if not math.isfinite(baseline) or baseline <= 0.0:
+        raise ValueError("baseline_s must be a finite positive number")
+    if not math.isfinite(factor) or factor < 2.0 or factor > 5.0:
+        raise ValueError("mult must be within 2x..5x baseline")
+    if not math.isfinite(lo) or not math.isfinite(hi) or lo <= 0.0 or hi < lo:
+        raise ValueError("invalid timeout bounds")
+    return min(hi, max(lo, baseline * factor))
+
+
+def _run_cmd(cmd: Sequence[str], cwd: str | os.PathLike[str] | None, timeout_sec: float | None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        cwd=None if cwd is None else str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+
+
+def build_rust_compile_cmd(extra_args: Sequence[str] | None = None) -> list[str]:
+    cmd = ["cargo", "test", "--no-run"]
+    if extra_args:
+        cmd.extend(str(a) for a in extra_args)
+    return cmd
+
+
+def build_rust_test_cmd(binary_path: str | os.PathLike[str], test_selector: str) -> list[str]:
+    return [str(binary_path), str(test_selector), "--exact", "--nocapture"]
+
+
+def run_rust_compile(
+    cwd: str | os.PathLike[str],
+    timeout_sec: float,
+    extra_args: Sequence[str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run_cmd(build_rust_compile_cmd(extra_args), cwd, timeout_sec)
+
+
+def run_rust_test(
+    binary_path: str | os.PathLike[str],
+    test_selector: str,
+    timeout_sec: float,
+    cwd: str | os.PathLike[str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run_cmd(build_rust_test_cmd(binary_path, test_selector), cwd, timeout_sec)
+
+
+def build_csharp_build_cmd(
+    project: str | os.PathLike[str],
+    no_incremental: bool = True,
+    framework: str | None = None,
+) -> list[str]:
+    cmd = ["dotnet", "build", str(project)]
+    if no_incremental:
+        cmd.append("--no-incremental")
+    if framework:
+        cmd.extend(["-f", str(framework)])
+    return cmd
+
+
+def build_csharp_test_cmd(
+    project: str | os.PathLike[str],
+    test_filter: str,
+    framework: str | None = None,
+) -> list[str]:
+    cmd = ["dotnet", "test", str(project), "--no-build", "--filter", str(test_filter)]
+    if framework:
+        cmd.extend(["-f", str(framework)])
+    return cmd
+
+
+def run_csharp_build(
+    cwd: str | os.PathLike[str],
+    project: str | os.PathLike[str],
+    timeout_sec: float,
+    no_incremental: bool = True,
+    framework: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run_cmd(build_csharp_build_cmd(project, no_incremental, framework), cwd, timeout_sec)
+
+
+def run_csharp_test(
+    cwd: str | os.PathLike[str],
+    project: str | os.PathLike[str],
+    test_filter: str,
+    timeout_sec: float,
+    framework: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run_cmd(build_csharp_test_cmd(project, test_filter, framework), cwd, timeout_sec)
+
+
+def build_vitest_cmd(file_path: str | os.PathLike[str], selector: str | None) -> list[str]:
+    cmd = ["vitest", "run", str(file_path)]
+    if selector:
+        cmd.extend(["-t", str(selector)])
+    return cmd
+
+
+def run_vitest(
+    cwd: str | os.PathLike[str],
+    file_path: str | os.PathLike[str],
+    selector: str | None,
+    timeout_sec: float,
+) -> subprocess.CompletedProcess[str]:
+    return _run_cmd(build_vitest_cmd(file_path, selector), cwd, timeout_sec)
+
+
+# ---------------------------------------------------------------------------
+# Isolated Python mutant switching
+# ---------------------------------------------------------------------------
+
+def _child_runner_rc(test_runner_fn: Callable[[], Any]) -> int:
+    result = test_runner_fn()
+    if result is None:
+        return 0
+    if hasattr(result, "returncode"):
+        return int(result.returncode)
+    if isinstance(result, bool):
+        return 0 if result else 1
+    if isinstance(result, int):
+        return int(result)
+    return 0
+
+
+def run_forked_mutant(
+    target_file: str | os.PathLike[str],
+    mut_src: str | bytes | None,
+    test_runner_fn: Callable[[], Any],
+    timeout_sec: float,
+    *,
+    mutant_id: str | int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run test_runner_fn in a forked child with the SUT mutation applied only there.
+
+    Child writes mut_src (if given) and optionally exports TESTAUDIT_MUTANT_ID
+    for pre-instrumented files. Parent restores the original target file and
+    never imports the SUT, so dirty module cache cannot leak back.
+    """
+    target_path = Path(target_file)
+    target_resolved = os.path.realpath(str(target_path))
+    original_exists = target_path.is_file()
+    original_bytes = target_path.read_bytes() if original_exists else None
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    out_f = tempfile.TemporaryFile()
+    err_f = tempfile.TemporaryFile()
+    timed_out = False
+    status: int | None = None
+    try:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                try:
+                    os.setsid()
+                except OSError:
+                    pass
+                os.dup2(out_f.fileno(), 1)
+                os.dup2(err_f.fileno(), 2)
+                os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+                if env:
+                    for key, value in env.items():
+                        os.environ[str(key)] = str(value)
+                if mutant_id is not None:
+                    os.environ[TESTAUDIT_MUTANT_ID_ENV] = str(mutant_id)
+                if mut_src is not None:
+                    data = mut_src.encode("utf-8") if isinstance(mut_src, str) else bytes(mut_src)
+                    target_path.write_bytes(data)
+                    for mod_name, mod in list(sys.modules.items()):
+                        mod_file = getattr(mod, "__file__", None)
+                        if mod_file and os.path.realpath(str(mod_file)) == target_resolved:
+                            sys.modules.pop(mod_name, None)
+                rc = _child_runner_rc(test_runner_fn)
+            except BaseException:
+                try:
+                    traceback.print_exc()
+                except BaseException:
+                    pass
+                rc = 1
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except BaseException:
+                pass
+            os._exit(rc)
+
+        deadline = time.monotonic() + float(timeout_sec)
+        while True:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                status = st
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                try:
+                    _, status = os.waitpid(pid, 0)
+                except ChildProcessError:
+                    status = None
+                break
+            time.sleep(0.005)
+
+        def _read(f: Any) -> str:
+            try:
+                f.seek(0)
+                return f.read().decode("utf-8", errors="replace")
+            finally:
+                f.close()
+
+        stdout = _read(out_f)
+        stderr = _read(err_f)
+        out_f = None
+        err_f = None
+    finally:
+        if out_f is not None:
+            try:
+                out_f.close()
+            except OSError:
+                pass
+        if err_f is not None:
+            try:
+                err_f.close()
+            except OSError:
+                pass
+        if original_exists:
+            try:
+                if original_bytes is not None and (not target_path.is_file() or target_path.read_bytes() != original_bytes):
+                    target_path.write_bytes(original_bytes)
+            except OSError:
+                pass
+        else:
+            try:
+                if target_path.exists():
+                    target_path.unlink()
+            except OSError:
+                pass
+
+    if timed_out:
+        marker = f"{stderr}\ntimeout" if stderr else "timeout"
+        return {"returncode": 124, "stdout": stdout, "stderr": marker, "timed_out": True}
+    if status is None:
+        returncode = 1
+    elif os.WIFEXITED(status):
+        returncode = os.WEXITSTATUS(status)
+    elif os.WIFSIGNALED(status):
+        returncode = 128 + os.WTERMSIG(status)
+    else:
+        returncode = 1
+    return {"returncode": returncode, "stdout": stdout, "stderr": stderr, "timed_out": False}
+
+
+# ---------------------------------------------------------------------------
+# Guard-aware bipartite (Tests x Outcomes) fault matrix
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MutantSite:
+    site_id: str
+    file: str
+    line: int
+    op: str
+    is_guard_fallthrough: bool = False
+    guard_return_site_id: str | None = None
+
+
+class FaultMatrix:
+    """Bipartite tests x mutant sites matrix storing one outcome per cell."""
+
+    def __init__(
+        self,
+        sites: Iterable[MutantSite] | None = None,
+        outcomes: Mapping[Any, Mapping[str, str]] | None = None,
+    ) -> None:
+        self.sites: dict[str, MutantSite] = {}
+        self._outcomes: dict[str, dict[str, str]] = {}
+        if sites:
+            for site in sites:
+                self.add_site(site)
+        if outcomes:
+            for test_id, row in outcomes.items():
+                for site_id, outcome in row.items():
+                    self.record(test_id, site_id, outcome)
+
+    def add_site(self, site: MutantSite) -> MutantSite:
+        if site.site_id in self.sites:
+            raise ValueError(f"duplicate site_id: {site.site_id}")
+        self.sites[site.site_id] = site
+        return site
+
+    def record(self, test_id: Any, site_id: str, outcome: str) -> None:
+        test_key = str(test_id)
+        site_key = str(site_id)
+        if outcome not in VALID_OUTCOMES:
+            raise ValueError(f"invalid outcome: {outcome!r}")
+        if site_key not in self.sites:
+            raise KeyError(f"unknown site_id: {site_key}")
+        self._outcomes.setdefault(test_key, {})[site_key] = outcome
+
+    add_outcome = record
+    set_outcome = record
+
+    def outcome(self, test_id: Any, site_id: str) -> str:
+        return self._outcomes.get(str(test_id), {}).get(str(site_id), OUTCOME_NOT_REACHED)
+
+    def tests(self) -> list[str]:
+        return list(self._outcomes.keys())
+
+    def rows(self) -> dict[str, dict[str, str]]:
+        return {test_id: dict(row) for test_id, row in self._outcomes.items()}
+
+
+def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
+    """Evaluate checked sites, guard credit, marginal unique kills, redundant tests."""
+    tests = matrix.tests()
+    assert_kills: dict[str, set[str]] = {t: set() for t in tests}
+    reached_sites: dict[str, int] = {t: 0 for t in tests}
+    for test_id in tests:
+        row = matrix._outcomes.get(test_id, {})
+        for site_id, outcome in row.items():
+            if outcome != OUTCOME_NOT_REACHED:
+                reached_sites[test_id] += 1
+            if outcome == OUTCOME_ASSERT_KILL:
+                assert_kills[test_id].add(site_id)
+
+    checked_sites: list[str] = []
+    checked_reasons: dict[str, str] = {}
+    checked_by: dict[str, list[str]] = {}
+    for site_id, site in matrix.sites.items():
+        assert_tests = [
+            t
+            for t in tests
+            if matrix._outcomes.get(t, {}).get(site_id) == OUTCOME_ASSERT_KILL
+        ]
+        if assert_tests:
+            checked_sites.append(site_id)
+            checked_reasons[site_id] = "assert_kill"
+            checked_by[site_id] = assert_tests
+            continue
+        if site.is_guard_fallthrough and site.guard_return_site_id:
+            credit_tests = [
+                t
+                for t in tests
+                if matrix._outcomes.get(t, {}).get(site_id) == OUTCOME_CRASH_KILL
+                and matrix._outcomes.get(t, {}).get(site.guard_return_site_id)
+                == OUTCOME_ASSERT_KILL
+            ]
+            if credit_tests:
+                checked_sites.append(site_id)
+                checked_reasons[site_id] = "guard_fallthrough_credit"
+                checked_by[site_id] = credit_tests
+
+    unchecked_outcomes: list[str] = []
+    unreached_sites: list[str] = []
+    for site_id in matrix.sites:
+        if site_id in checked_reasons:
+            continue
+        outcomes = [
+            matrix._outcomes.get(t, {}).get(site_id, OUTCOME_NOT_REACHED)
+            for t in tests
+        ]
+        if any(o in (OUTCOME_SURVIVED, OUTCOME_CRASH_KILL) for o in outcomes):
+            unchecked_outcomes.append(site_id)
+        else:
+            unreached_sites.append(site_id)
+
+    marginal_unique_assert_kills: dict[str, int] = {}
+    for test_id in tests:
+        others: set[str] = set()
+        for other in tests:
+            if other != test_id:
+                others |= assert_kills[other]
+        marginal_unique_assert_kills[test_id] = len(assert_kills[test_id] - others)
+
+    redundant_tests = [
+        t for t in tests if reached_sites[t] > 0 and marginal_unique_assert_kills[t] == 0
+    ]
+
+    return {
+        "checked_sites": checked_sites,
+        "checked_reasons": checked_reasons,
+        "checked_by": checked_by,
+        "unchecked_outcomes": unchecked_outcomes,
+        "unreached_sites": unreached_sites,
+        "marginal_unique_assert_kills": marginal_unique_assert_kills,
+        "redundant_tests": redundant_tests,
+        "reached_sites": reached_sites,
+    }
