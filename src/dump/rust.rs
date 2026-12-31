@@ -2,9 +2,9 @@
 
 use super::{
     cap_callees, collect_node_ranges_multi, extract_callee_tokens, is_skipped_build_dir,
-    is_thin_wrapper, line_span, module_fields, named_noncomment, node_text, read_utf8_strip_bom,
-    replace_ident, slice_without, sut_fields, taint::compute_taint_signals, walk_tree_nodes,
-    DumpRecord, StaticSignals, SutEntry,
+    is_thin_wrapper, line_span, module_fields, named_noncomment, node_text, observer_queries,
+    read_utf8_strip_bom, replace_ident, slice_without, sut_fields, taint::compute_taint_signals,
+    take_resolved_observers, walk_tree_nodes, DumpRecord, StaticSignals, SutEntry,
 };
 use crate::rules::ToolError;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1183,7 +1183,7 @@ pub(super) fn collect_records(
 
     let mut records = Vec::with_capacity(raw_tests.len());
     for raw in &raw_tests {
-        let (resolved_sut, sut_counts) = resolve_rust_test(raw, &idx);
+        let (mut resolved_sut, sut_counts) = resolve_rust_test(raw, &idx);
         let mut raw_callees: Vec<SutEntry> = Vec::new();
         for entry in &resolved_sut {
             if !is_thin_wrapper(&entry.code) {
@@ -1205,6 +1205,32 @@ pub(super) fn collect_records(
                     if let Some(target) = raw.bindings.get(&tok) {
                         hit_id = idx.resolve_full_path(&entry.path, target).into_iter().next();
                     }
+                }
+                if let Some(cid) = hit_id {
+                    let sym = &idx.symbols[cid];
+                    raw_callees.push(SutEntry {
+                        path: sym.path.clone(),
+                        symbol: sym.symbol.clone(),
+                        code: sym.code.clone(),
+                        line_span: sym.line_span,
+                    });
+                }
+            }
+        }
+        let queries = observer_queries(&raw.normalized, &resolved_sut, &raw_callees, &["assert"]);
+        raw_callees.extend(take_resolved_observers(&mut resolved_sut, &queries));
+        for q in queries {
+            for entry in &resolved_sut {
+                let owner_ty = entry.symbol.split_once('.').map(|(t, _)| t);
+                let mut hit_id = owner_ty.and_then(|ty| idx.resolve_method_in_file(&entry.path, ty, &q));
+                if hit_id.is_none() {
+                    hit_id = idx.resolve_symbol_in_file(&entry.path, &q);
+                }
+                if hit_id.is_none() {
+                    hit_id = idx
+                        .symbols
+                        .iter()
+                        .position(|s| s.path == entry.path && s.symbol.ends_with(&format!(".{q}")));
                 }
                 if let Some(cid) = hit_id {
                     let sym = &idx.symbols[cid];
