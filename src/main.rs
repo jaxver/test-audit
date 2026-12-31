@@ -535,12 +535,14 @@ struct DiffState {
     touched_test_files: std::collections::HashSet<String>,
     sut_modified_keys: Vec<(String, String)>,
     strict_sut: bool,
+    assertion_weakening: Vec<test_audit::diff::AssertionDelta>,
 }
 
 fn compute_diff_select(
     root: &Path,
     changed: &BTreeMap<String, Vec<[u32; 2]>>,
     strict_sut: bool,
+    base_ref: &str,
 ) -> Result<Option<DiffState>, ToolError> {
     use std::collections::HashSet;
     let changed_test: HashSet<String> = changed.keys().cloned().collect();
@@ -559,7 +561,8 @@ fn compute_diff_select(
     let rid = default_repo_id(root);
     let all = dump::build_records(root, &rid)?;
     let mut selected: Vec<dump::DumpRecord> = Vec::new();
-    for mut rec in all {
+    for rec_ref in &all {
+        let mut rec = rec_ref.clone();
         let mut reason: Option<&str> = None;
         if changed_test.contains(&rec.file_path) {
             let hunks = &changed[&rec.file_path];
@@ -617,7 +620,43 @@ fn compute_diff_select(
         .filter(|r| r.diff_reason.as_deref() == Some("sut_modified"))
         .map(|r| (r.file_path.clone(), r.test_id.clone()))
         .collect();
-    Ok(Some(DiffState { records: selected, impacted_files, touched_test_files, sut_modified_keys, strict_sut }))
+    let mut by_file: BTreeMap<String, Vec<dump::DumpRecord>> = BTreeMap::new();
+    for rec in &selected {
+        if matches!(rec.diff_reason.as_deref(), Some("test_modified") | Some("helper_modified")) {
+            by_file.entry(rec.file_path.clone()).or_default().push(rec.clone());
+        }
+    }
+    let mut assertion_weakening: Vec<test_audit::diff::AssertionDelta> = Vec::new();
+    for (file, head_records) in &by_file {
+        let Some(base_src) = test_audit::diff::git_show_file(root, base_ref, file) else { continue };
+        let language = head_records.first().map(|r| r.language.as_str()).unwrap_or("");
+        if language.is_empty() {
+            continue;
+        }
+        let mut sut_context: Vec<dump::SutEntry> = Vec::new();
+        for r in all
+            .iter()
+            .filter(|r| r.file_path == *file && r.language == language)
+            .chain(head_records.iter())
+        {
+            for e in r.resolved_sut.iter().chain(r.resolved_sut_callees.iter()) {
+                if !sut_context.iter().any(|x| x.path == e.path && x.symbol == e.symbol) {
+                    sut_context.push(e.clone());
+                }
+            }
+        }
+        let base_records = dump::extract_test_records_from_str(language, file, &base_src, &sut_context);
+        assertion_weakening.extend(test_audit::diff::detect_assertion_weakening(&base_records, head_records));
+    }
+    assertion_weakening.sort_by(|a, b| (a.file_path.as_str(), a.test_id.as_str()).cmp(&(b.file_path.as_str(), b.test_id.as_str())));
+    Ok(Some(DiffState {
+        records: selected,
+        impacted_files,
+        touched_test_files,
+        sut_modified_keys,
+        strict_sut,
+        assertion_weakening,
+    }))
 }
 
 fn check_mode(
@@ -906,6 +945,17 @@ fn check_mode(
             }
         }
     }
+    if let Some(ds) = diff_state {
+        for d in &ds.assertion_weakening {
+            let reasons = d.reasons.join(", ");
+            failures.push(Failure {
+                path: d.file_path.clone(),
+                message: format!("[diff-assertion-weakened] {} ({})", d.test_id, reasons),
+                remedy: "restore the removed or strengthened assertion contract".into(),
+                line: None,
+            });
+        }
+    }
     for f in &failures {
         let location = match f.line { Some(l) => format!("{}:{}", f.path, l), None => f.path.clone() };
         println!("FAIL {} - {} {}\nRemedy: {}", CHECK, location, f.message, f.remedy);
@@ -1073,6 +1123,7 @@ fn json_findings_v3(
     verify_resp: Option<&VerifyResponse>,
     rollup_report: Option<&RollupReport>,
     harden_report: Option<&HardenReport>,
+    weakening: Option<&[test_audit::diff::AssertionDelta]>,
 ) -> String {
     let mut obj = serde_json::Map::new();
     let findings: serde_json::Value = serde_json::from_str(&json_findings(found, verify_by_key, reasons_by_key))
@@ -1106,6 +1157,9 @@ fn json_findings_v3(
     if let Some(h) = harden_report {
         obj.insert("harden_report".to_string(), serde_json::to_value(h).unwrap_or(serde_json::Value::Null));
     }
+    if let Some(w) = weakening {
+        obj.insert("assertion_weakening".to_string(), serde_json::to_value(w).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+    }
     serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -1119,6 +1173,7 @@ fn report_mode_with_findings(
     rollup_report: Option<&RollupReport>,
     harden_report: Option<&HardenReport>,
     v3_json: bool,
+    weakening: Option<&[test_audit::diff::AssertionDelta]>,
 ) -> i32 {
     let mut verify_by_key: HashMap<(String, String), test_audit::verify::VerifyItem> = HashMap::new();
     if let Some(resp) = verify_resp {
@@ -1128,7 +1183,14 @@ fn report_mode_with_findings(
     }
     if as_json {
         if v3_json {
-            println!("{}", json_findings_v3(found, &verify_by_key, reasons_by_key, verify_resp, rollup_report, harden_report));
+            println!("{}", json_findings_v3(found, &verify_by_key, reasons_by_key, verify_resp, rollup_report, harden_report, weakening));
+        } else if let Some(w) = weakening {
+            let findings: serde_json::Value = serde_json::from_str(&json_findings(found, &verify_by_key, reasons_by_key))
+                .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+            let mut obj = serde_json::Map::new();
+            obj.insert("findings".to_string(), findings);
+            obj.insert("assertion_weakening".to_string(), serde_json::to_value(w).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())));
+            println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".to_string()));
         } else {
             println!("{}", json_findings(found, &verify_by_key, reasons_by_key));
         }
@@ -1156,6 +1218,11 @@ fn report_mode_with_findings(
     if let Some(report) = rollup_report {
         print_rollup_summary(report);
     }
+    if let Some(w) = weakening {
+        for d in w {
+            println!("WARN {} {} [diff-assertion-weakened] {}", d.file_path, d.test_id, d.reasons.join(", "));
+        }
+    }
     if let Some(resp) = verify_resp {
         println!("{}", summary_line(resp));
     }
@@ -1163,14 +1230,15 @@ fn report_mode_with_findings(
     0
 }
 
-fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool) -> Result<i32, ToolError> {
+fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool, diff_state: Option<&DiffState>) -> Result<i32, ToolError> {
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p)).cloned().collect()
     } else {
         discover(root)?
     };
     let (found, tests) = scan_paths(root, &candidates)?;
-    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, &HashMap::new(), None, None, false))
+    let weakening = diff_state.map(|d| d.assertion_weakening.as_slice());
+    Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, &HashMap::new(), None, None, false, weakening))
 }
 
 fn run() -> i32 {
@@ -1323,7 +1391,14 @@ fn run() -> i32 {
             println!("0 impacted tests");
             return 0;
         }
-        match compute_diff_select(&root, &changed, args.diff_strict_sut) {
+        let base_ref = match test_audit::diff::diff_base(&root, diff_ref, staged) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("ERROR {}", e);
+                return 2;
+            }
+        };
+        match compute_diff_select(&root, &changed, args.diff_strict_sut, &base_ref) {
             Ok(Some(ds)) => diff_state = Some(ds),
             Ok(None) => {
                 println!("0 impacted tests");
@@ -1356,9 +1431,10 @@ fn run() -> i32 {
                 &rollup_cfg,
                 args.harden_json.as_deref(),
                 args.explain,
+                diff_state.as_ref(),
             )
         } else {
-            report_mode(&root, expanded.as_deref(), args.json)
+            report_mode(&root, expanded.as_deref(), args.json, diff_state.as_ref())
         }
     } else {
         check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
@@ -1467,6 +1543,7 @@ fn run_report_with_model(
     rollup_cfg: &RollupConfig,
     harden_json: Option<&Path>,
     explain: bool,
+    diff_state: Option<&DiffState>,
 ) -> Result<i32, ToolError> {
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p)).cloned().collect()
@@ -1563,6 +1640,7 @@ fn run_report_with_model(
         || verify_cfg
             .map(|c| c.site_model.is_some() || c.matrix_mode || c.base_ref.is_some())
             .unwrap_or(false);
+    let weakening = diff_state.map(|d| d.assertion_weakening.as_slice());
     Ok(report_mode_with_findings(
         candidates.len(),
         tests,
@@ -1573,6 +1651,7 @@ fn run_report_with_model(
         rollup_report.as_ref(),
         harden_report.as_ref(),
         v3_json,
+        weakening,
     ))
 }
 
