@@ -14,3 +14,4 @@ pub mod rollup;
 pub mod verify_cache;
 pub mod diff;
 pub mod harden;
+pub mod neural;

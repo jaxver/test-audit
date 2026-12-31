@@ -10,6 +10,7 @@ use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding, Reaso
 use test_audit::rules::*;
 use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyItem, VerifyResponse};
 use test_audit::harden::{build_harden_report, HardenReport};
+use test_audit::neural::{self, CascadeConfig, ModelTier, DEFAULT_NEURAL_VERSION};
 use test_audit::rollup::{RollupConfig, RollupReport};
 use rayon::prelude::*;
 
@@ -28,6 +29,8 @@ struct Args {
     repo_id: Option<String>,
     model_endpoint: Option<String>,
     model_bundle: Option<PathBuf>,
+    model_tier: Option<ModelTier>,
+    neural_model_dir: Option<PathBuf>,
     model_threshold: f64,
     verify: bool,
     verify_top_k: usize,
@@ -54,7 +57,7 @@ struct Args {
 }
 
 fn usage_error(msg: &str) -> ! {
-    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--suite-rollup] [--diff REF|staged] [--verify] [--harden-json PATH] [files ...]");
+    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup] [--diff REF|staged] [--verify] [--harden-json PATH] [files ...]");
     eprintln!("error: {}", msg);
     std::process::exit(2);
 }
@@ -165,6 +168,15 @@ fn parse_args() -> Args {
             args.model_bundle = Some(PathBuf::from(take_val("--model-bundle")));
         } else if let Some(v) = a.strip_prefix("--model-bundle=") {
             args.model_bundle = Some(PathBuf::from(v));
+        } else if a == "--model-tier" {
+            let v = take_val("--model-tier");
+            args.model_tier = Some(ModelTier::parse(&v).unwrap_or_else(|e| usage_error(&e.0)));
+        } else if let Some(v) = a.strip_prefix("--model-tier=") {
+            args.model_tier = Some(ModelTier::parse(v).unwrap_or_else(|e| usage_error(&e.0)));
+        } else if a == "--neural-model-dir" {
+            args.neural_model_dir = Some(PathBuf::from(take_val("--neural-model-dir")));
+        } else if let Some(v) = a.strip_prefix("--neural-model-dir=") {
+            args.neural_model_dir = Some(PathBuf::from(v));
         } else if a == "--model-threshold" {
             let v = take_val("--model-threshold");
             args.model_threshold = v.parse::<f64>().unwrap_or_else(|_| usage_error("invalid float value for --model-threshold"));
@@ -989,6 +1001,7 @@ fn check_mode(
     zero_items_applies: bool,
     model_endpoint: Option<&str>,
     native_model: Option<&test_audit::native_xgb::NativeModel>,
+    tier_rt: Option<&TierRuntime<'_>>,
     verify_cfg: Option<&VerifyConfig>,
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
     verified_only: bool,
@@ -1059,7 +1072,10 @@ fn check_mode(
         .map(|ds| ds.strict_sut && !ds.sut_modified_keys.is_empty())
         .unwrap_or(false)
         && verify_cfg.is_some();
-    let tier2_active = model_endpoint.is_some() || native_model.is_some() || force_tier2;
+    let tier2_active = model_endpoint.is_some()
+        || native_model.is_some()
+        || tier_rt.is_some_and(|rt| rt.tier == ModelTier::Deep)
+        || force_tier2;
     let diff_eligible: Option<Vec<dump::DumpRecord>> = diff_state.map(|ds| {
         ds.records
             .iter()
@@ -1070,7 +1086,7 @@ fn check_mode(
     let mut model_results: Vec<ModelFinding> = Vec::new();
     let mut model_records: Vec<dump::DumpRecord> = Vec::new();
     if tier2_active {
-        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model, diff_eligible.as_deref(), explain)?;
+        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model, tier_rt, diff_eligible.as_deref(), explain)?;
         model_records = recs;
         model_results = mfs;
         if let Some(ds) = diff_state {
@@ -1661,8 +1677,20 @@ fn run() -> i32 {
     if args.model_endpoint.is_some() && args.dump_pairs {
         usage_error("--model-endpoint cannot be combined with --dump-pairs");
     }
+    if args.model_tier.is_some() && args.model_endpoint.is_some() {
+        usage_error("--model-tier cannot be combined with --model-endpoint");
+    }
+    if args.model_tier.is_some() && args.dump_pairs {
+        usage_error("--model-tier cannot be combined with --dump-pairs");
+    }
+    let effective_tier = args.model_tier.unwrap_or(ModelTier::Fast);
     let mut resolved_model_bundle: Option<PathBuf> = None;
-    let native_model: Option<test_audit::native_xgb::NativeModel> = match &args.model_bundle {
+    let bundle_spec: Option<PathBuf> = match (&args.model_bundle, args.model_tier) {
+        (Some(pb), _) => Some(pb.clone()),
+        (None, Some(ModelTier::Fast | ModelTier::Cascade)) => Some(PathBuf::from("auto")),
+        (None, Some(ModelTier::Deep)) | (None, None) => None,
+    };
+    let native_model: Option<test_audit::native_xgb::NativeModel> = match &bundle_spec {
         Some(pb) => {
             if args.model_endpoint.is_some() {
                 usage_error("--model-bundle cannot be combined with --model-endpoint");
@@ -1689,6 +1717,23 @@ fn run() -> i32 {
             }
         }
         None => None,
+    };
+    let resolved_neural_dir: Option<PathBuf> = if matches!(effective_tier, ModelTier::Cascade | ModelTier::Deep) {
+        match neural::resolve_neural_model_dir(args.neural_model_dir.as_deref(), DEFAULT_NEURAL_VERSION) {
+            Ok(d) => Some(d),
+            Err(e) => { eprintln!("ERROR {}", e); return 2; }
+        }
+    } else {
+        args.neural_model_dir.clone()
+    };
+    let tier_rt = if args.model_tier.is_some() {
+        Some(TierRuntime {
+            tier: effective_tier,
+            neural_model_dir: resolved_neural_dir.as_deref(),
+            cascade_cfg: neural::load_cascade_config(&root),
+        })
+    } else {
+        None
     };
     if args.verify && (args.update_baseline || args.dump_pairs) {
         usage_error("--verify cannot be combined with --update-baseline or --dump-pairs");
@@ -1800,18 +1845,20 @@ fn run() -> i32 {
     if let Some(ds) = &diff_state {
         expanded = Some(ds.impacted_files.clone());
     }
+    let deep_active = tier_rt.as_ref().is_some_and(|rt| rt.tier == ModelTier::Deep);
     let result: Result<i32, ToolError> = if args.dump_pairs {
         dump_mode(&root, args.repo_id.as_deref(), expanded.as_deref())
     } else if args.update_baseline {
         update_baseline(&root, args.allow_new, &baseline_path, args.model_endpoint.as_deref(), native_model.as_ref())
     } else if !args.check {
-        if args.model_endpoint.is_some() || native_model.is_some() || verify_cfg.is_some() {
+        if args.model_endpoint.is_some() || native_model.is_some() || deep_active || verify_cfg.is_some() {
             run_report_with_model(
                 &root,
                 expanded.as_deref(),
                 args.json,
                 args.model_endpoint.as_deref(),
                 native_model.as_ref(),
+                tier_rt.as_ref(),
                 args.model_threshold,
                 verify_cfg.as_ref(),
                 ref_cfg.as_ref(),
@@ -1826,7 +1873,7 @@ fn run() -> i32 {
             report_mode(&root, expanded.as_deref(), args.json, diff_state.as_ref())
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verified_only, args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
+        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), tier_rt.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verified_only, args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
     };
     match result {
         Ok(code) => code,
@@ -1908,11 +1955,18 @@ fn eligible_records_for(root: &Path, candidates: &[String]) -> Result<Vec<dump::
     }).collect())
 }
 
+struct TierRuntime<'a> {
+    tier: ModelTier,
+    neural_model_dir: Option<&'a Path>,
+    cascade_cfg: CascadeConfig,
+}
+
 fn model_findings_for(
     root: &Path,
     candidates: &[String],
     url: Option<&str>,
     native: Option<&test_audit::native_xgb::NativeModel>,
+    tier_rt: Option<&TierRuntime<'_>>,
     override_recs: Option<&[dump::DumpRecord]>,
     explain: bool,
 ) -> Result<(Vec<dump::DumpRecord>, Vec<ModelFinding>), ToolError> {
@@ -1920,11 +1974,41 @@ fn model_findings_for(
         Some(r) => r.to_vec(),
         None => eligible_records_for(root, candidates)?,
     };
-    let findings = match native {
-        Some(model) => model.evaluate_with_options(&eligible, explain, 2),
-        None => match url {
-            Some(u) => evaluate_model_endpoint(u, &eligible)?,
-            None => Vec::new(),
+    let tier = tier_rt.map(|rt| rt.tier).unwrap_or(ModelTier::Fast);
+    let findings = match tier {
+        ModelTier::Deep => {
+            let model_dir = tier_rt
+                .and_then(|rt| rt.neural_model_dir)
+                .ok_or_else(|| ToolError("neural model directory not resolved for --model-tier deep".into()))?;
+            neural::evaluate_neural(root, model_dir, &eligible)?
+        }
+        ModelTier::Cascade => {
+            let model = native.ok_or_else(|| ToolError("--model-tier cascade requires a fast native model bundle".into()))?;
+            let model_dir = tier_rt
+                .and_then(|rt| rt.neural_model_dir)
+                .ok_or_else(|| ToolError("neural model directory not resolved for --model-tier cascade".into()))?;
+            let tau_route = tier_rt.map(|rt| rt.cascade_cfg.tau_route_audit).unwrap_or(neural::DEFAULT_TAU_ROUTE_AUDIT);
+            let mut fast = model.evaluate_with_options(&eligible, explain, 2);
+            let routed_idx: Vec<usize> = fast
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| (f.defect_probability >= tau_route).then_some(i))
+                .collect();
+            if !routed_idx.is_empty() {
+                let routed_recs: Vec<dump::DumpRecord> = routed_idx.iter().map(|&i| eligible[i].clone()).collect();
+                let neural_out = neural::evaluate_neural(root, model_dir, &routed_recs)?;
+                for (&i, nf) in routed_idx.iter().zip(neural_out.into_iter()) {
+                    fast[i] = nf;
+                }
+            }
+            fast
+        }
+        ModelTier::Fast => match native {
+            Some(model) => model.evaluate_with_options(&eligible, explain, 2),
+            None => match url {
+                Some(u) => evaluate_model_endpoint(u, &eligible)?,
+                None => Vec::new(),
+            },
         },
     };
     Ok((eligible, findings))
@@ -1937,6 +2021,7 @@ fn run_report_with_model(
     as_json: bool,
     url: Option<&str>,
     native: Option<&test_audit::native_xgb::NativeModel>,
+    tier_rt: Option<&TierRuntime<'_>>,
     threshold: f64,
     verify_cfg: Option<&VerifyConfig>,
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
@@ -1968,8 +2053,9 @@ fn run_report_with_model(
             .map(|r| (r.file_path.clone(), r.test_id.clone()))
             .collect()
     });
-    let (records, results) = if url.is_some() || native.is_some() {
-        model_findings_for(root, &candidates, url, native, diff_override.as_deref(), explain)?
+    let deep_active = tier_rt.is_some_and(|rt| rt.tier == ModelTier::Deep);
+    let (records, results) = if url.is_some() || native.is_some() || deep_active {
+        model_findings_for(root, &candidates, url, native, tier_rt, diff_override.as_deref(), explain)?
     } else if let Some(ov) = diff_override {
         (ov, Vec::new())
     } else {
