@@ -34,7 +34,7 @@ for _p in (str(V2_DIR), str(ML_DIR), str(MINING_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-DEFAULT_WORK_ROOT = "/tmp/ta-scratch-mining/real-sites-work"
+DEFAULT_WORK_ROOT = os.environ.get("TEST_AUDIT_WORK_DIR", str(Path(tempfile.gettempdir()) / "test-audit-work" / "real-sites-work"))
 LANG_ALIASES = {"cs": "csharp", "c#": "csharp", "ts": "typescript", "py": "python", "rs": "rust"}
 
 

@@ -1,5 +1,5 @@
 """Parity: pure-Rust native_xgb scorer vs Python serve_endpoint v2_direct_xgb on 60 real records."""
-import json, os, re, subprocess, sys
+import json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 import numpy as np
@@ -65,14 +65,14 @@ def native_bundle_path():
     env = os.environ.get("TEST_NATIVE_BUNDLE")
     if env:
         return Path(env)
-    return Path("/tmp/ta-scratch-mining/native_xgb_v21_test.json")
+    return Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work")) / "native_xgb_v21_test.json"
 
 
 def shap_bundle_path():
     env = os.environ.get("TEST_NATIVE_BUNDLE")
     if env:
         return Path(env)
-    return Path("/tmp/ta-scratch-mining/native_xgb_v21_shap_test.json")
+    return Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work")) / "native_xgb_v21_shap_test.json"
 
 
 def pytest_skip(msg):

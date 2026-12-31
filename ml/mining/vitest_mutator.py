@@ -43,8 +43,8 @@ STRYKER_CRASH_RE = re.compile(
     re.IGNORECASE,
 )
 
-DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/ta-scratch-mining/target/release/test-audit"))
-DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
+DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", Path(__file__).resolve().parents[2] / "target" / "release" / "test-audit"))
+DEFAULT_SCRATCH = Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work"))
 DEFAULT_DOCKER_IMAGE = os.environ.get("TEST_AUDIT_DOCKER_IMAGE", "postgres:17")
 PERMISSIVE_LICENSES = {
     "MIT",

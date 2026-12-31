@@ -4,13 +4,14 @@
 Isolation rules:
 - Zero GPU usage (sets CUDA_VISIBLE_DEVICES="").
 - Reads v3/ml/pairs.jsonl and v3/repos/ strictly read-only.
-- Writes all outputs strictly under --out-dir (default: /tmp/ta-scratch-mining).
+- Writes all outputs strictly under --out-dir (default: $TEST_AUDIT_WORK_DIR or <tempdir>/test-audit-work).
 - Defaults to --workers 1 when M2 (m2.py) is running or free RAM <= 20 GiB.
 """
 
 from __future__ import annotations
 
 import os
+import tempfile
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -43,7 +44,7 @@ from holdout_guard import DEFAULT_V3_ROOT, HoldoutGuard  # noqa: E402
 import py_mutator  # noqa: E402
 
 DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "test-audit"))
-DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
+DEFAULT_SCRATCH = Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work"))
 RULES = ["py-weak-only", "py-cannot-fail", "py-no-assert", "py-source-grep", "py-xfail-non-strict"]
 
 

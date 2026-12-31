@@ -45,8 +45,8 @@ RUST_ASSERT_LOG_RE = re.compile(
 )
 RUST_1_PASSED_RE = re.compile(r"\b1 passed;\s*0 failed\b")
 
-DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/ta-scratch-mining/target/release/test-audit"))
-DEFAULT_SCRATCH = Path("/tmp/ta-scratch-mining")
+DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", Path(__file__).resolve().parents[2] / "target" / "release" / "test-audit"))
+DEFAULT_SCRATCH = Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work"))
 DEFAULT_DOCKER_IMAGE = os.environ.get("TEST_AUDIT_DOCKER_IMAGE", "postgres:17")
 MIN_VB_MUTANTS = 3
 MIN_ZERO_KILL_MUTANTS = 2

@@ -53,9 +53,51 @@ struct Args {
 }
 
 fn usage_error(msg: &str) -> ! {
-    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [files ...]");
+    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--suite-rollup] [--diff REF|staged] [--verify] [--harden-json PATH] [files ...]");
     eprintln!("error: {}", msg);
     std::process::exit(2);
+}
+
+fn resolve_default_model_bundle(root: &Path) -> Option<PathBuf> {
+    const REL: &str = "models/direct_v221_mono_lang_bundle.json";
+    if let Ok(env_path) = std::env::var("TEST_AUDIT_MODEL_BUNDLE") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let root_cand = root.join(REL);
+    if root_cand.is_file() {
+        return Some(root_cand);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join(REL);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..3 {
+            if let Some(d) = dir {
+                let cand = d.join(REL);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                dir = d.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    let manifest_cand = Path::new(env!("CARGO_MANIFEST_DIR")).join(REL);
+    if manifest_cand.is_file() {
+        return Some(manifest_cand);
+    }
+    None
 }
 
 fn parse_args() -> Args {
@@ -1299,10 +1341,17 @@ fn run() -> i32 {
             if args.dump_pairs {
                 usage_error("--model-bundle cannot be combined with --dump-pairs");
             }
-            if !pb.is_file() {
-                usage_error(&format!("--model-bundle file not found: {}", pb.display()));
+            let resolved_pb = if pb == Path::new("auto") {
+                resolve_default_model_bundle(&root).unwrap_or_else(|| {
+                    usage_error("--model-bundle auto: could not locate models/direct_v221_mono_lang_bundle.json");
+                })
+            } else {
+                pb.clone()
+            };
+            if !resolved_pb.is_file() {
+                usage_error(&format!("--model-bundle file not found: {}", resolved_pb.display()));
             }
-            match test_audit::native_xgb::NativeModel::from_path(pb) {
+            match test_audit::native_xgb::NativeModel::from_path(&resolved_pb) {
                 Ok(m) => Some(m),
                 Err(e) => { eprintln!("ERROR {}", e); return 2; }
             }

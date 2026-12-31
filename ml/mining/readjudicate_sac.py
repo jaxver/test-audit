@@ -12,6 +12,8 @@ import argparse
 import collections
 import json
 import sys
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -113,7 +115,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Re-adjudicate ambiguous_partial_kill backlog under (S, A, C)")
     parser.add_argument("--mined-root", type=Path, required=True)
     parser.add_argument("--v2-dump", type=Path, default=None, help="Optional v2 --dump-pairs JSONL to attach v2 records")
-    parser.add_argument("--out", type=Path, default=Path("/tmp/ta-scratch-mining/v2_backlog_promoted.jsonl"))
+    parser.add_argument("--out", type=Path, default=Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work")) / "v2_backlog_promoted.jsonl")
     args = parser.parse_args()
 
     v2_records = _load_v2_dump(args.v2_dump)

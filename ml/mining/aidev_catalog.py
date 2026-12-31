@@ -16,6 +16,8 @@ import json
 import resource
 import sys
 import time
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +36,7 @@ PERMISSIVE_LICENSES = (
     "0BSD",
     "Unlicense",
 )
-DEFAULT_OUT = Path("/tmp/ta-scratch-mining/aidev")
+DEFAULT_OUT = Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work")) / "aidev"
 
 
 def download_curated(cache_dir: Path, filename: str) -> Path:
