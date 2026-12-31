@@ -512,6 +512,32 @@ class TestStratifiedTwinPairBatcherAndLossIsolation(unittest.TestCase):
             self.assertEqual(len(kept_fb), 1)
             self.assertEqual(kept_fb[0]["parent_id"], "0")
 
+    def test_llrd_param_groups_and_lang_balanced_weights(self):
+        import numpy as np
+        import train_cross_student as tcs
+
+        bb = _NomicBertLike(n_layers=12, dim=8)
+        wrapper = nn.Module()
+        wrapper.backbone = bb
+        wrapper.head = nn.Linear(8, 1)
+        groups = tcs.build_optimizer_param_groups(wrapper, lr=3e-5, llrd=0.85, head_lr=1e-4)
+        all_ids = [id(p) for g in groups for p in g["params"]]
+        trainable_ids = [id(p) for p in wrapper.parameters() if p.requires_grad]
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+        self.assertEqual(set(all_ids), set(trainable_ids))
+        lr_by_param = {id(p): g["lr"] for g in groups for p in g["params"]}
+        self.assertAlmostEqual(lr_by_param[id(wrapper.head.weight)], 1e-4, places=10)
+        self.assertAlmostEqual(lr_by_param[id(bb.encoder.layers[11].proj.weight)], 3e-5, places=10)
+        self.assertAlmostEqual(lr_by_param[id(bb.encoder.layers[0].proj.weight)], 3e-5 * (0.85 ** 11), places=10)
+        self.assertAlmostEqual(lr_by_param[id(bb.embeddings.weight)], 3e-5 * (0.85 ** 12), places=10)
+
+        rows = [{"language": "typescript", "repo_id": f"r{i}"} for i in range(9)] + [
+            {"language": "csharp", "repo_id": "rc"}
+        ]
+        w = tcs.training_row_weights(rows, lang_balanced_weight=True)
+        self.assertAlmostEqual(float(np.mean(w)), 1.0, places=6)
+        self.assertGreater(w[-1], w[0] * 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

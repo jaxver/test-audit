@@ -143,8 +143,14 @@ def fusion_matrix(rows, z_margin, feature_set="v2_43"):
     return np.hstack([np.asarray(z_margin, np.float32)[:, None], base])
 
 
-def training_row_weights(rows, repo_balanced_weight=False, downweight_vb_ret=False):
+def training_row_weights(rows, repo_balanced_weight=False, downweight_vb_ret=False, lang_balanced_weight=False):
     w = np.ones(len(rows), float)
+    if lang_balanced_weight:
+        langs = np.array([str(r.get("language") or (r.get("record") or {}).get("language") or "unknown").lower() for r in rows])
+        uniq, counts = np.unique(langs, return_counts=True)
+        by_lang = dict(zip(uniq, counts))
+        lw = np.array([1.0 / np.sqrt(float(by_lang[l])) for l in langs], float)
+        w *= lw / lw.mean() if lw.mean() > 0 else lw
     if repo_balanced_weight:
         repos = np.array([str(r.get("repo_id")) for r in rows])
         uniq, counts = np.unique(repos, return_counts=True)
@@ -157,6 +163,57 @@ def training_row_weights(rows, repo_balanced_weight=False, downweight_vb_ret=Fal
             if int(sac.get("vb_valid", 0) or 0) == 1 and int(sac.get("ret_valid", 0) or 0) == 0:
                 w[i] *= 0.5
     return w
+
+
+def build_optimizer_param_groups(model, lr, llrd=1.0, head_lr=None):
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    if llrd >= 1.0 or llrd <= 0.0:
+        return [{"params": trainable, "lr": float(lr)}]
+    if head_lr is None:
+        head_lr = 1e-4
+    backbone = getattr(model, "backbone", model)
+    layers = contrastive_loss._find_layers(backbone)
+    if not layers:
+        return [{"params": trainable, "lr": float(lr)}]
+    L = len(layers)
+    seen = set()
+    groups = []
+
+    def _collect(params):
+        out = []
+        for p in params:
+            if p.requires_grad and id(p) not in seen:
+                seen.add(id(p))
+                out.append(p)
+        return out
+
+    head_params = []
+    if getattr(model, "head", None) is not None:
+        head_params.extend(model.head.parameters())
+    else:
+        for name, p in backbone.named_parameters():
+            if name.startswith("head.") or name.startswith("classifier."):
+                head_params.append(p)
+    hp = _collect(head_params)
+    if hp:
+        groups.append({"params": hp, "lr": float(head_lr)})
+
+    for i in range(L - 1, -1, -1):
+        lp = _collect(layers[i].parameters())
+        if lp:
+            layer_lr = float(lr) * (float(llrd) ** (L - 1 - i))
+            groups.append({"params": lp, "lr": layer_lr})
+
+    rem = _collect(model.parameters())
+    emb_lr = float(lr) * (float(llrd) ** L)
+    if rem:
+        groups.append({"params": rem, "lr": emb_lr})
+
+    total_grouped = sum(len(g["params"]) for g in groups)
+    assert total_grouped == len(trainable), f"LLRD grouped {total_grouped} != trainable {len(trainable)}"
+    print(f"  llrd={llrd} head={float(head_lr):.1e} top={float(lr):.1e} emb={emb_lr:.1e} "
+          f"(layers={L}, params={total_grouped} tensors)", flush=True)
+    return groups
 
 
 XGB_DEFAULTS = dict(n_estimators=300, max_depth=3, learning_rate=0.03, subsample=0.8, colsample_bytree=0.3,
@@ -210,7 +267,8 @@ def load_contrastive_twins(path):
 
 def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, seed=0, log_every=1,
                 row_weights=None, encoded=None, freeze_bottom_layers=0, fold_twins=None,
-                twin_encoded=None, margin_weight=0.2, pairs_per_batch=1):
+                twin_encoded=None, margin_weight=0.2, pairs_per_batch=1,
+                llrd=1.0, head_lr_joint=None, mid_eval_step=0, mid_eval_fn=None):
     torch.manual_seed(seed)
     if head_only:
         for p in model.parameters():
@@ -221,6 +279,7 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
             for name, p in model.backbone.named_parameters():
                 if name.startswith("head.") or name.startswith("classifier."):
                     p.requires_grad_(True)
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr)
     else:
         for p in model.parameters():
             p.requires_grad_(True)
@@ -228,8 +287,8 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
             stats = contrastive_loss.freeze_bottom_layers(model.backbone, num_frozen_layers=freeze_bottom_layers)
             print(f"  frozen bottom {stats['frozen_layers']}/{stats['total_layers']} layers "
                   f"(frozen={stats['frozen_params']:,} trainable={stats['trainable_params']:,})", flush=True)
-    params = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=lr)
+        param_groups = build_optimizer_param_groups(model, lr, llrd=llrd, head_lr=head_lr_joint)
+        opt = torch.optim.AdamW(param_groups)
     model.train()
     if encoded is None:
         encoded = _encode_items(tok, [r["record"] for r in rows])
@@ -294,6 +353,9 @@ def train_steps(model, tok, rows, device, steps, batch, lr, head_only=False, see
             step += 1
             if log_every and ((step - 1) % log_every == 0 or step == steps):
                 print(f"  step {step}/{steps} loss {loss:.4f}", flush=True)
+            if mid_eval_step and mid_eval_fn is not None and step == mid_eval_step:
+                mid_eval_fn(model)
+                model.train()
         epoch += 1
     return losses
 
@@ -487,8 +549,9 @@ def run_training(args):
     fold_climb = hillclimb.assign_folds(climb_rows, seed=args.seed)
     y_climb = np.array([r["y"] for r in climb_rows], int)
     row_weights = training_row_weights(climb_rows, repo_balanced_weight=args.repo_balanced_weight,
-                                       downweight_vb_ret=args.downweight_vb_ret)
-    if not (args.repo_balanced_weight or args.downweight_vb_ret):
+                                       downweight_vb_ret=args.downweight_vb_ret,
+                                       lang_balanced_weight=args.lang_balanced_weight)
+    if not (args.repo_balanced_weight or args.downweight_vb_ret or args.lang_balanced_weight):
         row_weights = None
     print(f"pool rows={len(rows)} climb={len(climb_rows)} canary={len(canary_idx)} "
           f"repos={len({r['repo_id'] for r in rows})} pos={int(y_climb.sum())}", flush=True)
@@ -524,9 +587,16 @@ def run_training(args):
         twin_enc_by_id = {str(t["id"]): e for t, e in zip(all_twins, enc_tw)}
         print(f"pre-tokenized {len(all_twins)} contrastive twins in {time.time() - t0:.1f}s", flush=True)
     z_margins = np.zeros((5, len(rows)), np.float32)
+    do_ep1 = bool(args.eval_epoch1 and args.epochs >= 2)
+    z_margins_ep1 = np.zeros((5, len(rows)), np.float32) if do_ep1 else None
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    folds_dir = out / "folds"
+    folds_dir.mkdir(exist_ok=True)
     fold_models, fold_seconds = [], []
     per_fold_train = max(1, int(math.ceil(len(climb_rows) * 4 / 5)))
     steps_full = args.steps or (args.epochs * max(1, math.ceil(per_fold_train / args.batch)))
+    mid_step = (steps_full // args.epochs) if do_ep1 else 0
     for k in range(5):
         train_idx = np.where(fold_climb != k)[0]
         val_idx = np.where(fold_climb == k)[0]
@@ -553,16 +623,28 @@ def run_training(args):
             train_steps(model, tok, train_rows, device, steps=args.head_steps, batch=args.batch,
                         lr=args.head_lr, head_only=True, seed=args.seed + k,
                         log_every=max(1, args.head_steps), encoded=encoded_train)
+        score_idx = np.unique(np.concatenate([climb_idx[fold_climb == k], canary_idx]))
+        score_recs = [records_all[i] for i in score_idx]
+        score_enc = [encoded_all[i] for i in score_idx]
+
+        def _mid_eval(m, _k=k, _sidx=score_idx, _srecs=score_recs, _senc=score_enc):
+            vals1 = margins_all(m, tok, _srecs, device, batch=args.eval_batch, encoded=_senc)
+            z_margins_ep1[_k, _sidx] = vals1
+            if not args.no_save_models:
+                torch.save({kk: (v.detach().to("cpu", dtype=torch.bfloat16) if v.is_floating_point()
+                                 else v.detach().cpu()) for kk, v in m.state_dict().items()},
+                           folds_dir / f"fold{_k}_ep1.pt")
+            print(f"  fold {_k} epoch-1 snapshot saved (step {mid_step})", flush=True)
+
         tr_weights = row_weights[train_idx] if row_weights is not None else None
         losses = train_steps(model, tok, train_rows, device, steps=steps_full, batch=args.batch,
                              lr=args.lr, seed=args.seed + k, log_every=max(1, steps_full // 4),
                              row_weights=tr_weights, encoded=encoded_train,
                              freeze_bottom_layers=args.freeze_bottom_layers,
                              fold_twins=fold_twins, twin_encoded=fold_twin_enc,
-                             margin_weight=args.margin_weight, pairs_per_batch=args.pairs_per_batch)
-        score_idx = np.unique(np.concatenate([climb_idx[fold_climb == k], canary_idx]))
-        score_recs = [records_all[i] for i in score_idx]
-        score_enc = [encoded_all[i] for i in score_idx]
+                             margin_weight=args.margin_weight, pairs_per_batch=args.pairs_per_batch,
+                             llrd=args.llrd, head_lr_joint=args.head_lr_joint,
+                             mid_eval_step=mid_step, mid_eval_fn=_mid_eval if do_ep1 else None)
         vals = margins_all(model, tok, score_recs, device, batch=args.eval_batch, encoded=score_enc)
         z_margins[k, score_idx] = vals
         fold_models.append(model)
@@ -573,12 +655,26 @@ def run_training(args):
               f"elapsed={fold_seconds[-1]:.1f}s", flush=True)
 
     z_oof = np.array([z_margins[fold_climb[j], climb_idx[j]] for j in range(len(climb_rows))], np.float32)
+    w_climb = hillclimb.propensity_weights(climb_rows)
+    if do_ep1:
+        z_oof_ep1 = np.array([z_margins_ep1[fold_climb[j], climb_idx[j]] for j in range(len(climb_rows))], np.float32)
+        (out / "oof_epoch1.json").write_text(json.dumps({
+            "ids": [r["id"] for r in climb_rows], "y": y_climb.tolist(), "fold": fold_climb.tolist(),
+            "sample_weight": w_climb.tolist(), "z_oof": z_oof_ep1.tolist()}))
+        from sklearn.metrics import average_precision_score as _ap
+        ep1_line = f"epoch1 standalone z_oof: unw={_ap(y_climb, z_oof_ep1):.4f} wt={_ap(y_climb, z_oof_ep1, sample_weight=w_climb):.4f}"
+        ep1_langs = {}
+        for _lang in hillclimb.LANGUAGES:
+            _ml = np.array([r["language"] == _lang for r in climb_rows])
+            if _ml.any() and y_climb[_ml].sum() > 0:
+                ep1_langs[_lang] = (round(float(_ap(y_climb[_ml], z_oof_ep1[_ml])), 4),
+                                    round(float(_ap(y_climb[_ml], z_oof_ep1[_ml], sample_weight=w_climb[_ml])), 4))
+        print(f"{ep1_line} langs(u,w)={ep1_langs}", flush=True)
     fusion_params = {"max_depth": int(args.fusion_max_depth), "colsample_bytree": float(args.fusion_colsample)}
     f_margins, _, fusion_models = fusion_fold_margins(climb_rows, z_oof, y_climb, fold_climb,
                                                       params=fusion_params,
                                                       device=args.fusion_device, feature_set=args.feature_set,
                                                       row_weight=row_weights)
-    w_climb = hillclimb.propensity_weights(climb_rows)
     pi_mined = float(y_climb.mean()) if len(y_climb) else 0.0
     pi_mined_weighted = calibrate.weighted_prevalence(y_climb, w_climb)
     rc_mask = np.array([r.get("slice") == "random_control" for r in climb_rows], bool)
@@ -684,6 +780,10 @@ def run_training(args):
             "pair_order": "assertion_first", "test_cap": 768,
             "features": v2_features.feature_names_for(args.feature_set),
             "freeze_bottom_layers": int(args.freeze_bottom_layers),
+            "llrd": float(args.llrd),
+            "head_lr_joint": float(args.head_lr_joint),
+            "lang_balanced_weight": bool(args.lang_balanced_weight),
+            "eval_epoch1": bool(do_ep1),
             "fusion_max_depth": int(args.fusion_max_depth),
             "fusion_colsample": float(args.fusion_colsample),
             "contrastive_twins": str(args.contrastive_twins) if args.contrastive_twins else None,
@@ -766,6 +866,10 @@ def main():
     ap.add_argument("--fusion-colsample", type=float, default=0.5)
     ap.add_argument("--feature-set", choices=("v2_43", "v21_clean", "v22_clean"), default="v2_43")
     ap.add_argument("--freeze-bottom-layers", type=int, default=0)
+    ap.add_argument("--llrd", type=float, default=1.0)
+    ap.add_argument("--head-lr-joint", type=float, default=1e-4)
+    ap.add_argument("--lang-balanced-weight", action="store_true")
+    ap.add_argument("--eval-epoch1", action="store_true")
     ap.add_argument("--contrastive-twins", default=None)
     ap.add_argument("--margin-weight", type=float, default=0.2)
     ap.add_argument("--pairs-per-batch", type=int, default=1)
