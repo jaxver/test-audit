@@ -553,6 +553,7 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
     """Evaluate checked sites, guard credit, marginal unique kills, redundant tests."""
     tests = matrix.tests()
     assert_kills: dict[str, set[str]] = {t: set() for t in tests}
+    unprobed_by_test: dict[str, set[str]] = {t: set() for t in tests}
     reached_sites: dict[str, int] = {t: 0 for t in tests}
     unprobed_cells = 0
     for test_id in tests:
@@ -560,6 +561,7 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
         for site_id, outcome in row.items():
             if outcome == OUTCOME_UNPROBED:
                 unprobed_cells += 1
+                unprobed_by_test[test_id].add(site_id)
             if outcome != OUTCOME_NOT_REACHED:
                 reached_sites[test_id] += 1
             if outcome == OUTCOME_ASSERT_KILL:
@@ -609,6 +611,7 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
         else:
             unreached_sites.append(site_id)
 
+    complete = not matrix.has_unprobed()
     redundancy_valid = all(
         len(
             [
@@ -640,21 +643,28 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
             for t in tests
             if reached_sites[t] > 0 and marginal_unique_assert_kills[t] == 0
         ]
-        clusters: dict[frozenset[str], list[str]] = {}
-        for test_id in tests:
-            key = frozenset(assert_kills[test_id])
-            if key:
-                clusters.setdefault(key, []).append(test_id)
-        symmetric_duplicate_clusters = [
-            group for group in clusters.values() if len(group) >= 2
-        ]
+        if complete:
+            clusters: dict[frozenset[str], list[str]] = {}
+            for test_id in tests:
+                key = frozenset(assert_kills[test_id])
+                if key:
+                    clusters.setdefault(key, []).append(test_id)
+            symmetric_duplicate_clusters = [
+                group for group in clusters.values() if len(group) >= 2
+            ]
+        else:
+            symmetric_duplicate_clusters = None
         strictly_subsumed_tests = []
         for t in tests:
+            if reached_sites[t] <= 0:
+                continue
             for u in tests:
                 if u == t:
                     continue
-                if assert_kills[t] <= assert_kills[u] and (
-                    assert_kills[t] < assert_kills[u] or t > u
+                if (
+                    assert_kills[t] <= assert_kills[u]
+                    and unprobed_by_test[t] <= assert_kills[u]
+                    and (assert_kills[t] < assert_kills[u] or t > u)
                 ):
                     strictly_subsumed_tests.append(t)
                     break
@@ -675,7 +685,7 @@ def evaluate_matrix(matrix: FaultMatrix) -> dict[str, Any]:
         "symmetric_duplicate_clusters": symmetric_duplicate_clusters,
         "strictly_subsumed_tests": strictly_subsumed_tests,
         "reached_sites": reached_sites,
-        "complete": not matrix.has_unprobed(),
+        "complete": complete,
         "redundancy_valid": redundancy_valid,
         "unprobed_cells": unprobed_cells,
     }
@@ -929,8 +939,12 @@ def schedule_dual_axis_probes(
             for t in matrix.tests()
         ):
             continue
-        credited = False
-        for tid in matrix.tests():
+        credited = any(
+            matrix.outcome(t, guard_site.site_id) == OUTCOME_CRASH_KILL
+            and matrix.outcome(t, ret_id) == OUTCOME_ASSERT_KILL
+            for t in matrix.tests()
+        )
+        for tid in inner_orders.get(ret_id, matrix.tests()):
             if credited and mode != "full_attribution":
                 break
             if (
