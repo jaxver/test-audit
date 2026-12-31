@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import tempfile
 import resource
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from nomic_bert_fast import (  # noqa: E402
 )
 import train_cross_student as tc  # noqa: E402
 
-POOL_DEFAULT = os.environ.get("V2_POOL", "/tmp/testaudit-mining/v2_train_pool_v21.jsonl")
+POOL_DEFAULT = os.environ.get("V2_POOL", str(Path(tempfile.gettempdir()) / "test-audit-work" / "v2_train_pool_v21.jsonl"))
 STEPS_PER_FOLD = 1034
 BASELINE_MIN_PER_FOLD = 34.1
 

@@ -30,8 +30,8 @@ if str(SCRIPT_DIR) not in sys.path:
 from holdout_guard import HoldoutGuard  # noqa: E402
 from sac_verdict import attach_sac_metadata, classify_sac, taint_suspicion_score  # noqa: E402
 
-DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", "/tmp/testaudit-mining/target/release/test-audit"))
-DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
+DEFAULT_BIN = Path(os.environ.get("TEST_AUDIT_BIN", Path(__file__).resolve().parents[2] / "target" / "release" / "test-audit"))
+DEFAULT_SCRATCH = Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work"))
 MAX_MUTANTS = 14
 MAX_SUT_SPAN_LINES = 200
 MAX_WHOLE_CLASS_SPAN_LINES = 80

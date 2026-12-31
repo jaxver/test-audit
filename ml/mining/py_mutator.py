@@ -1,7 +1,7 @@
 """Deterministic covered-line Python AST mutator with isolated Docker sandbox.
 
 Strictly read-only with respect to v3/ml/ and v3/repos/:
-- Copies each repository lazily into /tmp/testaudit-mining/work/<repo>.
+- Copies each repository lazily into $TEST_AUDIT_WORK_DIR/work/<repo> (default: <tempdir>/test-audit-work/work/<repo>).
 - Mounts v3/ml/mut/venv/<repo> strictly read-only (:ro).
 - Never mutates v3/ml/mut/work or any primary workspace file.
 - Caps Docker container RAM at 1024 MiB, 2 CPUs, 256 PIDs, no network.
@@ -24,7 +24,7 @@ from typing import Any
 from sac_verdict import classify_sac
 
 DEFAULT_V3_ROOT = Path(os.environ.get("TEST_AUDIT_CORPUS_ROOT", "."))
-DEFAULT_SCRATCH = Path("/tmp/testaudit-mining")
+DEFAULT_SCRATCH = Path(os.environ.get("TEST_AUDIT_WORK_DIR", Path(tempfile.gettempdir()) / "test-audit-work"))
 DEFAULT_DOCKER_IMAGE = os.environ.get("TEST_AUDIT_DOCKER_IMAGE", "postgres:17")
 
 STAGE_CAP = 16

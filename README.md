@@ -4,13 +4,11 @@
 
 Part of [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack).
 
-A local static checker for fast structural sanity checks on tests. It looks for a
-few code shapes, such as an assertion that is always true. It is not a general
-detector of weak or wrong tests, and it misses most of them. It never reads test
-names, comments or formatting, and neither imports nor runs the tests it scans.
-It currently checks Python test files.
+A fast, deterministic Rust CLI for structural test-quality auditing across **Python, C#, TypeScript/TSX, and Rust**. It combines AST static rules, intra-function taint and checked-coverage field slicing, a packaged zero-Python Stage-1 GBDT bundle, diff-scoped assertion-weakening checks, and optional dynamic micro-mutation verification (`--verify`) backed by a pure-Rust Stage-3 mutant ranker.
 
-## Run from a checkout
+It never reads test names, comments, or formatting, and neither imports nor runs scanned tests unless you explicitly pass `--verify`.
+
+## Build & Run
 
 Build the Rust binary (Rust toolchain required; Git for tracked-file discovery):
 
@@ -20,23 +18,53 @@ cargo build --release
 ./target/release/test-audit --root /path/to/project --json
 ```
 
-Or build/install a wheel with `pip install .` (maturin, `bin` bindings) and use
-the `test-audit` command. The Python reference remains runnable with
-`python testaudit.py --root /path/to/project` (Python 3.11+, no runtime
-dependencies). The default root is the current directory. Paths after the
-flags limit a scan to specific files relative to the root.
+Or build/install a wheel with `pip install .` (maturin, `bin` bindings) and invoke `test-audit`. The Python reference remains runnable with `python testaudit.py --root /path/to/project` (Python 3.11+, no runtime dependencies). Conformance is checked with:
 
-Additional modes: `--dump-pairs [--repo-id ID]` emits one JSONL record per
-Python/C# test; `--model-endpoint URL [--model-threshold P]` asks a scoring
-endpoint for extra, audit-only findings (see below). Conformance is checked with
-`python conformance/run.py -- "$PWD/target/release/test-audit"`.
+```sh
+python conformance/run.py -- "$PWD/target/release/test-audit"
+```
+
+## Packaged Zero-Python Bundles (`models/`)
+
+No external server, PyTorch runtime, or scratch directory is required:
+
+| Bundle | Size | Usage |
+| --- | ---: | --- |
+| `models/direct_v221_mono_lang_bundle.json` | `3.0 MiB` | Stage-1 native GBDT (`43` `v22_clean` features + empirical-Bayes per-language Platt offsets). Pass `--model-bundle auto` (or an explicit path; override via `TEST_AUDIT_MODEL_BUNDLE`). |
+| `models/v221_cascade_config.json` | `679 B` | Fixed `climb_cv`-only routing thresholds (`tau_route_block=0.55`, `tau_route_audit=0.20`, `tau_route_balanced=0.15`). |
+| `models/v3_site_ranker_bundle.json` | `202.7 KiB` | Stage-3 pure-Rust mutant ranker (`0.25 * site_gbdt_native + 0.75 * op_freq`, auto-loaded by `--verify`; disable via `TEST_AUDIT_SITE_BUNDLE=off`). |
+
+```sh
+# Zero-Python Stage-1 triage with lazy TreeSHAP reasons
+test-audit --root /path/to/project --model-bundle auto --check --explain
+
+# Suite-level checked-coverage rollup (field slices + field_cov_defined guard)
+test-audit --root /path/to/project --model-bundle auto --suite-rollup --json
+
+# Diff-scoped check: changed tests, impacted SUTs, and BASE->HEAD assertion weakening
+test-audit --root /path/to/project --diff origin/main --json
+test-audit --root /path/to/project --diff staged --check --allow-new
+
+# Stage-3 dynamic micro-mutation referee + RIPR-guided hardening payload
+test-audit --root /path/to/project --model-bundle auto --verify --harden-json harden.json --check
+```
+
+## Key Modes & CLI Flags
+
+- **Default / `--json` / `--check`:** Static rules + JSON output (`path`, `test`, `line`, `rule`, `hint`, `category`). Exit codes: `0` success, `1` blocking finding / baseline violation, `2` tool error.
+- **`--dump-pairs [--repo-id ID]`:** Byte-identical JSONL extraction across Python, C#, TypeScript/TSX, and Rust (`BTreeMap`/`BTreeSet` deterministic ordering, `O(1)` tree-sitter line positions, intra-SUT backward field slices, Pinto assertion/mock metrics, raw `assertion_sites`).
+- **`--model-bundle <PATH|auto> [--explain]`:** Pure-Rust Stage-1 scoring (`direct_v221_mono_lang_bundle.json`), emitting lazy TreeSHAP top reason tags on non-`ok` findings (`--explain` includes all rows).
+- **`--suite-rollup`:** Aggregates per-SUT checked field coverage and branch pressure across sibling tests; requires non-empty `sut_return_fields` (`field_cov_defined`) before suppressing focused-sibling audits.
+- **`--diff <base_ref|staged> [--diff-committed-only] [--diff-strict-sut]`:** Selects modified tests (including pure deletions), tests targeting modified SUTs, and flags 6 BASE→HEAD assertion-weakening transitions.
+- **`--verify [--verify-top-k N] [--verify-cache PATH] [--strict-unverified]`:** Runs isolated `(S, A, C)` micro-mutation refereeing over shortlisted flags using `models/v3_site_ranker_bundle.json` and `ml/mining/schemata_v3.py` (`redundancy_2kill` sound fault matrix).
+- **`--harden-json PATH`:** Emits RIPR-guided hardening guidance (`add_boundary_input`, `verify_side_effect_or_triage_equivalent`, `strengthen_assertion`).
+- **`--model-endpoint URL [--model-threshold P]`:** Optional external scoring endpoint (mutually exclusive with `--model-bundle` and `--dump-pairs`).
 
 ## Rules
 
 Blocking under `--check`:
 
-- `py-cannot-fail`: an assertion that is true whatever the code does
-  (`len(x) >= 0`, `x or True`, `isinstance(x, type(x))`, `assert True`).
+- `py-cannot-fail`: an assertion that is true whatever the code does (`len(x) >= 0`, `x or True`, `isinstance(x, type(x))`, `assert True`).
 - `py-source-grep`: the test reads source text and only probes it.
 - `py-xfail-non-strict`: an xfail that passes whether or not the bug is fixed.
 
@@ -45,67 +73,32 @@ Reported, never blocking:
 - `py-no-assert`: nothing can fail the test.
 - `py-weak-only`: every assertion is a non-null, type or non-empty check.
 
-A test can be weak in ways these rules cannot see. A clean run is not evidence
-that a test suite is good.
-
 ## Optional baseline
 
-Default mode only reports; findings don't change the exit status. To stop
-blocking findings from growing without requiring a cleanup first:
+Default mode only reports; findings don't change the exit status. To stop blocking findings from growing without requiring a cleanup first:
 
 ```sh
 test-audit --update-baseline --allow-new
 test-audit --check
 ```
 
-Review and commit the baseline in the project being scanned. It defaults to
-`.test-audit-baseline.json`; `--baseline PATH` overrides it. The check fails
-when a per-file, per-rule count increases. It also asks you to record reductions
-with `--update-baseline`. Counts do not track individual tests. Exit codes: 0
-success, 1 baseline violation, 2 tool error (including an unreadable file).
+Review and commit `.test-audit-baseline.json` (`--baseline PATH` overrides it). The check fails when a per-file, per-rule count increases and prompts you to record reductions with `--update-baseline`.
 
-## Optional model triage (experimental, opt-in, audit only)
+## Benchmarks
 
-`--model-endpoint URL` is an experimental, opt-in reading aid and never a CI
-blocker for the shipped model. It posts dumped records to `/v1/score`
-(`{"records": [...]}`) and reads back `results` with `file_path`, `test_id`,
-`defect_probability`, `category` and `tier`. `tier` is `audit`, `ok` or
-`block`. `--check` prints `audit` findings as `WARN ... [model-audit]` and
-keeps exit code 0; only a `block` tier fails the check (exit 1), which the
-shipped model never emits. Endpoint failures (connection, timeout, malformed
-response, unknown tier, missing field) exit 2. Report mode lists non-`ok`
-findings as `model-defect` (`--model-threshold P` adds a probability floor,
-default 0; `--json` shows `category: model-audit`).
-
-`--model-endpoint` works with `--check` and report mode, not with
-`--update-baseline` or `--dump-pairs`.
-
-Measured on the locked 614-test holdout (74 defects), the shipped 137M model
-(CodeRankEmbed + XGBoost, trained on 2,363 Python/C#/TypeScript/Rust tests) is
-weak: PR-AUC 0.217 (95% CI 0.138-0.335, prevalence 0.121), and at its frozen
-audit threshold it flags 12 tests with 2 true defects: precision 16.7%, recall
-2.7% (10 false positives). The static rules alone flag 8 tests with 4 true
-defects: precision 50.0%, recall 5.4%. The model adds one true defect and nine
-false positives on top of the rules. Treat model findings as triage hints to
-read, never as proof, and never as a blocker.
-
-`--json` prints findings as a JSON list of `path`, `test`, `line`, `rule`,
-`hint` and `category`.
+- **v2.2.1 sealed holdouts & `climb_cv` bake-off:** [docs/benchmarks_v221.md](docs/benchmarks_v221.md) (`holdout_v2` PR-AUC `0.2356 → 0.5008`, `0` false-positive blocks across `holdout_v2` and `v1_holdout`).
+- **v3.0 checked coverage, matrix soundness, honest 5-fold Stage-3 PMT & determinism:** [docs/benchmarks_v3.md](docs/benchmarks_v3.md)
+  - `sut_return_fields` non-empty `+62.9%` (`100%` slice coverage); `field_cov_defined` halved masked `DELETE` regressions (`6 → 3` Arm 2, `2 → 1` Arm 1) while rescuing `44` `KEEP` FPs.
+  - `--dump-pairs` determinism: `0 / 18,067` differing rows (byte-identical SHA-256).
+  - `schemata_v3.py` `redundancy_2kill`: `38.21%` probes saved with `0` matrix mismatches (`fast_survivor`: `65.52%` saved).
+  - Pure-CPU `0.25 * site_gbdt_native + 0.75 * op_freq`: `0.7405` MRR / `0.5922` Hit@1 / `1.934` probes (`-38.7%` vs naive XMT `3.157`), `max_abs_diff = 5.551e-17` Rust-vs-Python parity at `0.021 ms/site` (debug).
+  - Deterministic Wave B/C layers: Rotten Green `9/9` (`0/4` FP), PIE/RIPR `9/9`, `--diff` weakening `8/8` across 4 languages (`0/3` benign FP), `order_probe.py` `27/27` stable (`0` FP, `1/1` planted victim caught).
 
 ## Scope and limits
 
-- Rules are heuristic. Assertion helpers the scanner cannot resolve can produce
-  false positives.
-- Scan a trusted checkout. The checker reads source files on disk, does not
-  modify tests and uploads nothing, unless you pass `--model-endpoint`: that
-  sends test and production code for scanned tests to the URL you give. The
-  shipped model's holdout precision is 16.7% at 2.7% recall; it is a reading aid
-  only.
-
-`tools/mutation_evidence.py` is a separate offline helper that reads mutation
-reports. The CLI does not use it.
-
-Run the scanner's synthetic regression tests with `python -m pytest`.
+- Static rules are heuristic; unresolved assertion helpers can produce false positives.
+- Scan a trusted checkout. Nothing is uploaded unless you explicitly pass `--model-endpoint`.
+- Run Rust checks with `cargo test` and Python suites with `python -m unittest discover` across `ml/mining/tests`, `ml/v2/tests`, and `ml/v3/tests`.
 
 ## Related
 

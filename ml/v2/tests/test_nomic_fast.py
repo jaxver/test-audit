@@ -3,6 +3,7 @@ import argparse
 import glob
 import json
 import os
+import tempfile
 import subprocess
 import sys
 import types
@@ -29,7 +30,7 @@ from backbones.nomic_bert_fast import (  # noqa: E402
 )
 import v2_features  # noqa: E402
 
-POOL_DEFAULT = os.environ.get("NOMIC_FAST_POOL", "/tmp/testaudit-mining/v2_train_pool_v21.jsonl")
+POOL_DEFAULT = os.environ.get("NOMIC_FAST_POOL", str(Path(tempfile.gettempdir()) / "test-audit-work" / "v2_train_pool_v21.jsonl"))
 
 
 def snapshot(repo_id="nomic-ai/CodeRankEmbed"):

@@ -375,3 +375,29 @@ fn v22_bundle_offsets_and_language_tau_drive_cli_score_and_shap() {
     assert!(text.contains(&format!("probability {:.3}", p_add)), "{}", text);
     assert!(text.contains(&format!("probability {:.3}", p_reflect)), "{}", text);
 }
+
+#[test]
+fn model_bundle_auto_loads_packaged_bundle() {
+    let dir = fixture("bundle_auto");
+    fs::write(dir.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+    fs::write(
+        dir.join("tests/test_calc.py"),
+        "from calc import add\ndef test_add():\n    assert add(1, 2) == 3\n",
+    )
+    .unwrap();
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .arg("--root")
+        .arg(dir.to_str().unwrap())
+        .args(["--json", "--model-bundle", "auto", "tests/test_calc.py"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+}
