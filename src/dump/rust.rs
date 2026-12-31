@@ -998,7 +998,6 @@ fn collect_rust_tests_in_container(
                 }
                 let signals = collect_rust_signals(child, &inlined_helpers, &attrs, src);
                 let span = fn_span_with_attrs(child);
-                let assertion_sites = super::extract_assertion_sites("rust", path, src, span);
                 out.push(RustTestRaw {
                     file_path: path.to_string(),
                     test_id,
@@ -1016,7 +1015,7 @@ fn collect_rust_tests_in_container(
                     bindings: bindings.clone(),
                     wildcards: wildcards.clone(),
                     signals,
-                    assertion_sites,
+                    assertion_sites: Vec::new(),
                 });
             }
             _ => {}
@@ -1176,6 +1175,7 @@ pub(super) fn collect_records(
             continue;
         };
         let comments = collect_node_ranges_multi(tree.root_node(), &["line_comment", "block_comment"]);
+        let start_len = raw_tests.len();
         collect_rust_tests_in_container(
             tree.root_node(),
             &src,
@@ -1187,6 +1187,19 @@ pub(super) fn collect_records(
             &[],
             &mut raw_tests,
         );
+        let assert_root = tree.root_node();
+        let assert_helpers = super::collect_assertion_helpers("rust", assert_root, &src);
+        for raw in &mut raw_tests[start_len..] {
+            let span = raw.span;
+            raw.assertion_sites = super::extract_assertion_sites_in_tree(
+                "rust",
+                path,
+                &src,
+                assert_root,
+                span,
+                &assert_helpers,
+            );
+        }
     }
 
     let mut records = Vec::with_capacity(raw_tests.len());
@@ -1307,6 +1320,19 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         &[],
         &mut raw_tests,
     );
+    let assert_root = tree.root_node();
+    let assert_helpers = super::collect_assertion_helpers("rust", assert_root, src);
+    for raw in &mut raw_tests {
+        let span = raw.span;
+        raw.assertion_sites = super::extract_assertion_sites_in_tree(
+            "rust",
+            file_path,
+            src,
+            assert_root,
+            span,
+            &assert_helpers,
+        );
+    }
     let mut records = Vec::with_capacity(raw_tests.len());
     for raw in &raw_tests {
         let resolved_sut: Vec<SutEntry> = Vec::new();

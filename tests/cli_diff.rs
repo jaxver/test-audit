@@ -265,6 +265,7 @@ fn diff_assertion_weakening_detected_in_check_and_json() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("[diff-assertion-weakened]"), "stdout={stdout}");
+    assert_eq!(stdout.matches("[diff-assertion-weakened]").count(), 2, "no redundant WARN lines: {stdout}");
     assert!(stdout.contains("test_value"), "stdout={stdout}");
     assert!(stdout.contains("test_raises"), "stdout={stdout}");
 
@@ -301,5 +302,31 @@ fn diff_assertion_legit_refactor_has_no_weakening_false_positive() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
     assert!(!stdout.contains("[diff-assertion-weakened]"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_base_extraction_seeds_sut_context_from_all_same_file_records() {
+    let dir = git_repo("seed-sut");
+    fs::write(dir.join("src/calc.py"), "def compute(x):\n    return x + 1\n").unwrap();
+    fs::write(
+        dir.join("tests/test_pair.py"),
+        "from calc import compute\n\ndef test_keep():\n    assert compute(1) == 2\n\ndef test_mock():\n    assert compute(2) == 3\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("tests/test_pair.py"),
+        "from calc import compute\n\ndef test_keep():\n    assert compute(1) == 2\n\ndef test_mock():\n    m = MagicMock(return_value=3)\n    assert m() == 3\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("[diff-assertion-weakened] test_mock"), "stdout={stdout}");
+    assert!(!stdout.contains("[diff-assertion-weakened] test_keep"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
