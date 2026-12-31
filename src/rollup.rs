@@ -29,6 +29,8 @@ pub struct SutRollupFinding {
     pub sut_symbol: String,
     pub test_count: usize,
     pub field_cov: f64,
+    #[serde(default)]
+    pub field_cov_defined: bool,
     pub branch_pressure: f64,
     pub unobserved_fields: Vec<String>,
     pub max_defect_probability: f64,
@@ -80,7 +82,8 @@ pub fn rollup_by_sut(items: &[(&DumpRecord, &ModelFinding)], cfg: &RollupConfig)
             let taint = &record.taint_signals;
             f_ret.extend(taint.sut_return_fields.iter().cloned());
             union_obs.extend(taint.observed_return_fields.iter().cloned());
-            sum_value_asserts += taint.sut_ret_value_assert_count;
+            sum_value_asserts += taint.sut_ret_value_assert_count
+                + taint.sut_stateful_observer_assert_count;
             sut_branch_count = sut_branch_count.max(taint.sut_branch_count);
             max_probability = Some(match max_probability {
                 Some(cur) => cur.max(finding.defect_probability),
@@ -89,8 +92,9 @@ pub fn rollup_by_sut(items: &[(&DumpRecord, &ModelFinding)], cfg: &RollupConfig)
             member_test_ids.insert(finding.test_id.clone());
         }
         let covered_in_ret = f_ret.intersection(&union_obs).count();
-        let field_cov = if f_ret.is_empty() {
-            1.0
+        let field_cov_defined = !f_ret.is_empty();
+        let field_cov = if !field_cov_defined {
+            0.0
         } else {
             covered_in_ret as f64 / f_ret.len() as f64
         };
@@ -120,6 +124,7 @@ pub fn rollup_by_sut(items: &[(&DumpRecord, &ModelFinding)], cfg: &RollupConfig)
                 sut_symbol: symbol,
                 test_count: member_test_ids.len(),
                 field_cov,
+                field_cov_defined,
                 branch_pressure,
                 unobserved_fields,
                 max_defect_probability: max_probability.unwrap_or(0.0),
@@ -310,5 +315,67 @@ mod tests {
         assert_eq!(s.field_cov, 0.25);
         assert_eq!(s.unobserved_fields, vec!["currency", "discount", "tax"]);
     }
-}
+    #[test]
+    fn branch_pressure_includes_stateful_observer_asserts() {
+        let fields = ["total", "tax"];
+        let mut a = rec(
+            "t1",
+            Some("src/order.rs"),
+            Some("Order.summary"),
+            &fields,
+            &["total", "tax"],
+            0,
+            2,
+            &[],
+        );
+        a.taint_signals.sut_stateful_observer_assert_count = 2;
+        let fa = finding("t1", "audit", 0.6, "model-audit");
+        let items = vec![(&a, &fa)];
+        let report = rollup_by_sut(&items, &RollupConfig::default());
+        assert_eq!(report.sut_findings.len(), 1);
+        let s = &report.sut_findings[0];
+        assert!((s.branch_pressure - 1.0).abs() < 1e-9, "{:?}", s);
+    }
 
+    #[test]
+    fn empty_sut_return_fields_are_conservative_and_undefined() {
+        let a = rec(
+            "t1",
+            Some("src/order.rs"),
+            Some("Order.summary"),
+            &[],
+            &[],
+            2,
+            2,
+            &[],
+        );
+        let b = rec(
+            "t2",
+            Some("src/order.rs"),
+            Some("Order.summary"),
+            &[],
+            &[],
+            2,
+            2,
+            &[],
+        );
+        let fa = finding("t1", "audit", 0.6, "model-audit");
+        let fb = finding("t2", "audit", 0.6, "model-audit");
+        let items = vec![(&a, &fa), (&b, &fb)];
+        let report = rollup_by_sut(&items, &RollupConfig::default());
+        assert_eq!(report.suppressed_count, 0);
+        assert_eq!(report.retained_findings.len(), 2);
+        let s = &report.sut_findings[0];
+        assert_eq!(s.field_cov, 0.0);
+        assert!(!s.field_cov_defined);
+    }
+
+    #[test]
+    fn field_cov_defined_defaults_false_for_legacy_json() {
+        let legacy = r#"{"sut_key":"src/order.rs::Order.summary","sut_file_path":"src/order.rs","sut_symbol":"Order.summary","test_count":1,"field_cov":1.0,"branch_pressure":1.0,"unobserved_fields":[],"max_defect_probability":0.5,"member_test_ids":["t1"]}"#;
+        let parsed: SutRollupFinding = serde_json::from_str(legacy).expect("legacy rollup json");
+        assert!(!parsed.field_cov_defined);
+        assert_eq!(parsed.field_cov, 1.0);
+    }
+
+}
