@@ -69,6 +69,10 @@ pub struct CompactTree {
     pub split_indices: Vec<i32>,
     pub split_conditions: Vec<f64>,
     pub default_left: Vec<i32>,
+    #[serde(default)]
+    pub base_weights: Vec<f64>,
+    #[serde(default)]
+    pub sum_hessian: Vec<f64>,
 }
 
 fn de_opt_tau<'de, D>(d: D) -> Result<Option<f64>, D::Error>
@@ -188,6 +192,75 @@ impl NativeModel {
         "ok"
     }
 
+    pub fn raw_tree_shap_fold(&self, fold_idx: usize, features: &[f32; 36]) -> ([f64; 36], f64) {
+        let m = &self.bundle.models[fold_idx];
+        let mut phi = [0.0f64; 36];
+        if m.trees.iter().any(|t| t.sum_hessian.len() != t.left_children.len()) {
+            return (phi, self.margin(fold_idx, features));
+        }
+        let mut max_nodes = 1usize;
+        for t in &m.trees {
+            max_nodes = max_nodes.max(t.left_children.len());
+        }
+        let mut path_buf = vec![PathElement::default(); (max_nodes + 1) * (max_nodes + 2) / 2 + max_nodes + 4];
+        let mut expected_sum = 0.0f64;
+        for t in &m.trees {
+            if t.left_children.is_empty() {
+                continue;
+            }
+            expected_sum += tree_expected_value(t, 0);
+            tree_shap(t, features, 0, 0, &mut path_buf, 0, 1.0, 1.0, -1, &mut phi);
+        }
+        (phi, self.base_margins[fold_idx] + expected_sum)
+    }
+
+    pub fn explain_record(&self, rec: &DumpRecord, top_k: usize) -> NativeExplanation {
+        let feats = extract_v21_clean_features(rec);
+        let mut x = [0f32; 36];
+        for (i, &src_idx) in self.feature_map.iter().enumerate() {
+            x[i] = feats[src_idx];
+        }
+        let n_folds = self.bundle.models.len();
+        let mut phi = [0.0f64; 36];
+        let mut bias = 0.0f64;
+        let mut prob_sum = 0.0f64;
+        for k in 0..n_folds {
+            let cal = &self.bundle.calibrators[k];
+            let fold_margin = self.margin(k, &x);
+            prob_sum += 1.0 / (1.0 + (-(cal.coef * fold_margin + cal.intercept)).exp());
+            let (pk, bk) = self.raw_tree_shap_fold(k, &x);
+            for j in 0..36 {
+                phi[j] += cal.coef * pk[j];
+            }
+            bias += cal.coef * bk + cal.intercept;
+        }
+        let probability = prob_sum / n_folds as f64;
+        let tier = self.tier_for(&rec.language, probability).to_string();
+        let inv = 1.0 / n_folds as f64;
+        for v in phi.iter_mut() {
+            *v *= inv;
+        }
+        bias *= inv;
+        let contributions: Vec<FeatureContribution> = (0..36)
+            .map(|j| {
+                let canonical = self.feature_map[j];
+                FeatureContribution {
+                    feature: self
+                        .bundle
+                        .feature_names
+                        .get(j)
+                        .cloned()
+                        .unwrap_or_else(|| V21_CLEAN_FEATURE_NAMES[canonical].to_string()),
+                    label: V21_REASON_LABELS[canonical].to_string(),
+                    value: x[j],
+                    contribution: phi[j],
+                }
+            })
+            .collect();
+        let top_reasons = positive_top_reasons(&contributions, top_k);
+        NativeExplanation { probability, tier, bias, contributions, top_reasons }
+    }
+
     pub fn evaluate(&self, records: &[DumpRecord]) -> Vec<ModelFinding> {
         records.iter().map(|rec| {
             let p = self.score_record(rec);
@@ -201,6 +274,231 @@ impl NativeModel {
             }
         }).collect()
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Exact Lundberg TreeSHAP (Algorithm 2) + human-readable reason codes
+// ---------------------------------------------------------------------------
+
+const V21_REASON_LABELS: [&str; 36] = [
+    "assertions", "mock_setups", "mock_verifies", "cannot_fail",
+    "strong_asserts", "weak_asserts", "value_asserts", "raises_tested",
+    "unchecked_raises", "always_true", "try_swallow", "strong_ratio",
+    "weak_ratio", "raises_ratio", "unasserted_calls", "n_stmts",
+    "has_helpers", "has_sut_code", "sut_symbol_ratio", "mock_targets_sut",
+    "mock_targets_ratio", "assert_mentions_sut", "assert_mentions_ratio",
+    "ident_jaccard", "ident_overlap", "mock_passthrough_count",
+    "mock_passthrough", "untouched_literal", "sut_return_value",
+    "smoke_only_oracle", "mock_targets_sut_resolved", "verify_only_oracle",
+    "sut_return_arity", "ret_value_per_branch", "asserts_per_sut_line",
+    "test_to_sut_ratio",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeatureContribution {
+    pub feature: String,
+    pub label: String,
+    pub value: f32,
+    pub contribution: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeExplanation {
+    pub probability: f64,
+    pub tier: String,
+    pub bias: f64,
+    pub contributions: Vec<FeatureContribution>,
+    pub top_reasons: Vec<FeatureContribution>,
+}
+
+pub fn format_reasons(reasons: &[FeatureContribution]) -> String {
+    reasons
+        .iter()
+        .map(|r| format!("{} ({:+.2})", r.label, r.contribution))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn positive_top_reasons(contributions: &[FeatureContribution], top_k: usize) -> Vec<FeatureContribution> {
+    let mut top: Vec<FeatureContribution> = contributions
+        .iter()
+        .filter(|c| c.contribution > 0.0)
+        .cloned()
+        .collect();
+    top.sort_by(|a, b| {
+        b.contribution
+            .total_cmp(&a.contribution)
+            .then_with(|| a.feature.cmp(&b.feature))
+    });
+    top.truncate(top_k);
+    top
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PathElement {
+    pub feature_index: i32,
+    pub zero_fraction: f64,
+    pub one_fraction: f64,
+    pub pweight: f64,
+}
+
+fn extend_path(
+    path: &mut [PathElement],
+    unique_depth: usize,
+    zero_fraction: f64,
+    one_fraction: f64,
+    feature_index: i32,
+) {
+    path[unique_depth].feature_index = feature_index;
+    path[unique_depth].zero_fraction = zero_fraction;
+    path[unique_depth].one_fraction = one_fraction;
+    path[unique_depth].pweight = if unique_depth == 0 { 1.0 } else { 0.0 };
+    for i in (0..unique_depth).rev() {
+        path[i + 1].pweight += one_fraction * path[i].pweight * (i + 1) as f64
+            / (unique_depth + 1) as f64;
+        path[i].pweight = zero_fraction * path[i].pweight * (unique_depth - i) as f64
+            / (unique_depth + 1) as f64;
+    }
+}
+
+fn unwind_path(path: &mut [PathElement], unique_depth: usize, path_index: usize) {
+    let one_fraction = path[path_index].one_fraction;
+    let zero_fraction = path[path_index].zero_fraction;
+    let mut next_one_portion = path[unique_depth].pweight;
+    for i in (0..unique_depth).rev() {
+        if one_fraction != 0.0 {
+            let tmp = path[i].pweight;
+            path[i].pweight = next_one_portion * (unique_depth + 1) as f64
+                / ((i + 1) as f64 * one_fraction);
+            next_one_portion = tmp
+                - path[i].pweight * zero_fraction * (unique_depth - i) as f64
+                    / (unique_depth + 1) as f64;
+        } else {
+            path[i].pweight = path[i].pweight * (unique_depth + 1) as f64
+                / (zero_fraction * (unique_depth - i) as f64);
+        }
+    }
+    for i in path_index..unique_depth {
+        path[i].feature_index = path[i + 1].feature_index;
+        path[i].zero_fraction = path[i + 1].zero_fraction;
+        path[i].one_fraction = path[i + 1].one_fraction;
+    }
+}
+
+fn unwound_path_sum(path: &[PathElement], unique_depth: usize, path_index: usize) -> f64 {
+    let one_fraction = path[path_index].one_fraction;
+    let zero_fraction = path[path_index].zero_fraction;
+    let mut next_one_portion = path[unique_depth].pweight;
+    let mut total = 0.0;
+    if one_fraction != 0.0 {
+        for i in (0..unique_depth).rev() {
+            let tmp = next_one_portion / ((i + 1) as f64 * one_fraction);
+            total += tmp;
+            next_one_portion = path[i].pweight - tmp * zero_fraction * (unique_depth - i) as f64;
+        }
+    } else {
+        for i in (0..unique_depth).rev() {
+            total += path[i].pweight / (zero_fraction * (unique_depth - i) as f64);
+        }
+    }
+    total * (unique_depth + 1) as f64
+}
+
+fn tree_expected_value(tree: &CompactTree, node: usize) -> f64 {
+    let left = tree.left_children[node];
+    if left == -1 {
+        return tree.split_conditions[node];
+    }
+    let l = left as usize;
+    let r = tree.right_children[node] as usize;
+    let lw = tree.sum_hessian[l];
+    let rw = tree.sum_hessian[r];
+    let lv = tree_expected_value(tree, l);
+    let rv = tree_expected_value(tree, r);
+    if lw == 0.0 && rw == 0.0 {
+        0.0
+    } else {
+        (lw * lv + rw * rv) / (lw + rw)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_shap(
+    tree: &CompactTree,
+    x: &[f32],
+    node: usize,
+    unique_depth: usize,
+    path_buf: &mut [PathElement],
+    parent_ptr: usize,
+    parent_zero_fraction: f64,
+    parent_one_fraction: f64,
+    parent_feature_index: i32,
+    phi: &mut [f64; 36],
+) {
+    let ptr = parent_ptr + unique_depth + 1;
+    path_buf.copy_within(parent_ptr..parent_ptr + unique_depth + 1, ptr);
+    extend_path(&mut path_buf[ptr..], unique_depth, parent_zero_fraction, parent_one_fraction, parent_feature_index);
+
+    let split_index = tree.split_indices[node];
+    if tree.left_children[node] == -1 {
+        let leaf_value = tree.split_conditions[node];
+        for i in 1..=unique_depth {
+            let w = unwound_path_sum(&path_buf[ptr..], unique_depth, i);
+            let el = path_buf[ptr + i];
+            if el.feature_index >= 0 {
+                let f = el.feature_index as usize;
+                if f < 36 {
+                    phi[f] += w * (el.one_fraction - el.zero_fraction) * leaf_value;
+                }
+            }
+        }
+        return;
+    }
+
+    let feat = split_index as usize;
+    let val = x[feat];
+    let go_left = if val.is_nan() {
+        tree.default_left[node] != 0
+    } else {
+        val < tree.split_conditions[node] as f32
+    };
+    let (hot, cold) = if go_left {
+        (tree.left_children[node] as usize, tree.right_children[node] as usize)
+    } else {
+        (tree.right_children[node] as usize, tree.left_children[node] as usize)
+    };
+    let node_weight = tree.sum_hessian[node];
+    let hot_zero_fraction = tree.sum_hessian[hot] / node_weight;
+    let cold_zero_fraction = tree.sum_hessian[cold] / node_weight;
+
+    let mut incoming_zero_fraction = 1.0f64;
+    let mut incoming_one_fraction = 1.0f64;
+    let mut depth = unique_depth;
+    let mut path_index = 0usize;
+    while path_index <= depth {
+        if path_buf[ptr + path_index].feature_index == split_index {
+            break;
+        }
+        path_index += 1;
+    }
+    if path_index != depth + 1 {
+        incoming_zero_fraction = path_buf[ptr + path_index].zero_fraction;
+        incoming_one_fraction = path_buf[ptr + path_index].one_fraction;
+        unwind_path(&mut path_buf[ptr..], depth, path_index);
+        depth -= 1;
+    }
+
+    tree_shap(
+        tree, x, hot, depth + 1, path_buf, ptr,
+        hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction,
+        split_index, phi,
+    );
+    tree_shap(
+        tree, x, cold, depth + 1, path_buf, ptr,
+        cold_zero_fraction * incoming_zero_fraction, 0.0,
+        split_index, phi,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -777,6 +1075,145 @@ mod tests {
             let f = extract_v21_clean_features_f64(rec);
             let parts: Vec<String> = f.iter().map(|v| format!("{}", v)).collect();
             println!("FEATURES {{\"i\":{},\"f\":[{}]}}", i, parts.join(","));
+        }
+    }
+
+    fn legacy_bundle_json() -> String {
+        let names: Vec<String> = V21_CLEAN_FEATURE_NAMES.iter().map(|s| s.to_string()).collect();
+        serde_json::json!({
+            "schema_version": 2,
+            "feature_names": names,
+            "calibrators": [{"kind": "platt", "coef": 1.0, "intercept": 0.0}],
+            "models": [{
+                "base_score": 0.5,
+                "trees": [{
+                    "left_children": [-1],
+                    "right_children": [-1],
+                    "split_indices": [0],
+                    "split_conditions": [0.25],
+                    "default_left": [0]
+                }]
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn legacy_bundle_degrades_without_shap_fields() {
+        let bundle: NativeBundle = serde_json::from_str(&legacy_bundle_json()).expect("parse legacy bundle");
+        assert!(bundle.models[0].trees[0].base_weights.is_empty());
+        assert!(bundle.models[0].trees[0].sum_hessian.is_empty());
+        let model = NativeModel::from_bundle(bundle).expect("model");
+        let x = [0.0f32; 36];
+        let (phi, bias) = model.raw_tree_shap_fold(0, &x);
+        assert_eq!(phi, [0.0f64; 36]);
+        assert_eq!(bias, model.margin(0, &x));
+
+        let rec: DumpRecord = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "repo_id": "r",
+            "test_id": "t",
+            "test_selector": "s",
+            "language": "python",
+            "file_path": "t.py",
+            "span": [1, 1],
+            "test_code_normalized": "def test_x():\n    assert f(1) == 1\n",
+            "static_signals": {
+                "assertions": 1,
+                "mock_setups": 0,
+                "mock_verifies": 0,
+                "cannot_fail": false
+            }
+        }))
+        .expect("record");
+        let ex = model.explain_record(&rec, 5);
+        assert_eq!(ex.contributions.len(), 36);
+        assert!(ex.contributions.iter().all(|c| c.contribution == 0.0));
+        assert!(ex.top_reasons.is_empty());
+        assert_eq!(ex.bias, 0.25);
+        assert!((ex.probability - 1.0 / (1.0 + (-0.25f64).exp())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn format_reasons_and_positive_top_reasons() {
+        let reasons = vec![
+            FeatureContribution {
+                feature: "taint_sut_ret_smoke_count".into(),
+                label: "smoke_only_oracle".into(),
+                value: 1.0,
+                contribution: 0.41,
+            },
+            FeatureContribution {
+                feature: "taint_sut_return_arity_vs_asserted".into(),
+                label: "sut_return_arity".into(),
+                value: 1.0,
+                contribution: 0.29,
+            },
+        ];
+        assert_eq!(
+            format_reasons(&reasons),
+            "smoke_only_oracle (+0.41), sut_return_arity (+0.29)"
+        );
+        let contribs = vec![
+            FeatureContribution { feature: "b".into(), label: "b".into(), value: 0.0, contribution: 0.5 },
+            FeatureContribution { feature: "a".into(), label: "a".into(), value: 0.0, contribution: 0.5 },
+            FeatureContribution { feature: "c".into(), label: "c".into(), value: 0.0, contribution: 0.9 },
+            FeatureContribution { feature: "d".into(), label: "d".into(), value: 0.0, contribution: 0.0 },
+            FeatureContribution { feature: "e".into(), label: "e".into(), value: 0.0, contribution: -0.3 },
+        ];
+        let top = positive_top_reasons(&contribs, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].feature, "c");
+        assert_eq!(top[1].feature, "a");
+        assert_eq!(positive_top_reasons(&contribs, 10).len(), 3);
+    }
+
+    #[test]
+    #[ignore]
+    fn shap_parity_from_env() {
+        let bundle = std::env::var("TEST_NATIVE_BUNDLE").expect("TEST_NATIVE_BUNDLE");
+        let input = std::env::var("TEST_PARITY_INPUT").expect("TEST_PARITY_INPUT");
+        let model = NativeModel::from_path(Path::new(&bundle)).expect("load bundle");
+        let text = fs::read_to_string(&input).expect("read input");
+        let recs: Vec<DumpRecord> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("DumpRecord line"))
+            .collect();
+        for (i, rec) in recs.iter().enumerate() {
+            let feats = extract_v21_clean_features(rec);
+            let mut x = [0f32; 36];
+            for (j, &src_idx) in model.feature_map.iter().enumerate() {
+                x[j] = feats[src_idx];
+            }
+            for k in 0..model.bundle.models.len() {
+                let (phi, bias) = model.raw_tree_shap_fold(k, &x);
+                let parts: Vec<String> = phi
+                    .iter()
+                    .map(|v| format!("{}", v))
+                    .chain(std::iter::once(format!("{}", bias)))
+                    .collect();
+                println!("SHAP {{\"i\":{},\"fold\":{},\"c\":[{}]}}", i, k, parts.join(","));
+            }
+            let ex = model.explain_record(rec, 3);
+            let reasons = format_reasons(&ex.top_reasons).replace('"', "'");
+            println!(
+                "REASONS {{\"i\":{},\"probability\":{:.12},\"reasons\":\"{}\"}}",
+                i, ex.probability, reasons
+            );
+        }
+        if let Ok(bench) = std::env::var("TEST_BENCH_ITERS") {
+            let n: usize = bench.parse().unwrap_or(500);
+            let t0 = Instant::now();
+            let mut acc = 0.0f64;
+            for k in 0..n {
+                acc += model.explain_record(&recs[k % recs.len()], 3).probability;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "SHAP_BENCH {{\"n\":{},\"ms\":{:.3},\"ms_per_test\":{:.4},\"tests_per_s\":{:.1},\"acc\":{:.6}}}",
+                n, ms, ms / n as f64, n as f64 / (ms / 1000.0), acc
+            );
         }
     }
 }
