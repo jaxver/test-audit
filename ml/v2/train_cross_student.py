@@ -371,17 +371,25 @@ def run_training(args):
     pi_mined_weighted = calibrate.weighted_prevalence(y_climb, w_climb)
     rc_mask = np.array([r.get("slice") == "random_control" for r in climb_rows], bool)
     pi_rc = float(y_climb[rc_mask].mean()) if rc_mask.any() else None
-    prior_delta = calibrate.bayes_prior_shift(pi_mined, pi_rc)
+    prior_delta = calibrate.bayes_prior_shift(pi_mined_weighted, pi_rc)
     oof_p, ens_p, cals = calibrate.calibrate_ensemble(
-        f_margins, y_climb, fold_climb, method=args.calibration,
-        sample_weight=w_climb, pi_nat=pi_rc if args.calibration == "platt" else None,
+        f_margins, y_climb, fold_climb, method=args.calibration, sample_weight=w_climb, pi_nat=None,
     )
+    rc_check = calibrate.random_control_check(y_climb, oof_p, climb_rows, tol=0.015)
+    if args.calibration == "platt" and not rc_check["pass"]:
+        raise AssertionError(f"random_control calibration check failed: {rc_check}")
+    tail_check = calibrate.reliability_tail(y_climb, oof_p, threshold=0.70)
     thresholds = calibrate.thresholds_for_oof({"p": oof_p, "y": y_climb, "fold": fold_climb,
                                                "sample_weight": w_climb})
     thresholds.update({
         "pi_mined": pi_mined, "pi_mined_weighted": pi_mined_weighted, "pi_random_control": pi_rc,
         "prior_shift_bayes_intercept": prior_delta,
-        "prior_shift_applied": bool(args.calibration == "platt" and prior_delta != 0.0),
+        "prior_shift_applied": False,
+        "prior_shift_diagnostic_only": True,
+        "random_control_check": rc_check,
+        "random_control_mean_p": rc_check["mean_p"],
+        "random_control_gap": rc_check["gap"],
+        "tail_gt_070": tail_check,
         "sample_weighted_platt": bool(args.calibration == "platt"),
     })
     metrics = report_block("climb_oof", climb_rows, oof_p, y_climb)
@@ -443,7 +451,10 @@ def run_training(args):
                 "method": args.calibration, "sample_weighted_platt": args.calibration == "platt",
                 "pi_mined": pi_mined, "pi_mined_weighted": pi_mined_weighted, "pi_random_control": pi_rc, "pi_nat": pi_rc,
                 "prior_shift_bayes_intercept": prior_delta,
-                "prior_shift_applied": bool(args.calibration == "platt" and prior_delta != 0.0),
+                "prior_shift_applied": False,
+                "prior_shift_diagnostic_only": True,
+                "random_control_check": rc_check,
+                "tail_gt_070": tail_check,
                 "tier": thresholds.get("tier"), "tau_block": thresholds.get("tau_block"),
                 "tau_audit": thresholds.get("tau_audit"),
                 "weighted_precision": thresholds.get("weighted_precision"),
