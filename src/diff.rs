@@ -356,7 +356,13 @@ fn cs_exception_specs(code: &str) -> Vec<(Option<String>, bool)> {
             }
         }
         let parts = split_args_top(&args);
-        let tail_after = &code[(i + args.len() + 2).min(code.len())..(i + args.len() + 90).min(code.len())];
+        let after_close = i + args.len() + 2;
+        let tail_after: String = code
+            .get(after_close..)
+            .unwrap_or("")
+            .chars()
+            .take(90)
+            .collect();
         let specific = tail_after.trim_start().starts_with(".WithMessage")
             || tail_after.contains(".WithMessage(")
             || parts.iter().skip(1).any(|p| p.trim().starts_with('"') || p.trim().starts_with('/'));
@@ -387,10 +393,15 @@ fn ts_exception_specs(code: &str) -> Vec<(Option<String>, bool)> {
             out.push((None, true));
         } else {
             let exc = ident_prefix(first);
-            let specific = parts.iter().skip(1).any(|p| {
-                let t = p.trim();
-                !t.is_empty() && (t.starts_with('"') || t.starts_with('\'') || t.starts_with('/'))
-            });
+            let first_has_message = first.contains('"')
+                || first.contains('\'')
+                || first.contains('\x60')
+                || first.contains('/');
+            let specific = first_has_message
+                || parts.iter().skip(1).any(|p| {
+                    let t = p.trim();
+                    !t.is_empty() && (t.starts_with('"') || t.starts_with('\'') || t.starts_with('/'))
+                });
             out.push((exc, specific));
         }
     }
@@ -435,6 +446,31 @@ fn is_generic_exception(name: &Option<String>) -> bool {
     )
 }
 
+fn exc_type_short(s: &str) -> &str {
+    s.rsplit('.').next().unwrap_or(s).rsplit("::").next().unwrap_or(s)
+}
+
+fn spec_satisfies(base: &(Option<String>, bool), head: &(Option<String>, bool)) -> bool {
+    let (bt, bm) = base;
+    let (ht, hm) = head;
+    if *bm && !*hm {
+        return false;
+    }
+    match bt {
+        None => true,
+        Some(b) => {
+            if is_generic_exception(&Some(b.clone())) {
+                return ht.is_some();
+            }
+            let Some(h) = ht else { return false; };
+            if is_generic_exception(ht) {
+                return false;
+            }
+            exc_type_short(b) == exc_type_short(h)
+        }
+    }
+}
+
 pub fn detect_assertion_weakening(
     base_records: &[DumpRecord],
     head_records: &[DumpRecord],
@@ -468,21 +504,18 @@ pub fn detect_assertion_weakening(
         if head_val < base_val && (head_smoke > base_smoke || newly_weak_only) {
             reasons.push("exact_to_presence".to_string());
         }
+        let mut used = vec![false; head_specs.len()];
         let mut exc_broadened = false;
-        for i in 0..base_specs.len().min(head_specs.len()) {
-            let (bt, bm) = &base_specs[i];
-            let (ht, hm) = &head_specs[i];
-            if bt.as_deref().is_some_and(|_| !is_generic_exception(bt)) && is_generic_exception(ht) {
+        for bspec in &base_specs {
+            if let Some((idx, _)) = head_specs
+                .iter()
+                .enumerate()
+                .find(|(i, hspec)| !used[*i] && spec_satisfies(bspec, hspec))
+            {
+                used[idx] = true;
+            } else {
                 exc_broadened = true;
             }
-            if *bm && !*hm && base_specs.len() == head_specs.len() {
-                exc_broadened = true;
-            }
-        }
-        if base_specs.len() > head_specs.len()
-            && base_specs.iter().any(|(t, m)| *m || (t.is_some() && !is_generic_exception(t)))
-        {
-            exc_broadened = true;
         }
         if exc_broadened {
             reasons.push("exception_broadened".to_string());
@@ -736,5 +769,79 @@ mod tests {
         assert!(detect_assertion_weakening(&[base.clone()], &[head_strong]).is_empty());
         let head_new = rec("new_test", 1, "def test_fn():\n    assert go() == 1\n");
         assert!(detect_assertion_weakening(&[base], &[head_new]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::dump::{StaticSignals, TaintSignals};
+
+    fn rec(id: &str, code: &str) -> DumpRecord {
+        DumpRecord {
+            schema_version: 2,
+            extractor_version: "2.2.1".into(),
+            repo_id: "r".into(),
+            test_id: id.into(),
+            test_selector: format!("tests/test_x.py::{id}"),
+            language: "python".into(),
+            file_path: "tests/test_x.py".into(),
+            span: [1, 4],
+            test_code_normalized: code.into(),
+            inlined_helpers: vec![],
+            helper_line_spans: vec![],
+            diff_reason: None,
+            resolved_sut: vec![],
+            resolved_sut_callees: vec![],
+            module_ids: vec![],
+            module_id: String::new(),
+            module_resolved: false,
+            sut_file_path: None,
+            sut_line_span: None,
+            static_signals: StaticSignals { assertions: 1, mock_setups: 0, mock_verifies: 0, cannot_fail: false, rules: vec![] },
+            taint_signals: TaintSignals::default(),
+            assertion_sites: vec![],
+        }
+    }
+
+    #[test]
+    fn csharp_exception_specs_utf8_tail_is_safe() {
+        let code = format!("Assert.Throws<ArgumentException>(()=>Go());{}", "😀".repeat(30));
+        assert_eq!(extract_exception_specs("csharp", &code), vec![(Some("ArgumentException".into()), false)]);
+    }
+
+    #[test]
+    fn typescript_new_error_message_is_specific() {
+        assert_eq!(
+            extract_exception_specs("typescript", "expect(() => go()).toThrow(new TypeError('boom'));"),
+            vec![(Some("TypeError".into()), true)]
+        );
+        assert_eq!(
+            extract_exception_specs("typescript", "expect(() => go()).toThrow(new Error(\"boom\"));"),
+            vec![(Some("Error".into()), true)]
+        );
+    }
+
+    #[test]
+    fn exception_broadened_matches_multiset_not_positional() {
+        let base_code = "with pytest.raises(ValueError, match='x'):\n    go()\n";
+        let head_prepend = "with pytest.raises(RuntimeError):\n    other()\nwith pytest.raises(ValueError, match='x'):\n    go()\n";
+        let base = rec("t_prepend", base_code);
+        let head = rec("t_prepend", head_prepend);
+        let deltas = detect_assertion_weakening(&[base], &[head]);
+        assert!(
+            deltas.iter().all(|d| !d.reasons.iter().any(|r| r == "exception_broadened")),
+            "{:?}",
+            deltas
+        );
+
+        let base_broad = rec("t_broad", "with pytest.raises(ValueError, match='x'):\n    go()\nwith pytest.raises(KeyError):\n    go()\n");
+        let head_broad = rec("t_broad", "with pytest.raises(RuntimeError):\n    go()\nwith pytest.raises(ValueError):\n    go()\n");
+        let deltas = detect_assertion_weakening(&[base_broad], &[head_broad]);
+        assert!(
+            deltas[0].reasons.iter().any(|r| r == "exception_broadened"),
+            "{:?}",
+            deltas
+        );
     }
 }

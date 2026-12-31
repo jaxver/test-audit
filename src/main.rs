@@ -561,7 +561,8 @@ fn compute_diff_select(
     let rid = default_repo_id(root);
     let all = dump::build_records(root, &rid)?;
     let mut selected: Vec<dump::DumpRecord> = Vec::new();
-    for mut rec in all {
+    for rec_ref in &all {
+        let mut rec = rec_ref.clone();
         let mut reason: Option<&str> = None;
         if changed_test.contains(&rec.file_path) {
             let hunks = &changed[&rec.file_path];
@@ -633,7 +634,11 @@ fn compute_diff_select(
             continue;
         }
         let mut sut_context: Vec<dump::SutEntry> = Vec::new();
-        for r in head_records {
+        for r in all
+            .iter()
+            .filter(|r| r.file_path == *file && r.language == language)
+            .chain(head_records.iter())
+        {
             for e in r.resolved_sut.iter().chain(r.resolved_sut_callees.iter()) {
                 if !sut_context.iter().any(|x| x.path == e.path && x.symbol == e.symbol) {
                     sut_context.push(e.clone());
@@ -940,7 +945,6 @@ fn check_mode(
     if let Some(ds) = diff_state {
         for d in &ds.assertion_weakening {
             let reasons = d.reasons.join(", ");
-            println!("WARN {} {} [diff-assertion-weakened] {}", d.file_path, d.test_id, reasons);
             failures.push(Failure {
                 path: d.file_path.clone(),
                 message: format!("[diff-assertion-weakened] {} ({})", d.test_id, reasons),

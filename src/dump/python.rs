@@ -1097,6 +1097,10 @@ pub(super) fn collect_records(
             rules_by_test.entry(f.test.clone()).or_default().push(f.rule.clone());
         }
         let bindings = py_import_bindings(&sf.module);
+        let assertion_tree = super::parse_assertion_tree("python", path, &sf.src);
+        let assertion_helpers = assertion_tree
+            .as_ref()
+            .map(|t| super::collect_assertion_helpers("python", t.root_node(), &sf.src));
         for (test_id, fn_node, owner) in entries {
             let orig_name = py_fn_name(&fn_node).unwrap_or("").to_string();
             let span_start = match &fn_node.kind { PyKind::FunctionDef { full_start_line, .. } => *full_start_line, _ => fn_node.line };
@@ -1200,12 +1204,17 @@ pub(super) fn collect_records(
                 sut_file_path.as_deref(),
                 &signals,
             );
-            let assertion_sites: Vec<AssertionSite> = super::extract_assertion_sites(
-                "python",
-                path,
-                &sf.src,
-                [span_start, span_end],
-            );
+            let assertion_sites: Vec<AssertionSite> = match (&assertion_tree, &assertion_helpers) {
+                (Some(t), Some(helpers)) => super::extract_assertion_sites_in_tree(
+                    "python",
+                    path,
+                    &sf.src,
+                    t.root_node(),
+                    [span_start, span_end],
+                    helpers,
+                ),
+                _ => Vec::new(),
+            };
             records.push(DumpRecord {
                 schema_version: 2,
                 extractor_version: crate::dump::CURRENT_EXTRACTOR_VERSION.to_string(),
@@ -1241,6 +1250,10 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
     let Some(sf) = PySourceFile::from_src(file_path, src.to_string()) else { return Vec::new(); };
     let entries = py_test_entries(&sf);
     if entries.is_empty() { return Vec::new(); }
+    let assertion_tree = super::parse_assertion_tree("python", file_path, &sf.src);
+    let assertion_helpers = assertion_tree
+        .as_ref()
+        .map(|t| super::collect_assertion_helpers("python", t.root_node(), &sf.src));
     let mut records: Vec<DumpRecord> = Vec::new();
     for (test_id, fn_node, owner) in entries {
         let orig_name = py_fn_name(&fn_node).unwrap_or("").to_string();
@@ -1268,7 +1281,17 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
             [st, h.end_line.max(st)]
         }).collect();
         let signals = simple_signals_python(&fn_node, &helper_nodes, Vec::new());
-        let assertion_sites = super::extract_assertion_sites("python", file_path, &sf.src, [span_start, span_end]);
+        let assertion_sites = match (&assertion_tree, &assertion_helpers) {
+            (Some(t), Some(helpers)) => super::extract_assertion_sites_in_tree(
+                "python",
+                file_path,
+                &sf.src,
+                t.root_node(),
+                [span_start, span_end],
+                helpers,
+            ),
+            _ => Vec::new(),
+        };
         let resolved_sut: Vec<SutEntry> = Vec::new();
         let resolved_sut_callees: Vec<SutEntry> = Vec::new();
         let (module_ids, module_id, module_resolved) = module_fields(&resolved_sut, file_path);

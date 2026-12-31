@@ -1075,14 +1075,18 @@ fn resolve_ts_test(
         *counts.entry(id).or_insert(0) += 1;
     };
 
+    let mut early_ids: HashSet<usize> = HashSet::new();
     for name in info.free_calls.iter().chain(info.new_types.iter()).chain(info.jsx_components.iter()) {
         if let Some(id) = resolve_ts_binding_symbol(name, bindings, idx) {
+            early_ids.insert(id);
             add(id);
         }
     }
     for name in &info.ident_refs {
         if let Some(id) = resolve_ts_binding_symbol(name, bindings, idx) {
-            add(id);
+            if early_ids.insert(id) {
+                add(id);
+            }
         }
     }
 
@@ -1143,17 +1147,19 @@ fn resolve_ts_test(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_ts_tests(
-    node: Node,
+fn walk_ts_tests<'t>(
+    node: Node<'t>,
     src: &str,
     path: &str,
     repo_id: &str,
     comments: &[(usize, usize)],
     suite_stack: &[String],
     file_top_mocks: &[(String, [usize; 2])],
-    local_helpers: &HashMap<String, (Node, Vec<String>)>,
+    local_helpers: &HashMap<String, (Node<'t>, Vec<String>)>,
     bindings: &HashMap<String, (String, Option<String>)>,
     idx: &TsProdIndex,
+    assert_root: Node<'t>,
+    assert_helpers: &HashMap<String, Node<'t>>,
     out: &mut Vec<DumpRecord>,
 ) {
     if node.kind() == "call_expression" {
@@ -1190,6 +1196,8 @@ fn walk_ts_tests(
                                     local_helpers,
                                     bindings,
                                     idx,
+                                    assert_root,
+                                    assert_helpers,
                                     out,
                                 );
                             }
@@ -1314,11 +1322,14 @@ fn walk_ts_tests(
                             sut_fields(&resolved_sut, &sut_counts, &module_id, module_resolved);
                         let mock_codes: Vec<String> = file_top_mocks.iter().map(|(s, _)| s.clone()).collect();
                         let static_signals = count_ts_signals(node, &mock_codes, &local_helper_codes, src);
-                        let assertion_sites: Vec<AssertionSite> = super::extract_assertion_sites(
-                            "typescript",
+                        let assert_lang = if path.ends_with(".tsx") { "tsx" } else { "typescript" };
+                        let assertion_sites: Vec<AssertionSite> = super::extract_assertion_sites_in_tree(
+                            assert_lang,
                             path,
                             src,
+                            assert_root,
                             [node.start_position().row + 1, node.end_position().row + 1],
+                            assert_helpers,
                         );
                         let taint_signals = compute_taint_signals(
                             "typescript",
@@ -1373,6 +1384,8 @@ fn walk_ts_tests(
             local_helpers,
             bindings,
             idx,
+            assert_root,
+            assert_helpers,
             out,
         );
     }
@@ -1397,6 +1410,8 @@ pub(super) fn collect_records(
         let comments = collect_node_ranges(root_node, "comment");
         let file_top_mocks = collect_file_top_mocks(root_node, &src, &comments);
         let local_helpers = collect_local_ts_helpers(root_node, &src);
+        let assert_lang = if path.ends_with(".tsx") { "tsx" } else { "typescript" };
+        let assert_helpers = super::collect_assertion_helpers(assert_lang, root_node, &src);
 
         let mut bindings: HashMap<String, (String, Option<String>)> = HashMap::new();
         for (local, spec, member) in ts_import_bindings(root_node, &src) {
@@ -1415,6 +1430,8 @@ pub(super) fn collect_records(
             &local_helpers,
             &bindings,
             &idx,
+            root_node,
+            &assert_helpers,
             &mut records,
         );
     }
@@ -1427,6 +1444,8 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
     let comments = collect_node_ranges(root_node, "comment");
     let file_top_mocks = collect_file_top_mocks(root_node, src, &comments);
     let local_helpers = collect_local_ts_helpers(root_node, src);
+    let assert_lang = if file_path.ends_with(".tsx") { "tsx" } else { "typescript" };
+    let assert_helpers = super::collect_assertion_helpers(assert_lang, root_node, src);
     let bindings: HashMap<String, (String, Option<String>)> = HashMap::new();
     let idx = TsProdIndex {
         symbols: Vec::new(),
@@ -1451,6 +1470,8 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         &local_helpers,
         &bindings,
         &idx,
+        root_node,
+        &assert_helpers,
         &mut records,
     );
     records
