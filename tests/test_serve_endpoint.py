@@ -227,6 +227,47 @@ class TestServeEndpoint(unittest.TestCase):
             self.assertLess(abs(batch[0]["defect_probability"] - alone), 1e-6)
             self.assertLess(abs(batch[1]["defect_probability"] - scorer.score([rec2])[0]["defect_probability"]), 1e-6)
 
+    def test_v2_distilled_bundle_scores_with_base_4m_and_student(self):
+        from xgboost import XGBClassifier, XGBRegressor
+
+        rng = np.random.default_rng(2)
+        base = XGBClassifier(n_estimators=3, max_depth=2, eval_metric="logloss").fit(
+            rng.normal(size=(30, 768 + 33 + 1 + 16)).astype(np.float32), (rng.random(30) < 0.3).astype(int))
+        student = XGBRegressor(n_estimators=3, max_depth=2).fit(
+            rng.normal(size=(30, 44)).astype(np.float32), rng.normal(size=30))
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "bundle"
+            base_dir = bundle / "base_4m"
+            base_dir.mkdir(parents=True)
+            base.save_model(str(base_dir / "model.ubj"))
+            student.save_model(str(bundle / "student.ubj"))
+            np.savez(base_dir / "pca.npz", mean=np.zeros(768, np.float32),
+                     components=rng.normal(size=(16, 768)).astype(np.float32))
+            (base_dir / "meta.json").write_text(json.dumps({"model": "4M_test"}))
+            (base_dir / "calibration.json").write_text(json.dumps({"platt_coef": 0.9, "platt_intercept": 0.1}))
+            (bundle / "meta.json").write_text(json.dumps({
+                "schema_version": 2, "model": "v2_distilled_test", "bundle_type": "v2_distilled",
+                "feature_names": se.V2_FEATURE_NAMES, "student_file": "student.ubj", "base_dir": "base_4m"}))
+            (bundle / "calibration.json").write_text(json.dumps({
+                "calibrator": {"kind": "platt", "coef": 0.7, "intercept": -0.1},
+                "tau_audit": 0.5, "tau_block": None}))
+            scorer = se.Model(bundle, bundle / "calibration.json", encoder=self._fake_v1_encoder())
+            self.assertEqual(scorer.bundle_type, "v2_distilled")
+            rec = _base_rec()
+            out = scorer.score([rec])
+            self.assertTrue(np.isfinite(out[0]["defect_probability"]))
+            self.assertIn(out[0]["tier"], ("audit", "ok"))
+            rec2 = _base_rec(test_id="test_other", test_code_normalized="def test_other():\n    assert compute(2) == 3")
+            batch = scorer.score([rec, rec2])
+            self.assertLess(abs(batch[0]["defect_probability"] - out[0]["defect_probability"]), 1e-6)
+            self.assertLess(abs(batch[1]["defect_probability"] - scorer.score([rec2])[0]["defect_probability"]), 1e-6)
+            missing = _base_rec()
+            missing.pop("taint_signals")
+            empty = _base_rec(taint_signals={})
+            self.assertEqual(scorer.score([missing])[0]["defect_probability"],
+                             scorer.score([empty])[0]["defect_probability"])
+            self.assertFalse(np.allclose(se.v2_vector(rec), se.v2_vector(empty)))
+
     def test_validate_records_v2_defaults_and_schema_mismatch(self):
         rec = _base_rec()
         rec.pop("taint_signals")

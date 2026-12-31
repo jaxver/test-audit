@@ -13,7 +13,8 @@ v2 artifacts (meta.json schema_version 2, feature_names = 43 v2 features): bundl
 43 features; bundle_type "v2_fusion" loads folds/fold*.pt cross-encoder checkpoints (gte or coderank backbone, tokenizer
 text/text_pair pair boundary, max_len from meta) + fusion/fusion*.json XGBoost models over [z_cross, 43 features] +
 per-fold calibrators (calibration.json or meta.json "calibrators") and averages the calibrated fold probabilities.
-CPU pair micro-batches stay <= 2, or 1 when a sequence exceeds 1,024 tokens."""
+CPU pair micro-batches stay <= 2, or 1 when a sequence exceeds 1,024 tokens. bundle_type "v2_distilled" scores the
+4M_coderank base artifact bundled under base_4m/ plus a student XGBRegressor over [logit(p_4m), 43 v2 features]."""
 import argparse, ast, glob, hashlib, json, math, os, re, threading, types
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import torch
 from transformers import AutoModel, AutoTokenizer
-from xgboost import XGBClassifier
+from xgboost import XGBClassifier, XGBRegressor
 
 CAP, GPU_BATCH, CPU_PAIR_MAX_TOKENS = 2048, 32, 1024
 
@@ -518,10 +519,11 @@ def _snapshot(repo_id):
     return found[0]
 
 
-def load_encoder():
+def load_encoder(device=None):
     path = _snapshot("nomic-ai/CodeRankEmbed")
     tok = AutoTokenizer.from_pretrained(path)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     model = AutoModel.from_pretrained(path, trust_remote_code=True, dtype=dtype).to(device).eval()
     if not hasattr(model, "get_extended_attention_mask"):
@@ -605,6 +607,17 @@ class Model:
                 raise SystemExit("v2 fusion bundle needs one calibrator per fold")
             self.calibrators = cals
             self.device = str(self.cross["device"])
+        elif self.bundle_type == "v2_distilled":
+            self.student = XGBRegressor()
+            self.student.load_model(str(artifacts / self.meta.get("student_file", "student.ubj")))
+            base_dir = artifacts / self.meta.get("base_dir", "base_4m")
+            self.base_meta = json.loads((base_dir / "meta.json").read_text())
+            self.base_cal = json.loads((base_dir / "calibration.json").read_text())
+            self.base_xgb = XGBClassifier()
+            self.base_xgb.load_model(str(base_dir / "model.ubj"))
+            pca = np.load(base_dir / "pca.npz")
+            self.mean, self.components = pca["mean"], pca["components"]
+            self.tok, self.model, self.device, self.pad = encoder if encoder else load_encoder("cpu")
         else:
             raise SystemExit(f"unknown v2 bundle_type: {self.bundle_type}")
 
@@ -633,6 +646,24 @@ class Model:
             margin = self.xgb.predict(X, output_margin=True)
             cal = self.cal.get("calibrator") or self.cal
             prob = apply_calibrator(cal, margin)
+        elif self.bundle_type == "v2_distilled":
+            tests = [r["test_code_normalized"] + ("\n" + "\n".join(r.get("inlined_helpers") or []) if r.get("inlined_helpers") else "") for r in recs]
+            suts = [sut_text(r) for r in recs]
+            has = [bool(s.strip()) for s in suts]
+            T = encode_texts(self.tok, self.model, self.device, self.pad, tests)
+            S = encode_texts(self.tok, self.model, self.device, self.pad, [s if h else " " for s, h in zip(suts, has)])
+            S[~np.array(has)] = 0.0
+            cos = (T * S).sum(1, keepdims=True).astype(np.float32)
+            P = ((S - self.mean) @ self.components.T).astype(np.float32)
+            Xv1 = np.array([vector(r) for r in recs], dtype=np.float32)
+            X4 = np.hstack([T, Xv1, cos, P]).astype(np.float32)
+            margin4 = self.base_xgb.predict(X4, output_margin=True)
+            p4 = 1.0 / (1.0 + np.exp(-(self.base_cal["platt_coef"] * margin4 + self.base_cal["platt_intercept"])))
+            p4 = np.clip(p4, 1e-6, 1.0 - 1e-6)
+            p4l = np.log(p4 / (1.0 - p4))[:, None].astype(np.float32)
+            raw = self.student.predict(np.hstack([p4l, X]).astype(np.float32))
+            cal = self.cal.get("calibrator") or self.cal
+            prob = apply_calibrator(cal, raw)
         else:
             pairs = [pair_texts_v2(r) for r in recs]
             z = _v2_cross_margins(self.cross, pairs)
