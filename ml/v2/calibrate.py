@@ -221,6 +221,9 @@ def thresholds_for_oof(oof):
         out["weighted_wilson_lcb"] = None
         out["n_eff"] = 0.0
     out["active_threshold"] = "tau_block" if tau_block is not None else "tau_audit"
+    out["tau_block_weighted_precision"] = tau_block["weighted_precision"] if tau_block else None
+    out["tau_block_weighted_wilson_lcb"] = tau_block["weighted_wilson_lcb"] if tau_block else None
+    out["tau_block_n_eff"] = tau_block["n_eff"] if tau_block else None
     out["tau_audit_weighted_precision"] = tau_audit["weighted_precision"] if tau_audit else None
     out["tau_audit_weighted_wilson_lcb"] = tau_audit["weighted_wilson_lcb"] if tau_audit else None
     return out
