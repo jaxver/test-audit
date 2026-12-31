@@ -751,7 +751,12 @@ def run_repo(
 
         sut_cov_lines = covered.get(sut_file, set())
         if not sut_cov_lines:
-            if has_rust_mocks(rec):
+            ts = rec.get("taint_signals") or {}
+            false_mock_bypass = (
+                int(ts.get("sut_ret_value_assert_count", 0) or 0) >= 1
+                and not ts.get("mock_targets_resolved_sut")
+            )
+            if has_rust_mocks(rec) and not false_mock_bypass:
                 row = {
                     "repo_id": repo_id,
                     "test_selector": rec["test_selector"],
@@ -759,15 +764,18 @@ def run_repo(
                     "label": "DEFECT",
                     "verdict_reason": "MOCK_BYPASS_DEFECT",
                     "selection_slice": slice_name,
-                    "stats": {"covered_sut_lines": 0},
+                    "stats": {"covered_sut_lines": 0, "S": 0, "A": 0, "C": 0},
                     "record": rec,
                 }
+                attach_sac_metadata(row, label="DEFECT", reason="MOCK_BYPASS_DEFECT", stats=row["stats"], sampling_slice=slice_name, rec=rec)
                 with open(out_path, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(row) + "\n")
                     fh.flush()
                 results.append(row)
+            elif has_rust_mocks(rec):
+                _record_skip(rec["test_selector"], "span_unreached_with_mocks", slice_name=slice_name, rec=rec)
             else:
-                _record_skip(rec["test_selector"], "sut_unreached_no_mocks")
+                _record_skip(rec["test_selector"], "sut_unreached_no_mocks", slice_name=slice_name, rec=rec)
             continue
 
         label: str | None = None
