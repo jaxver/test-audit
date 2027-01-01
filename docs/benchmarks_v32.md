@@ -23,7 +23,7 @@ This document records the `v3.2` multi-language training pool (`9,587` total / `
 | `student_v32` fusion (`cal_oof`) | `0.7064` | `0.7981` | `0.1831` | **`0.5767`** | `0.6887` | **`0.8007`** | **`0.7753`** | **`458/508` (`90.16%`)** |
 
 **Per-language `student_v32` OOF thresholds (after `random_control` EB offsets):**
-- **C#:** `tau_block = 0.7136` (**`21/23`, `91.30%`** — unlocked over `direct_v32`'s `null`), `tau_audit = 0.4634` (`265/395`, `67.1%`).
+- **C#:** `tau_block = 1.01` (**fallback-guarded sentinel** — initially `0.7136`, `21/23 = 91.30%` on OOF, guarded to match Rust after a read-only audit flagged a valid layout test as `model-block`, so C# routes through `model-audit` + `--verify`), `tau_audit = 0.4634` (`265/395`, `67.1%`).
 - **Python:** `tau_block = 0.7832` (`92/102`, `90.20%`), `tau_audit = 0.3419` (`247/368`, `67.1%`).
 - **TypeScript:** `tau_block = 0.7730` (`345/383`, `90.08%`), `tau_audit = 0.3227` (`813/1,229`, `66.2%`).
 - **Rust:** `tau_block = 1.01` (**fallback-guarded sentinel** to prevent low-precision global fallback blocks; `direct_v32` peaks at `32/38 = 84.2%`), `tau_audit = 0.2962` (`876/1,325`, `66.1%`).
@@ -83,9 +83,13 @@ Highlights on `holdout_v2`:
 - **C# jumped `+0.0832`** (`0.1850 -> 0.2682` fused; **`0.4051` standalone neural backbone**, suggesting substantial remaining headroom in v3.3 C# fusion weighting), and **Python jumped `+0.0756` to `+0.0891`** (`0.6326 -> 0.7082–0.7217`).
 - **Rust regressed `-0.0870` vs `v2.2.1 student_lang`** (`0.4605 -> 0.3735`), consistent with the shift in compiled-harvest Rust training distribution and `v3.2` Rust `z_oof` under-fitting.
 
-### B. `canary_dev` (`n=1,114`, `pos=255`, `22.9%`) — *In-Pool Reference Only*
+*(Read-only audit of the 1 `holdout_v2` `tau_block` FP: a TypeScript empty-array negative check `expect(sigs).toEqual([])` at `p=0.7735` vs `tau_block=0.7730`; left untouched with zero holdout tuning.)*
 
-> **Disclosure:** Unlike `v2.2.1` (where `canary_dev` was excluded from training), `v3.2`'s expanded `climb_cv` pool incorporated the `v2.2.1` training JSONL rows including `canary_dev`. `canary_dev` numbers below are **not** out-of-sample for `v3.2` and are included solely for completeness. Use **`holdout_v2`** (Section 3A) and the **`1,496`-row external audit** (Section 5) for unbiased `v3.2` comparisons.
+### B. `canary_dev` (`n=1,114`, `pos=255`, `22.9%`) — *Partial In-Pool Reference*
+
+> **Disclosure:** `v3.2`'s pool builder ran `hillclimb.partition(..., canary_frac=0.2, seed=0)` *after* dropping `161` blocked holdout rows (`1,145` canary IDs vs `v2.2.1`'s `1,114`), shifting the 20% draw by `37` repos. Consequently, `351/1,114` (`31.5%`) `canary_dev` rows overlapped `v32_stage1_pool.jsonl`, while **`763/1,114` (`68.5%`, `pos=161`) remained strictly out-of-sample**:
+> - Strictly OOS `763`-row `canary_dev` subset: `v32_fast` PR-AUC **`0.5092`** (`ROC=0.7860`, `Brier=0.1395`), `v32_cascade_audit` **`0.5160`** (`ROC=0.7764`, `Brier=0.1424`), `v32_deep` **`0.5153`** (`ROC=0.7757`, `Brier=0.1427`).
+> - `holdout_v2` (`748` rows, `158` repos, `154` owners) and `v1_holdout` (`614` rows, `20` repos, `20` owners) were verified **`0` row, `0` repo, `0` owner overlap** with `v32_stage1_pool.jsonl` (and `0` repo/`0` owner overlap with `v32_site_pool_e1.jsonl`).
 
 | Model | PR-AUC | ROC-AUC | Brier | `P@R25` | `tau_block` (`TP/Flag`) | Routed |
 | --- | ---: | ---: | ---: | ---: | --- | ---: |
@@ -106,7 +110,7 @@ Highlights on `holdout_v2`:
 | `v3.2 cascade_audit` | `0.1171` | `0.4868` | `0.1441` | `0.1403` | `0/2` (`2` Python FPs) |
 | `v3.2 deep` (`candle`) | `0.1184` | `0.4973` | `0.1439` | `0.1364` | `0/2` (`2` Python FPs) |
 
-*(As documented in `docs/benchmarks_v221.md`, `v1_holdout` labels treat crash-only kills as `OK`, inverting labels on vacuous tests that trigger crashes.)*
+*(As documented in `docs/benchmarks_v221.md`, `v1_holdout` labels treat crash-only kills as `OK`, inverting labels on vacuous tests that trigger crashes. Audit of the 2 `v3.2` Python `tau_block` FPs on `v1_holdout`: valid void side-effect and `pytest.raises(ValueError, match=...)` tests — not crash-only — where the neural backbone strongly predicted `OK` (`z=-1.395`, `z=-1.446`) while `sut_ret_value_assert_count == 0` pushed fusion slightly above `0.7832`.)*
 
 ---
 
@@ -142,11 +146,11 @@ On C# human-audited smells, `v3.2 cascade` raised `DELETE` recall from **`0.0% -
 
 ### B. 4-PR Monorepo `--diff --suite-rollup` Suite (Uncontended Wall Time)
 
-| PR Slice | `v3.0.1 fast` | `v3.2 fast` | `v3.2 cascade` (`candle` CPU) |
-| --- | --- | --- | --- |
-| `diff1` (Python, small CI PR) | `2.05s` (`0`) | **`1.16s`** (`2` `model-audit`) | `82.57s` (`1` `model-audit`) |
-| `diff2` (Python, large CI PR) | `4.89s` (`14` `model-audit`) | **`4.64s`** (`7` `model-audit`) | `170.84s` (`18` `model-audit`) |
-| `diff3` (C#, UI ViewModel PR) | `12.23s` (`0`) | **`11.77s`** (`2` `model-audit`) | `95.48s` (`7` `model-audit`, `1` `model-block`) |
-| `diff4` (C#, journey replay PR) | `6.60s` (`0`) | **`5.78s`** (`0`) | `26.08s` (`4` `model-audit`) |
+| PR Slice | `v3.0.1 fast` | `v3.2 fast` | `v3.2 cascade` (all siblings) | `v3.2 cascade` (diff-touched only) |
+| --- | --- | --- | --- | --- |
+| `diff1` (Python, small CI PR) | `2.05s` (`0`) | **`1.16s`** (`2` `model-audit`) | `82.57s` (`1` `model-audit`) | **`7.64s`** (`1` `model-audit`) |
+| `diff2` (Python, large CI PR) | `4.89s` (`14` `model-audit`) | **`4.64s`** (`7` `model-audit`) | `170.84s` (`18` `model-audit`) | **`37.61s`** (`10` `model-audit`) |
+| `diff3` (C#, UI ViewModel PR) | `12.23s` (`0`) | **`11.77s`** (`2` `model-audit`) | `95.48s` (`7` `model-audit`, `1` `model-block`) | **`13.08s`** (`3` `model-audit`, **`0` `model-block`**) |
+| `diff4` (C#, journey replay PR) | `6.60s` (`0`) | **`5.78s`** (`0`) | `26.08s` (`4` `model-audit`) | **`4.48s`** (`0`) |
 
-All `4` diffs emitted `0` assertion-weakening false positives under `v3.0.1 fast`, `v3.2 fast`, and `v3.2 cascade`. Pure-Rust `v3.2 fast` stays under `12s` across the full monorepo, while `v3.2 cascade` executes end-to-end on CPU via `candle` with zero Python runtime dependency.
+All `4` diffs emitted `0` assertion-weakening false positives under `v3.0.1 fast`, `v3.2 fast`, and `v3.2 cascade`. Scoping `--diff --model-tier cascade` neural routing strictly to `"test_modified"` tests (keeping reverse-dependency and sibling tests on `v3.2 fast` for full `--suite-rollup` context) cuts `candle` CPU wall time **`4.5×–10.8×`** (`4.48s–37.61s` end-to-end across a full monorepo with zero Python runtime dependency) and eliminates the C# `model-block` false positive on `diff3`.
