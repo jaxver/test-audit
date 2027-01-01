@@ -858,6 +858,310 @@ def _build_config(bb_cfg: NomicBertConfig, args) -> dict[str, Any]:
     }
 
 
+def _export_xgb_trees(xgb) -> tuple[float, list[dict[str, Any]]]:
+    raw_model = json.loads(xgb.get_booster().save_raw(raw_format="json"))
+    learner = raw_model["learner"]
+    base_score = es.parse_base_score(learner["learner_model_param"]["base_score"])
+    trees = [
+        {
+            "left_children": [int(v) for v in tr["left_children"]],
+            "right_children": [int(v) for v in tr["right_children"]],
+            "split_indices": [int(v) for v in tr["split_indices"]],
+            "split_conditions": [float(v) for v in tr["split_conditions"]],
+            "default_left": [int(v) for v in tr["default_left"]],
+            "base_weights": [float(v) for v in tr["base_weights"]],
+            "sum_hessian": [float(v) for v in tr["sum_hessian"]],
+        }
+        for tr in learner["gradient_booster"]["model"]["trees"]
+    ]
+    return float(base_score), trees
+
+
+def _binary_metrics_dict(y: np.ndarray, p: np.ndarray) -> dict[str, Any]:
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    y = np.asarray(y, dtype=int)
+    p = np.asarray(p, dtype=np.float64)
+    if len(y) == 0:
+        return {"n": 0, "pos": 0, "pr_auc": None, "roc_auc": None, "brier": None}
+    pos = int(y.sum())
+    return {
+        "n": int(len(y)),
+        "pos": pos,
+        "prevalence": float(pos / len(y)),
+        "mean_p": float(np.mean(p)),
+        "pr_auc": float(average_precision_score(y, p)) if 0 < pos < len(y) else None,
+        "roc_auc": float(roc_auc_score(y, p)) if 0 < pos < len(y) else None,
+        "brier": float(np.mean((p - y) ** 2)),
+    }
+
+
+def _fit_cascade_config_from_oof(
+    rows: list[dict[str, Any]],
+    direct_p: np.ndarray,
+    fusion_p: np.ndarray,
+    tau_block: float | None,
+    tau_audit: float | None,
+    tau_by_lang: dict[str, dict[str, float | None]],
+) -> dict[str, Any]:
+    y = np.asarray([int(r["y"]) for r in rows], dtype=int)
+    langs = [str(r["language"]) for r in rows]
+    direct_p = np.asarray(direct_p, dtype=np.float64)
+    fusion_p = np.asarray(fusion_p, dtype=np.float64)
+
+    def _effective_tau(lang: str) -> tuple[float | None, float | None]:
+        lt = tau_by_lang.get(lang) or {}
+        tb = lt.get("tau_block")
+        ta = lt.get("tau_audit")
+        return (tb if tb is not None else tau_block), (ta if ta is not None else tau_audit)
+
+    is_block_tp = np.zeros(len(rows), dtype=bool)
+    is_audit_tp = np.zeros(len(rows), dtype=bool)
+    for i, lang in enumerate(langs):
+        if y[i] != 1:
+            continue
+        tb, ta = _effective_tau(lang)
+        if tb is not None and fusion_p[i] >= tb:
+            is_block_tp[i] = True
+        if ta is not None and fusion_p[i] >= ta:
+            is_audit_tp[i] = True
+
+    total_block_tp = int(is_block_tp.sum())
+    total_audit_tp = int(is_audit_tp.sum())
+
+    tau_route_audit = 0.05
+    audit_stats = {"routed_frac": 1.0, "routed_n": len(rows), "total_n": len(rows), "ta_tp": total_audit_tp, "ta_total": total_audit_tp, "tp_retention": 1.0}
+    for cand in [round(0.05 * k, 2) for k in range(1, 11)]:
+        routed = direct_p >= cand
+        kept = int((routed & is_audit_tp).sum())
+        ret = (kept / total_audit_tp) if total_audit_tp > 0 else 1.0
+        if ret >= 0.97:
+            tau_route_audit = float(cand)
+            audit_stats = {
+                "routed_frac": round(float(routed.mean()), 4),
+                "routed_n": int(routed.sum()),
+                "total_n": int(len(rows)),
+                "ta_tp": kept,
+                "ta_total": total_audit_tp,
+                "tp_retention": round(float(ret), 4),
+            }
+
+    tau_route_block = 0.10
+    block_stats = {"routed_frac": 1.0, "routed_n": len(rows), "total_n": len(rows), "tb_tp": total_block_tp, "tb_total": total_block_tp, "tp_retention": 1.0}
+    for cand in [round(0.05 * k, 2) for k in range(2, 17)]:
+        routed = direct_p >= cand
+        kept = int((routed & is_block_tp).sum())
+        ret = (kept / total_block_tp) if total_block_tp > 0 else 1.0
+        if ret >= 0.99:
+            tau_route_block = float(cand)
+            block_stats = {
+                "routed_frac": round(float(routed.mean()), 4),
+                "routed_n": int(routed.sum()),
+                "total_n": int(len(rows)),
+                "tb_tp": kept,
+                "tb_total": total_block_tp,
+                "tp_retention": round(float(ret), 4),
+            }
+
+    return {
+        "schema_version": 2,
+        "extractor_version": "3.2",
+        "source": "climb_cv OOF only (never tuned on canary_dev, holdout_v2, or v1_holdout)",
+        "tau_route_block": tau_route_block,
+        "tau_route_block_climb_stats": block_stats,
+        "tau_route_audit": tau_route_audit,
+        "tau_route_audit_climb_stats": audit_stats,
+    }
+
+
+def _fit_oof_fusion_bundle(
+    rows: list[dict[str, Any]],
+    z_student_oof: np.ndarray,
+    folds: np.ndarray,
+    n_folds: int,
+    *,
+    direct_oof_p: np.ndarray | None = None,
+    seed: int = 0,
+    max_bin: int = FUSION_MAX_BIN,
+    z_jitter_sigma: float = FUSION_Z_JITTER_SIGMA,
+    smoke: bool = False,
+):
+    """Fit nested 5-fold OOF 52-feature fusion GBDT + per-fold Platt + EB offsets + safe thresholds."""
+    import train_gbdt_v32 as tg
+    from xgboost import XGBClassifier
+
+    feature_names = ["z_student"] + list(v2_features.V32_CLEAN_FEATURE_NAMES)
+    assert len(feature_names) == 52, f"expected 52 feature names, got {len(feature_names)}"
+    z_arr = np.asarray(z_student_oof, dtype=np.float32)
+    X = np.array(
+        [[float(zf)] + v2_features.v32_clean_vector(r["record"]).tolist() for zf, r in zip(z_arr, rows)],
+        dtype=np.float32,
+    )
+    y = np.asarray([int(r["y"]) for r in rows], dtype=int)
+    folds = np.asarray(folds, dtype=int)
+
+    if smoke:
+        xgb_base = dict(
+            n_estimators=8, max_depth=3, learning_rate=0.1, subsample=1.0,
+            colsample_bytree=0.5, reg_lambda=10.0, min_child_weight=1,
+            max_bin=int(max_bin), tree_method="hist", eval_metric="logloss", device="cpu",
+        )
+    else:
+        xgb_base = dict(
+            n_estimators=300, max_depth=4, learning_rate=0.03, subsample=0.8,
+            colsample_bytree=0.5, reg_lambda=10.0, min_child_weight=10,
+            max_bin=int(max_bin), tree_method="hist", eval_metric="logloss", device="cpu",
+        )
+
+    models_out: list[dict[str, Any]] = []
+    cals_out: list[dict[str, Any]] = []
+    margins_all = np.zeros((n_folds, len(rows)), dtype=np.float64)
+    tree_max_diff = 0.0
+
+    for k in range(n_folds):
+        tr_idx = np.where(folds != k)[0]
+        va_idx = np.where(folds == k)[0]
+        tr_rows = [rows[i] for i in tr_idx]
+        y_tr = y[tr_idx]
+        w_tr = tc.training_row_weights(tr_rows, repo_balanced_weight=True, lang_balanced_weight=True).astype(np.float32)
+
+        X_tr = X[tr_idx].copy()
+        if z_jitter_sigma > 0.0:
+            rng = np.random.default_rng(int(seed) + k)
+            X_tr[:, 0] = X_tr[:, 0] + rng.normal(0.0, float(z_jitter_sigma), size=len(X_tr)).astype(np.float32)
+
+        xgb = XGBClassifier(**{**xgb_base, "random_state": int(seed) + k})
+        xgb.fit(X_tr, y_tr, sample_weight=w_tr)
+        base_score, trees = _export_xgb_trees(xgb)
+        model_entry = {"base_score": base_score, "trees": trees}
+
+        # Parity check against compact tree evaluation across full matrix
+        xgb_probs = xgb.predict_proba(X)[:, 1].astype(np.float64)
+        margins_k = np.array([es.eval_compact_margin(model_entry, X[i]) for i in range(len(X))], dtype=np.float64)
+        compact_probs = np.array([es._sigmoid(m) for m in margins_k], dtype=np.float64)
+        diff_k = float(np.max(np.abs(xgb_probs - compact_probs)))
+        tree_max_diff = max(tree_max_diff, diff_k)
+        if diff_k >= 1e-6:
+            raise SystemExit(f"OOF fusion fold {k} compact parity failed: max_abs_diff={diff_k:.3e} >= 1e-6")
+
+        y_va = y[va_idx]
+        if len(va_idx) >= 2 and len(set(y_va.tolist())) >= 2:
+            cal_k = calibrate.fit_platt(margins_k[va_idx], y_va)
+        else:
+            cal_k = {"kind": "platt", "coef": 1.0, "intercept": 0.0}
+
+        models_out.append(model_entry)
+        cals_out.append({
+            "kind": "platt",
+            "coef": float(cal_k["coef"]),
+            "intercept": float(cal_k["intercept"]),
+        })
+        margins_all[k] = margins_k
+
+    per_fold_p = np.stack([calibrate.apply_calibrator(cals_out[k], margins_all[k]) for k in range(n_folds)])
+    oof_p_raw = np.asarray([per_fold_p[folds[i], i] for i in range(len(rows))], dtype=np.float64)
+
+    eb_rows = [{**r, "lang_norm": str(r["language"]).lower()} for r in rows]
+    offsets, offsets_detail = tg._empirical_bayes_offsets(eb_rows, oof_p_raw, prior_strength=30.0)
+    oof_p_cal = np.asarray(
+        [
+            tg._sigmoid_raw(tg._logit(float(oof_p_raw[i])) + float(offsets.get(str(rows[i]["language"]).lower(), 0.0)))
+            for i in range(len(rows))
+        ],
+        dtype=np.float64,
+    )
+
+    th_global = calibrate.thresholds_for_oof({"p": oof_p_cal, "y": y, "fold": folds})
+    tau_block = es.threshold_value(th_global.get("tau_block"))
+    tau_audit = es.threshold_value(th_global.get("tau_audit"))
+
+    tau_by_lang: dict[str, dict[str, float | None]] = {}
+    reach_by_lang: dict[str, dict[str, Any]] = {}
+    metrics_by_lang: dict[str, dict[str, Any]] = {}
+    for lang in sorted({str(r["language"]).lower() for r in rows}):
+        mask = np.asarray([str(r["language"]).lower() == lang for r in rows], dtype=bool)
+        th_l = calibrate.thresholds_for_oof({"p": oof_p_cal[mask], "y": y[mask], "fold": folds[mask]})
+        tb_l = es.threshold_value(th_l.get("tau_block"))
+        ta_l = es.threshold_value(th_l.get("tau_audit"))
+        fallback_guarded = False
+        max_p_l = float(np.max(oof_p_cal[mask])) if mask.any() else 0.0
+        # Fallback-block safety guard: tier_for falls back to global tau_block when lang tau_block is None.
+        if tb_l is None and tau_block is not None and max_p_l >= tau_block:
+            fb_sel = oof_p_cal[mask] >= tau_block
+            fb_n = int(fb_sel.sum())
+            fb_tp = int(y[mask][fb_sel].sum())
+            fb_prec = (fb_tp / fb_n) if fb_n > 0 else 0.0
+            if fb_prec < 0.90:
+                tb_l = 1.01
+                fallback_guarded = True
+        tau_by_lang[lang] = {"tau_block": tb_l, "tau_audit": ta_l}
+        n_aud = int(np.sum(oof_p_cal[mask] >= (ta_l if ta_l is not None else (tau_audit if tau_audit is not None else 2.0))))
+        tp_aud = int(np.sum(y[mask][oof_p_cal[mask] >= (ta_l if ta_l is not None else (tau_audit if tau_audit is not None else 2.0))])) if n_aud else 0
+        eff_tb = tb_l if tb_l is not None else tau_block
+        n_blk = int(np.sum(oof_p_cal[mask] >= eff_tb)) if eff_tb is not None else 0
+        tp_blk = int(np.sum(y[mask][oof_p_cal[mask] >= eff_tb])) if n_blk else 0
+        reach_by_lang[lang] = {
+            "n": int(mask.sum()),
+            "max_p": round(max_p_l, 4),
+            "tau_audit": ta_l,
+            "n_audit": n_aud,
+            "tp_audit": tp_aud,
+            "audit_prec": round(tp_aud / n_aud, 4) if n_aud else None,
+            "tau_block": tb_l,
+            "fallback_guarded": fallback_guarded,
+            "n_block": n_blk,
+            "tp_block": tp_blk,
+            "block_prec": round(tp_blk / n_blk, 4) if n_blk else None,
+        }
+        metrics_by_lang[lang] = {
+            "raw_oof": _binary_metrics_dict(y[mask], oof_p_raw[mask]),
+            "calibrated_oof": _binary_metrics_dict(y[mask], oof_p_cal[mask]),
+            "z_student_oof_pr_auc": _binary_metrics_dict(y[mask], np.array([es._sigmoid(float(v)) for v in z_arr[mask]]))["pr_auc"],
+            "eb_offset": offsets.get(lang, 0.0),
+        }
+
+    cascade_cfg = _fit_cascade_config_from_oof(
+        rows=rows,
+        direct_p=direct_oof_p if direct_oof_p is not None else oof_p_cal,
+        fusion_p=oof_p_cal,
+        tau_block=tau_block,
+        tau_audit=tau_audit,
+        tau_by_lang=tau_by_lang,
+    )
+
+    bundle = {
+        "schema_version": VERSION,
+        "kind": "student_fusion",
+        "feature_names": feature_names,
+        "calibrators": cals_out,
+        "per_language_offsets": {str(k): float(v) for k, v in offsets.items()},
+        "tau_block": tau_block,
+        "tau_audit": tau_audit,
+        "tau_by_language": tau_by_lang,
+        "tau_route_audit": float(cascade_cfg["tau_route_audit"]),
+        "tau_route_block": float(cascade_cfg["tau_route_block"]),
+        "fusion_max_bin": int(max_bin),
+        "fusion_z_jitter_sigma": float(z_jitter_sigma),
+        "models": models_out,
+    }
+    report = {
+        "n_rows": len(rows),
+        "n_folds": n_folds,
+        "compact_vs_xgb_max_diff": float(tree_max_diff),
+        "z_student_oof_only": _binary_metrics_dict(y, np.array([es._sigmoid(float(v)) for v in z_arr])),
+        "raw_oof": _binary_metrics_dict(y, oof_p_raw),
+        "calibrated_oof": _binary_metrics_dict(y, oof_p_cal),
+        "tau_block": tau_block,
+        "tau_audit": tau_audit,
+        "tau_by_language": tau_by_lang,
+        "per_language_offsets": offsets,
+        "per_language_offsets_detail": offsets_detail,
+        "reachability_by_language": reach_by_lang,
+        "by_language": metrics_by_lang,
+        "cascade_config": cascade_cfg,
+    }
+    return bundle, oof_p_raw, oof_p_cal, cascade_cfg, report
+
+
 def _fit_fusion_bundle(
     rows: list[dict[str, Any]],
     z_student: np.ndarray,
@@ -1010,6 +1314,8 @@ def export_v32_bundle(
     fusion_weights: np.ndarray,
     device: torch.device,
     smoke: bool = False,
+    locked_fusion_bundle: dict[str, Any] | None = None,
+    locked_cascade_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fit 52-feature fusion GBDT, export Safetensors bundle, manifest, and parity fixture."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1067,16 +1373,25 @@ def export_v32_bundle(
     pad_id = int(tok.pad_token_id or 0)
     fp16_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     q_eval = q_model_cpu.to(device=fp16_dev, dtype=target_dtype).eval()
-    z_all = _score_head_a_items(q_eval, fusion_encoded, fp16_dev, args.dtype, args.batch, pad_id, args.max_len)
 
-    cascade_cfg = None
-    if args.cascade_config and Path(args.cascade_config).is_file():
-        cascade_cfg = json.loads(Path(args.cascade_config).read_text(encoding="utf-8"))
-    fusion_bundle, xgb_model, _, tree_max_diff = _fit_fusion_bundle(
-        fusion_rows, z_all, fusion_weights, cascade_cfg=cascade_cfg, smoke=smoke
-    )
+    if locked_fusion_bundle is not None:
+        fusion_bundle = dict(locked_fusion_bundle)
+        tree_max_diff = 0.0
+    else:
+        z_all = _score_head_a_items(q_eval, fusion_encoded, fp16_dev, args.dtype, args.batch, pad_id, args.max_len)
+        cascade_cfg = None
+        if args.cascade_config and Path(args.cascade_config).is_file():
+            cascade_cfg = json.loads(Path(args.cascade_config).read_text(encoding="utf-8"))
+        fusion_bundle, _xgb_model, _, tree_max_diff = _fit_fusion_bundle(
+            fusion_rows, z_all, fusion_weights, cascade_cfg=cascade_cfg, smoke=smoke
+        )
     fusion_out = out_dir / "fusion_compact.json"
     fusion_out.write_text(json.dumps(fusion_bundle, separators=(",", ":")), encoding="utf-8")
+
+    if locked_cascade_cfg is not None:
+        (out_dir / "v32_cascade_config.json").write_text(
+            json.dumps(locked_cascade_cfg, indent=2) + "\n", encoding="utf-8"
+        )
 
     # 5. Manifest (SHA-256 digests of the 4 core runtime artifacts)
     manifest_files = {}
@@ -1174,12 +1489,21 @@ def _train_loop(
         t for t in (twins or [])
         if str(t.get("parent_id")) in enc_by_id and str(t.get("id")) in (twin_enc_by_id or {})
     ]
+    twins_by_lang: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for t in valid_twins:
+        t_lang = str(t.get("language") or "unknown").lower()
+        twins_by_lang[t_lang].append(t)
+    twin_langs = sorted(twins_by_lang)
+    twin_cursors = {l: 0 for l in twin_langs}
+    twin_lang_idx = 0
+    rng = np.random.default_rng(int(args.seed))
+    for l in twin_langs:
+        rng.shuffle(twins_by_lang[l])
     site_list = list(site_dataset or [])
     y_all = np.asarray([int(r["y"]) for r in train_rows], dtype=np.float32)
 
     lengths = [int(e["length"]) for e in encoded_rows]
     sampler = LengthBucketBatchSampler(lengths, batch_size=max(1, int(args.batch)), seed=args.seed, shuffle=True)
-    rng = np.random.default_rng(int(args.seed))
 
     model.train()
     global_step = 0
@@ -1188,6 +1512,7 @@ def _train_loop(
     loss_b_hist: list[float] = []
     site_cursor = 0
     max_steps = int(args.max_steps)
+    log_every = max(1, int(getattr(args, "log_every", 25)))
 
     for epoch in range(max(1, int(args.epochs))):
         sampler.set_epoch(epoch)
@@ -1213,9 +1538,16 @@ def _train_loop(
 
             total_loss = loss_a
             loss_c_val = 0.0
-            if valid_twins and args.margin_weight > 0.0:
-                pick = int(rng.integers(0, len(valid_twins)))
-                twin = valid_twins[pick]
+            if twin_langs and args.margin_weight > 0.0:
+                lang_pick = twin_langs[twin_lang_idx % len(twin_langs)]
+                twin_lang_idx += 1
+                pool_l = twins_by_lang[lang_pick]
+                cur_l = twin_cursors[lang_pick]
+                if cur_l >= len(pool_l):
+                    rng.shuffle(pool_l)
+                    cur_l = 0
+                twin = pool_l[cur_l]
+                twin_cursors[lang_pick] = cur_l + 1
                 pair_items = [enc_by_id[str(twin["parent_id"])], twin_enc_by_id[str(twin["id"])]]
                 pair_enc = _collate_items(pair_items, pad_id, pad_mult, args.max_len, device)
                 with _autocast(device, args.dtype, for_train=True):
@@ -1249,11 +1581,12 @@ def _train_loop(
             loss_c_hist.append(loss_c_val)
             loss_b_hist.append(loss_b_val)
             global_step += 1
-            print(
-                f"epoch={epoch} step={global_step} loss_a={loss_a_hist[-1]:.5f} "
-                f"loss_c={loss_c_val:.5f} loss_b={loss_b_val:.5f}",
-                flush=True,
-            )
+            if global_step == 1 or global_step % log_every == 0:
+                print(
+                    f"epoch={epoch} step={global_step} loss_a={loss_a_hist[-1]:.5f} "
+                    f"loss_c={loss_c_val:.5f} loss_b={loss_b_val:.5f}",
+                    flush=True,
+                )
         if max_steps > 0 and global_step >= max_steps:
             break
 
@@ -1282,11 +1615,14 @@ def _select_smoke_subset(rows: list[dict[str, Any]], max_rows: int = 8) -> list[
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mode", choices=("train", "distill", "smoke"), default="train")
+    ap.add_argument("--mode", choices=("train", "oof", "distill", "smoke"), default="train")
     ap.add_argument("--stage1-pool", required=True)
     ap.add_argument("--twins", default=None)
     ap.add_argument("--site-pool", default=None)
     ap.add_argument("--teacher-oof", default=None)
+    ap.add_argument("--direct-oof", default=None)
+    ap.add_argument("--locked-fusion", default=None)
+    ap.add_argument("--locked-cascade-config", default=None)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--hf-snapshot", default=None)
     ap.add_argument("--cascade-config", default=None)
@@ -1296,6 +1632,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--head-lr", type=float, default=2e-4)
     ap.add_argument("--llrd", type=float, default=0.85)
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--dtype", choices=("fp16", "bf16", "fp32"), default="fp16")
     ap.add_argument("--max-len", type=int, default=2048)
     ap.add_argument("--test-cap", type=int, default=768)
@@ -1304,6 +1641,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--margin-weight", type=float, default=0.25)
     ap.add_argument("--site-weight", type=float, default=0.5)
     ap.add_argument("--canary-frac", type=float, default=0.2)
+    ap.add_argument("--n-folds", type=int, default=5)
+    ap.add_argument("--full-pool", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default=None)
     ap.add_argument("--smoke", action="store_true")
@@ -1362,12 +1701,121 @@ def main(argv: list[str] | None = None) -> int:
         return out
 
     all_rows = _load_stage1_binary(args.stage1_pool)
+    if args.mode == "oof":
+        import train_gbdt_v32 as tg
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for r in all_rows:
+            r["lang_norm"] = str(r["language"]).lower()
+        folds, n_folds = tg._assign_stage1_folds(all_rows, max_folds=int(args.n_folds), seed=int(args.seed))
+        bb_cfg = NomicBertConfig.from_pretrained(hf_snap)
+        max_pos = int(bb_cfg.n_positions)
+        encoded_all = _encode_dataset(tok, all_rows, args.max_len, args.test_cap, args.sut_anchor, max_pos)
+        raw_twins = _load_jsonl(args.twins) if args.twins else []
+        oof_path = out_dir / "z_student_oof.json"
+        z_oof = np.full(len(all_rows), np.nan, dtype=np.float32)
+        completed_folds: set[int] = set()
+        if oof_path.is_file():
+            prev = json.loads(oof_path.read_text(encoding="utf-8"))
+            if prev.get("ids") == [r["id"] for r in all_rows] and len(prev.get("z_oof", [])) == len(all_rows):
+                z_prev = np.asarray(prev["z_oof"], dtype=np.float32)
+                for k in prev.get("completed_folds") or []:
+                    m = folds == int(k)
+                    if m.any() and np.all(np.isfinite(z_prev[m])):
+                        z_oof[m] = z_prev[m]
+                        completed_folds.add(int(k))
+                print(f"[oof] resumed completed_folds={sorted(completed_folds)}", flush=True)
+
+        pad_id = int(tok.pad_token_id or 0)
+        for k in range(n_folds):
+            if k in completed_folds:
+                print(f"[oof] fold {k}/{n_folds} already complete, skipping", flush=True)
+                continue
+            tr_idx = np.where(folds != k)[0]
+            va_idx = np.where(folds == k)[0]
+            tr_rows = [all_rows[i] for i in tr_idx]
+            va_rows = [all_rows[i] for i in va_idx]
+            dc.assert_disjoint_canary(tr_rows, va_rows)
+            tr_enc = [encoded_all[i] for i in tr_idx]
+            va_enc = [encoded_all[i] for i in va_idx]
+            tr_w = tc.training_row_weights(tr_rows, repo_balanced_weight=True, lang_balanced_weight=True).astype(np.float32)
+            tr_twins = dc.select_climb_only_twins(tr_rows, raw_twins, canary_rows=va_rows) if raw_twins else []
+            tr_twin_enc = _encode_twins(tok, tr_twins, args.max_len, args.test_cap, args.sut_anchor, max_pos) if tr_twins else {}
+            print(f"[oof] fold {k}/{n_folds} train={len(tr_rows)} val={len(va_rows)} twins={len(tr_twins)}", flush=True)
+
+            torch.manual_seed(int(args.seed) + k)
+            backbone = NomicBertModel.from_pretrained(hf_snap, dtype=None, device=device, log_backend=False)
+            model = MultiTaskStudentV32(backbone=backbone, op_vocab=OP_VOCAB, op_dim=OP_EMB_DIM, span_hidden=SPAN_HIDDEN).to(device)
+            import time as _time
+            t0_f = _time.perf_counter()
+            stats_f = _train_loop(
+                model=model, tok=tok, train_rows=tr_rows, encoded_rows=tr_enc, row_weights=tr_w,
+                args=args, device=device, z_teacher=None, twins=tr_twins, twin_enc_by_id=tr_twin_enc, site_dataset=[],
+            )
+            model.eval()
+            z_va = _score_head_a_items(model, va_enc, device, args.dtype, max(8, args.batch), pad_id, args.max_len)
+            z_oof[va_idx] = z_va
+            completed_folds.add(k)
+            oof_path.write_text(
+                json.dumps({
+                    "ids": [r["id"] for r in all_rows],
+                    "repo_ids": [r["repo_id"] for r in all_rows],
+                    "languages": [r["lang_norm"] for r in all_rows],
+                    "slices": [r["slice"] for r in all_rows],
+                    "folds": [int(f) for f in folds],
+                    "y": [int(r["y"]) for r in all_rows],
+                    "completed_folds": sorted(completed_folds),
+                    "z_oof": [float(v) if np.isfinite(v) else None for v in z_oof],
+                    "z_student_oof": [float(v) if np.isfinite(v) else None for v in z_oof],
+                }, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            elapsed_f = _time.perf_counter() - t0_f
+            y_va = np.asarray([int(r["y"]) for r in va_rows], dtype=int)
+            m_va = _binary_metrics_dict(y_va, np.array([es._sigmoid(float(v)) for v in z_va]))
+            print(f"[oof] fold {k}/{n_folds} done in {elapsed_f:.1f}s stats={stats_f} val_z={m_va}", flush=True)
+            del model, backbone
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        assert np.all(np.isfinite(z_oof)), "incomplete z_student_oof after OOF loop"
+        direct_oof_p = None
+        if args.direct_oof and Path(args.direct_oof).is_file():
+            d_doc = json.loads(Path(args.direct_oof).read_text(encoding="utf-8"))
+            d_map = dict(zip(d_doc["ids"], d_doc["oof_p_cal"]))
+            direct_oof_p = np.asarray([float(d_map[str(r["id"])]) for r in all_rows], dtype=np.float64)
+
+        fusion_bundle, oof_p_raw, oof_p_cal, cascade_cfg, fusion_report = _fit_oof_fusion_bundle(
+            rows=all_rows, z_student_oof=z_oof, folds=folds, n_folds=n_folds,
+            direct_oof_p=direct_oof_p, seed=int(args.seed), smoke=is_smoke,
+        )
+        (out_dir / "fusion_compact.json").write_text(json.dumps(fusion_bundle, separators=(",", ":")), encoding="utf-8")
+        (out_dir / "v32_cascade_config.json").write_text(json.dumps(cascade_cfg, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "oof_fusion_preds.json").write_text(
+            json.dumps({
+                "ids": [r["id"] for r in all_rows],
+                "languages": [r["lang_norm"] for r in all_rows],
+                "folds": [int(f) for f in folds],
+                "y": [int(r["y"]) for r in all_rows],
+                "z_student_oof": [float(v) for v in z_oof],
+                "oof_p_raw": [float(v) for v in oof_p_raw],
+                "oof_p_cal": [float(v) for v in oof_p_cal],
+            }, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        (out_dir / "oof_fusion_report.json").write_text(json.dumps(fusion_report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(fusion_report, indent=2), flush=True)
+        return 0
+
     if is_smoke:
         train_rows = _select_smoke_subset(all_rows, max_rows=8)
         canary_rows: list[dict[str, Any]] = []
         args.epochs = 1
         args.max_steps = min(args.max_steps, 2) if args.max_steps > 0 else 2
         args.batch = min(args.batch, 2)
+    elif args.full_pool:
+        train_rows = list(all_rows)
+        canary_rows = []
     else:
         climb_mask, canary_mask = hillclimb.partition(all_rows, canary_frac=args.canary_frac, seed=args.seed)
         train_rows = [r for r, keep in zip(all_rows, climb_mask) if keep]
@@ -1469,6 +1917,8 @@ def main(argv: list[str] | None = None) -> int:
         site_dataset=site_dataset,
     )
 
+    locked_fusion = json.loads(Path(args.locked_fusion).read_text(encoding="utf-8")) if args.locked_fusion else None
+    locked_cascade = json.loads(Path(args.locked_cascade_config).read_text(encoding="utf-8")) if args.locked_cascade_config else None
     out_dir = Path(args.out_dir)
     export_summary = export_v32_bundle(
         model=model,
@@ -1481,6 +1931,8 @@ def main(argv: list[str] | None = None) -> int:
         fusion_weights=row_weights,
         device=device,
         smoke=is_smoke,
+        locked_fusion_bundle=locked_fusion,
+        locked_cascade_cfg=locked_cascade,
     )
     lang_counts = dict(Counter(str(r.get("language") or "unknown").lower() for r in train_rows))
     summary = {

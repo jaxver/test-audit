@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_NEURAL_VERSION: &str = "v2.2.1";
+pub const DEFAULT_NEURAL_VERSION: &str = "v3.2";
+pub const FALLBACK_NEURAL_VERSION: &str = "v2.2.1";
 pub const DEFAULT_TAU_ROUTE_AUDIT: f64 = 0.20;
 pub const DEFAULT_TAU_ROUTE_BLOCK: f64 = 0.55;
 
@@ -76,28 +77,33 @@ impl Default for CascadeConfig {
 }
 
 pub fn load_cascade_config(root: &Path) -> CascadeConfig {
-    const REL: &str = "models/v221_cascade_config.json";
-    let mut candidates = vec![root.join(REL)];
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(REL));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent();
-        for _ in 0..=3 {
-            if let Some(d) = dir {
-                candidates.push(d.join(REL));
-                dir = d.parent();
-            } else {
-                break;
+    const RELS: [&str; 2] = [
+        "models/v32_cascade_config.json",
+        "models/v221_cascade_config.json",
+    ];
+    for rel in RELS {
+        let mut candidates = vec![root.join(rel)];
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join(rel));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut dir = exe.parent();
+            for _ in 0..3 {
+                if let Some(d) = dir {
+                    candidates.push(d.join(rel));
+                    dir = d.parent();
+                } else {
+                    break;
+                }
             }
         }
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join(REL));
-    for p in candidates {
-        if p.is_file() {
-            if let Ok(text) = fs::read_to_string(&p) {
-                if let Ok(cfg) = serde_json::from_str::<CascadeConfig>(&text) {
-                    return cfg;
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel));
+        for p in candidates {
+            if p.is_file() {
+                if let Ok(text) = fs::read_to_string(&p) {
+                    if let Ok(cfg) = serde_json::from_str::<CascadeConfig>(&text) {
+                        return cfg;
+                    }
                 }
             }
         }
@@ -115,6 +121,11 @@ pub fn resolve_neural_model_dir(explicit: Option<&Path>, version: &str) -> Resul
             p.display()
         )));
     }
+    let versions: Vec<&str> = if version == DEFAULT_NEURAL_VERSION {
+        vec![version, FALLBACK_NEURAL_VERSION]
+    } else {
+        vec![version]
+    };
     if let Ok(env_dir) = std::env::var("TEST_AUDIT_MODEL_CACHE") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
@@ -122,20 +133,24 @@ pub fn resolve_neural_model_dir(explicit: Option<&Path>, version: &str) -> Resul
             if base.join("manifest.json").is_file() || base.join("student.safetensors").is_file() {
                 return Ok(base);
             }
-            let ver_dir = base.join(version);
-            if ver_dir.is_dir() {
-                return Ok(ver_dir);
+            for ver in &versions {
+                let ver_dir = base.join(ver);
+                if ver_dir.is_dir() {
+                    return Ok(ver_dir);
+                }
             }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home)
-            .join(".cache")
-            .join("test-audit")
-            .join("models")
-            .join(version);
-        if p.is_dir() {
-            return Ok(p);
+        for ver in &versions {
+            let p = PathBuf::from(&home)
+                .join(".cache")
+                .join("test-audit")
+                .join("models")
+                .join(ver);
+            if p.is_dir() {
+                return Ok(p);
+            }
         }
     }
     Err(ToolError(format!(
@@ -423,6 +438,132 @@ pub fn pair_texts_assertion_first(rec: &DumpRecord) -> (String, String) {
         format_sut_block(rec),
     );
     (first, second)
+}
+
+/// Byte-exact parity with `ml/v32/train_student_v32.py::format_v32_pruned_pair`.
+pub fn pair_texts_v32_pruned(rec: &DumpRecord) -> (String, String) {
+    use regex::Regex;
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+
+    static RE_CSHARP_USING: OnceLock<Regex> = OnceLock::new();
+    static RE_RUST_USE: OnceLock<Regex> = OnceLock::new();
+    static RE_PY_TS_IMPORT: OnceLock<Regex> = OnceLock::new();
+    static RE_MOCK_SETUP: OnceLock<Regex> = OnceLock::new();
+    static RE_ASSERTION: OnceLock<Regex> = OnceLock::new();
+    static RE_IDENT: OnceLock<Regex> = OnceLock::new();
+    static RE_BLANK_RUN: OnceLock<Regex> = OnceLock::new();
+
+    let re_cs = RE_CSHARP_USING
+        .get_or_init(|| Regex::new(r"^(?:global\s+)?using\s+(?:static\s+)?[A-Za-z0-9_.\s=]+;\s*$").unwrap());
+    let re_rs = RE_RUST_USE
+        .get_or_init(|| Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;\s*$").unwrap());
+    let re_py_ts = RE_PY_TS_IMPORT.get_or_init(|| {
+        Regex::new(
+            r#"^(?:from\s+[A-Za-z0-9_.]+\s+import\s+.+|import\s+(?:type\s+)?(?:.+\s+from\s+['"][^'"]+['"]|['"][^'"]+['"]|[A-Za-z0-9_.,*{}\s]+);?)\s*$"#,
+        )
+        .unwrap()
+    });
+    let re_mock = RE_MOCK_SETUP
+        .get_or_init(|| Regex::new(r"Mock<|Substitute\.For|MagicMock|AsyncMock|vi\.fn|jest\.fn").unwrap());
+    let re_assert = RE_ASSERTION
+        .get_or_init(|| Regex::new(r"assert|expect|Assert\.|Should\(").unwrap());
+    let re_ident = RE_IDENT.get_or_init(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").unwrap());
+    let re_blank = RE_BLANK_RUN.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
+
+    let lang = rec.language.to_ascii_lowercase();
+    let mut sut_symbols: HashSet<String> = HashSet::new();
+    for entry in rec.resolved_sut.iter().chain(rec.resolved_sut_callees.iter()) {
+        let raw = entry.symbol.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        for part in raw.split("::").flat_map(|s| s.split(['.', '/'])) {
+            let tok = part
+                .trim()
+                .split('<')
+                .next()
+                .unwrap_or("")
+                .split('(')
+                .next()
+                .unwrap_or("");
+            if tok.len() >= 2 {
+                sut_symbols.insert(tok.to_string());
+            }
+        }
+    }
+
+    let is_import = |stripped: &str| -> bool {
+        if stripped.is_empty() {
+            return false;
+        }
+        match lang.as_str() {
+            "csharp" | "cs" => re_cs.is_match(stripped),
+            "rust" | "rs" => re_rs.is_match(stripped),
+            "python" | "py" | "typescript" | "ts" | "tsx" | "javascript" | "js" => {
+                re_py_ts.is_match(stripped)
+            }
+            _ => re_cs.is_match(stripped) || re_rs.is_match(stripped) || re_py_ts.is_match(stripped),
+        }
+    };
+
+    let prune = |code: &str| -> String {
+        if code.is_empty() {
+            return String::new();
+        }
+        let mut kept: Vec<&str> = Vec::new();
+        for line in code.lines() {
+            let stripped = line.trim();
+            if is_import(stripped) {
+                continue;
+            }
+            let refs_sut = !sut_symbols.is_empty()
+                && re_ident
+                    .find_iter(line)
+                    .any(|m| sut_symbols.contains(m.as_str()));
+            if re_mock.is_match(line) && !re_assert.is_match(line) && !refs_sut {
+                continue;
+            }
+            kept.push(line);
+        }
+        let joined = kept.join("\n");
+        let collapsed = re_blank.replace_all(&joined, "\n\n");
+        let trimmed = collapsed.trim();
+        if trimmed.is_empty() {
+            code.trim().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let pruned_test = prune(&rec.test_code_normalized);
+    let raw_helpers: String = rec
+        .inlined_helpers
+        .iter()
+        .filter(|h| !h.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let helpers = if raw_helpers.trim().is_empty() {
+        String::new()
+    } else {
+        prune(&raw_helpers)
+    };
+    let first = if helpers.is_empty() {
+        format!("[LANG={lang}] [TEST]\n{pruned_test}")
+    } else {
+        format!("[LANG={lang}] [TEST]\n{pruned_test}\n[HELPERS]\n{helpers}")
+    };
+    let second = format!("[SUT]\n{}", format_sut_block(rec));
+    (first, second)
+}
+
+pub fn pair_texts_for_order(pair_order: &str, rec: &DumpRecord) -> (String, String) {
+    if pair_order.starts_with("v32_pruned") {
+        pair_texts_v32_pruned(rec)
+    } else {
+        pair_texts_assertion_first(rec)
+    }
 }
 
 /// Discover `ml/v2/score_student_cli.py` for non-`neural` fallback scoring.
@@ -767,6 +908,7 @@ mod candle_runtime {
     pub struct NeuralStudent {
         model: NomicBertStudent,
         tokenizer: Tokenizer,
+        raw_tokenizer: Tokenizer,
         fusion: FusionScorer,
     }
 
@@ -777,9 +919,11 @@ mod candle_runtime {
                 .map_err(|e| ToolError(format!("neural config.json read failed: {e}")))?;
             let cfg: NeuralConfig = serde_json::from_str(&cfg_text)
                 .map_err(|e| ToolError(format!("neural config.json parse failed: {e}")))?;
-            let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+            let mut raw_tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
                 .map_err(|e| ToolError(format!("neural tokenizer.json load failed: {e}")))?;
-            let _ = tokenizer.with_padding(None);
+            let _ = raw_tokenizer.with_padding(None);
+            let _ = raw_tokenizer.with_truncation(None);
+            let mut tokenizer = raw_tokenizer.clone();
             let _ = tokenizer.with_truncation(Some(TruncationParams {
                 max_length: cfg.max_len,
                 strategy: TruncationStrategy::OnlySecond,
@@ -799,25 +943,31 @@ mod candle_runtime {
             Ok(Self {
                 model,
                 tokenizer,
+                raw_tokenizer,
                 fusion,
             })
         }
 
         pub fn tokenize_pair(&self, first: &str, second: &str) -> Result<(Vec<u32>, Vec<u32>), ToolError> {
-            let capped_first = if self.model.cfg.test_cap > 0 {
+            let cap_limit = match (self.model.cfg.test_cap, self.model.cfg.sut_anchor) {
+                (0, _) => 0,
+                (tc, Some(anchor)) => tc.min(anchor.saturating_sub(2)).max(1),
+                (tc, None) => tc,
+            };
+            let capped_first = if cap_limit > 0 {
                 let raw = self
-                    .tokenizer
+                    .raw_tokenizer
                     .encode(first, false)
                     .map_err(|e| ToolError(format!("tokenize first failed: {e}")))?;
                 let ids = raw.get_ids();
-                if ids.len() > self.model.cfg.test_cap {
-                    let half = self.model.cfg.test_cap / 2;
+                if ids.len() > cap_limit {
+                    let half = cap_limit / 2;
                     let head = self
-                        .tokenizer
+                        .raw_tokenizer
                         .decode(&ids[..half], false)
                         .map_err(|e| ToolError(format!("decode head failed: {e}")))?;
                     let tail = self
-                        .tokenizer
+                        .raw_tokenizer
                         .decode(&ids[ids.len() - half..], false)
                         .map_err(|e| ToolError(format!("decode tail failed: {e}")))?;
                     format!("{head}\n...\n{tail}")
@@ -840,8 +990,12 @@ mod candle_runtime {
                 .map_err(|e| ToolError(format!("candle forward failed: {e}")))
         }
 
+        pub fn pair_order(&self) -> &str {
+            &self.model.cfg.pair_order
+        }
+
         pub fn score_record(&self, rec: &DumpRecord) -> Result<(f32, f64, &'static str), ToolError> {
-            let (first, second) = pair_texts_assertion_first(rec);
+            let (first, second) = pair_texts_for_order(&self.model.cfg.pair_order, rec);
             let (ids, type_ids) = self.tokenize_pair(&first, &second)?;
             let z = self.score_ids(&ids, &type_ids)?;
             let p = self.fusion.score(rec, z);
@@ -1115,6 +1269,10 @@ mod tests {
         struct ParityRow {
             id: String,
             record: DumpRecord,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default)]
+            second: Option<String>,
             input_ids: Vec<u32>,
             token_type_ids: Vec<u32>,
             z_student_fp32: f32,
@@ -1129,7 +1287,15 @@ mod tests {
         let mut max_p_exact_diff = 0.0f64;
         let mut max_p_e2e_diff = 0.0f64;
         let mut tier_mismatches = 0usize;
+        let mut pair_text_mismatches = 0usize;
         for row in &rows {
+            if let (Some(exp_f), Some(exp_s)) = (&row.first, &row.second) {
+                let (got_f, got_s) = pair_texts_for_order(student.pair_order(), &row.record);
+                if got_f != *exp_f || got_s != *exp_s {
+                    pair_text_mismatches += 1;
+                    eprintln!("V32_PAIR_TEXT_MISMATCH id={}", row.id);
+                }
+            }
             let z = student.score_ids(&row.input_ids, &row.token_type_ids).unwrap();
             let dz32 = (z - row.z_student_fp32).abs();
             let dz16 = (z - row.z_student_fp16).abs();
@@ -1146,17 +1312,83 @@ mod tests {
             max_p_e2e_diff = max_p_e2e_diff.max((p_e2e - row.p_fusion_calibrated).abs());
         }
         eprintln!(
-            "v32_neural_parity rows={} tier_mismatches={} max_z_fp32={:.6} max_z_fp16={:.6} max_p_exact={:.3e} max_p_e2e={:.6}",
+            "v32_neural_parity rows={} pair_text_mismatches={} tier_mismatches={} max_z_fp32={:.6} max_z_fp16={:.6} max_p_exact={:.3e} max_p_e2e={:.6}",
             rows.len(),
+            pair_text_mismatches,
             tier_mismatches,
             max_z_fp32_diff,
             max_z_fp16_diff,
             max_p_exact_diff,
             max_p_e2e_diff,
         );
+        assert_eq!(pair_text_mismatches, 0, "v3.2 pair_texts_v32_pruned mismatch");
         assert_eq!(tier_mismatches, 0, "v3.2 tier mismatch");
         assert!(max_z_fp16_diff < 1.5e-2, "v3.2 fp16 logit parity exceeded: {max_z_fp16_diff}");
         assert!(max_z_fp32_diff < 2e-3, "v3.2 fp32 logit parity exceeded: {max_z_fp32_diff}");
         assert!(max_p_exact_diff < 1e-12, "v3.2 exact fusion prob parity exceeded: {max_p_exact_diff}");
+        assert!(max_p_e2e_diff < 0.02, "v3.2 e2e fusion prob parity exceeded: {max_p_e2e_diff}");
+    }
+
+    #[cfg(feature = "neural")]
+    #[test]
+    fn v32_score_records_jsonl_from_env() {
+        let (Ok(model_dir), Ok(in_jsonl), Ok(out_jsonl)) = (
+            std::env::var("TEST_NEURAL_SCORE_DIR"),
+            std::env::var("TEST_NEURAL_SCORE_IN"),
+            std::env::var("TEST_NEURAL_SCORE_OUT"),
+        ) else {
+            return;
+        };
+        let shard_idx: usize = std::env::var("TEST_NEURAL_SHARD_IDX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let shard_count: usize = std::env::var("TEST_NEURAL_SHARD_COUNT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        let student = NeuralStudent::from_dir(Path::new(&model_dir)).expect("load NeuralStudent");
+        let text = fs::read_to_string(&in_jsonl).expect("read input jsonl");
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let t0 = std::time::Instant::now();
+        let mut out = String::new();
+        let mut done = 0usize;
+        for (i, line) in lines.iter().enumerate() {
+            if i % shard_count != shard_idx {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line).expect("parse json line");
+            let id = v
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| v.get("test_selector").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| i.to_string());
+            let rec_val = v.get("record").unwrap_or(&v);
+            let rec: DumpRecord = serde_json::from_value(rec_val.clone()).expect("parse DumpRecord");
+            let (z, p, tier) = student.score_record(&rec).expect("score_record");
+            out.push_str(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": id,
+                    "language": rec.language,
+                    "z_student": z,
+                    "p_fusion": p,
+                    "tier": tier,
+                })
+            ));
+            done += 1;
+            if done.is_multiple_of(100) || i + shard_count >= lines.len() {
+                eprintln!(
+                    "shard {}/{} scored {} ({:.1}s)",
+                    shard_idx,
+                    shard_count,
+                    done,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+        }
+        fs::write(&out_jsonl, out).expect("write output jsonl");
     }
 }

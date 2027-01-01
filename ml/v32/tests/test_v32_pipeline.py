@@ -319,6 +319,31 @@ class TestTrainStudentV32(unittest.TestCase):
         self.assertLess(diff3, 1e-6)
         self.assertEqual(b_unjit["fusion_z_jitter_sigma"], 0.0)
 
+    def test_fit_oof_fusion_bundle_and_cascade_config(self) -> None:
+        rows = []
+        for i in range(40):
+            lang = ["python", "typescript", "rust", "csharp"][i % 4]
+            y = 1 if (i // 4) % 2 == 0 else 0
+            rec = _dummy_rec(f"org/r{i % 10}", lang, f"t{i}", f"assert_eq!(f({i}), {i});", "fn f(x: i32) -> i32 { x }", "src/lib.rs")
+            rows.append({"id": f"id_{i}", "repo_id": f"org/r{i % 10}", "language": lang, "y": y, "slice": "random_control", "record": rec})
+        folds = np.array([(i % 10) % 5 for i in range(len(rows))], dtype=int)
+        z = np.array([2.0 if r["y"] == 1 else -2.0 for r in rows], dtype=np.float32)
+        direct_p = np.array([0.75 if r["y"] == 1 else 0.15 for r in rows], dtype=np.float64)
+        bundle, p_raw, p_cal, cfg, rep = ts._fit_oof_fusion_bundle(
+            rows=rows, z_student_oof=z, folds=folds, n_folds=5, direct_oof_p=direct_p, seed=0, smoke=True
+        )
+        self.assertEqual(bundle["schema_version"], "v3.2")
+        self.assertEqual(len(bundle["models"]), 5)
+        self.assertEqual(len(bundle["calibrators"]), 5)
+        self.assertEqual(len(bundle["feature_names"]), 52)
+        self.assertEqual(len(p_raw), 40)
+        self.assertEqual(len(p_cal), 40)
+        self.assertLess(rep["compact_vs_xgb_max_diff"], 1e-6)
+        self.assertIn("tau_route_audit", cfg)
+        self.assertIn("tau_route_block", cfg)
+        self.assertEqual(bundle["tau_route_audit"], cfg["tau_route_audit"])
+        self.assertEqual(bundle["tau_route_block"], cfg["tau_route_block"])
+
 
 if __name__ == "__main__":
     unittest.main()
