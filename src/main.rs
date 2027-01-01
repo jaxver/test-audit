@@ -42,6 +42,7 @@ struct Args {
     strict_unverified: bool,
     verify_best_effort: bool,
     verified_only: bool,
+    show_unverified_audit: bool,
     verify_cache: Option<PathBuf>,
     diff: Option<String>,
     diff_committed_only: bool,
@@ -59,7 +60,7 @@ struct Args {
 }
 
 fn usage_error(msg: &str) -> ! {
-    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup] [--diff REF|staged] [--include-reverse-deps] [--max-reverse-dep-files N] [--verify] [--harden-json PATH] [files ...]");
+    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup] [--diff REF|staged] [--include-reverse-deps] [--max-reverse-dep-files N] [--verify] [--show-unverified-audit] [--harden-json PATH] [files ...]");
     eprintln!("error: {}", msg);
     std::process::exit(2);
 }
@@ -227,6 +228,8 @@ fn parse_args() -> Args {
             args.verify_best_effort = true;
         } else if a == "--verified-only" {
             args.verified_only = true;
+        } else if a == "--show-unverified-audit" {
+            args.show_unverified_audit = true;
         } else if a == "--verify-cache" {
             args.verify_cache = Some(PathBuf::from(take_val("--verify-cache")));
         } else if let Some(v) = a.strip_prefix("--verify-cache=") {
@@ -744,8 +747,10 @@ fn compute_diff_select(
     let mut scan_langs: HashSet<&'static str> = HashSet::new();
     for p in &changed_non_test {
         if is_cross_helper_source(p) {
-            if let Some(lb) = lang_bucket(p) {
-                scan_langs.insert(lb);
+            if effective_reverse_deps {
+                if let Some(lb) = lang_bucket(p) {
+                    scan_langs.insert(lb);
+                }
             }
             changed_cross_helpers.push(p.clone());
         } else {
@@ -757,17 +762,40 @@ fn compute_diff_select(
             changed_prod.push(p.clone());
         }
     }
-    // C# files inside *Tests/ dirs without test methods (e.g. Preflight harness helpers)
-    // act as cross-file test helpers for other C# tests.
+    // C# files inside *Tests/ dirs without test methods (e.g. Preflight harness helpers
+    // or NoOp fakes) act as cross-file helpers; fan-out to unmodified test files is gated
+    // behind --include-reverse-deps while direct assertion weakening inside asserting
+    // helpers stays active in default --diff.
     for p in &changed_test_files {
         if p.ends_with(".cs") {
             if let Ok(src) = fs::read_to_string(root.join(p)) {
                 if test_audit::csharp::count_test_methods_in_csharp(&src) == 0 {
                     changed_cross_helpers.push(p.clone());
-                    scan_langs.insert("cs");
+                    if effective_reverse_deps {
+                        scan_langs.insert("cs");
+                    }
                 }
             }
         }
+    }
+    let mut helper_assertion_weakening: Vec<test_audit::diff::AssertionDelta> = Vec::new();
+    for p in &changed_cross_helpers {
+        let language = match lang_bucket(p) {
+            Some("py") => "python",
+            Some("cs") => "csharp",
+            Some("rs") => "rust",
+            Some("ts") => "typescript",
+            _ => continue,
+        };
+        let Some(base_src) = test_audit::diff::git_show_file(root, base_ref, p) else {
+            continue;
+        };
+        let Ok(head_src) = fs::read_to_string(root.join(p)) else {
+            continue;
+        };
+        helper_assertion_weakening.extend(test_audit::diff::detect_helper_assertion_weakening(
+            language, p, &base_src, &head_src,
+        ));
     }
     let prod_tokens = if effective_reverse_deps {
         collect_meaningful_tokens(root, &changed_prod, changed)
@@ -779,7 +807,11 @@ fn compute_diff_select(
     } else {
         Vec::new()
     };
-    let helper_filter_tokens = collect_filter_tokens(root, &changed_cross_helpers, changed);
+    let helper_filter_tokens = if effective_reverse_deps {
+        collect_filter_tokens(root, &changed_cross_helpers, changed)
+    } else {
+        Vec::new()
+    };
     let deleted_test_files: Vec<String> = deleted_files
         .iter()
         .filter(|p| is_potential_test_file(p) && !test_audit::diff::is_generated_or_ignored_path(p))
@@ -822,27 +854,32 @@ fn compute_diff_select(
 
     let mut cross_helper_hit_files: HashSet<String> = HashSet::new();
     let mut candidate_test_files: HashSet<String> = changed_test_files.clone();
+    let mut helper_hits: Vec<String> = Vec::new();
     let mut prod_only_hits: Vec<String> = Vec::new();
-    for (p, prod_hit, helper_hit) in prefilter_hits {
-        if helper_hit {
-            cross_helper_hit_files.insert(p.clone());
-            candidate_test_files.insert(p);
-        } else if prod_hit && effective_reverse_deps {
-            prod_only_hits.push(p);
+    if effective_reverse_deps {
+        for (p, prod_hit, helper_hit) in prefilter_hits {
+            if helper_hit {
+                helper_hits.push(p);
+            } else if prod_hit {
+                prod_only_hits.push(p);
+            }
         }
-    }
-    if effective_reverse_deps && !prod_only_hits.is_empty() {
+        helper_hits.sort();
+        helper_hits.dedup();
         prod_only_hits.sort();
         prod_only_hits.dedup();
-        if max_reverse_dep_files > 0 && prod_only_hits.len() > max_reverse_dep_files {
-            prod_only_hits.truncate(max_reverse_dep_files);
+        let mut remaining = if max_reverse_dep_files > 0 { max_reverse_dep_files } else { usize::MAX };
+        for p in helper_hits.into_iter().take(remaining) {
+            cross_helper_hit_files.insert(p.clone());
+            candidate_test_files.insert(p);
+            remaining = remaining.saturating_sub(1);
         }
-        for p in prod_only_hits {
+        for p in prod_only_hits.into_iter().take(remaining) {
             candidate_test_files.insert(p);
         }
     }
 
-    if candidate_test_files.is_empty() && deleted_test_files.is_empty() {
+    if candidate_test_files.is_empty() && deleted_test_files.is_empty() && helper_assertion_weakening.is_empty() {
         return Ok(None);
     }
 
@@ -910,6 +947,9 @@ fn compute_diff_select(
     }
     for p in &deleted_test_files {
         impacted_set.insert(p.clone());
+    }
+    for d in &helper_assertion_weakening {
+        impacted_set.insert(d.file_path.clone());
     }
     if impacted_set.is_empty() {
         return Ok(None);
@@ -1007,7 +1047,7 @@ fn compute_diff_select(
     }
     deleted_tests.sort_by(|a, b| (a.file_path.as_str(), a.test_id.as_str()).cmp(&(b.file_path.as_str(), b.test_id.as_str())));
 
-    let mut assertion_weakening: Vec<test_audit::diff::AssertionDelta> = Vec::new();
+    let mut assertion_weakening: Vec<test_audit::diff::AssertionDelta> = helper_assertion_weakening;
     for (file, head_records) in &by_file {
         let Some(base_records) = base_by_file.get(file) else { continue };
         let head_all = all_head_by_file.get(file).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -1019,6 +1059,7 @@ fn compute_diff_select(
         ));
     }
     assertion_weakening.sort_by(|a, b| (a.file_path.as_str(), a.test_id.as_str()).cmp(&(b.file_path.as_str(), b.test_id.as_str())));
+    assertion_weakening.dedup_by(|a, b| a.file_path == b.file_path && a.test_id == b.test_id);
 
     // Keep sibling records only for files represented in selected impacted tests.
     let selected_files: HashSet<String> = selected.iter().map(|r| r.file_path.clone()).collect();
@@ -1050,6 +1091,7 @@ fn check_mode(
     verify_cfg: Option<&VerifyConfig>,
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
     verified_only: bool,
+    show_unverified_audit: bool,
     cache_path: Option<&Path>,
     diff_state: Option<&DiffState>,
     suite_rollup: bool,
@@ -1195,7 +1237,7 @@ fn check_mode(
     let mut model_counts: BTreeMap<String, usize> = BTreeMap::new();
     if tier2_active && baseline.model_findings.is_some() {
         for f in &model_results {
-            if f.tier != "ok" {
+            if f.tier == "block" || (f.tier == "audit" && show_unverified_audit) {
                 *model_counts.entry(model_finding_key(f)).or_insert(0) += 1;
             }
         }
@@ -1311,7 +1353,8 @@ fn check_mode(
         };
         let resp = run_verify(root, &recs, &model_results, vcfg)?;
         for v in &resp.verified {
-            if v.verdict == "verified_defect" {
+            let has_survivor = v.sac_counts.as_ref().map(|s| s.s >= 1).unwrap_or(!v.surviving_diffs.is_empty());
+            if v.verdict == "verified_defect" && has_survivor {
                 let sac_str = v.sac_counts.as_ref().map(|s| format!("S={}, A={}, C={}, ", s.s, s.a, s.c)).unwrap_or_default();
                 let diffs = format_surviving_diffs(&v.surviving_diffs);
                 failures.push(Failure {
@@ -1327,6 +1370,9 @@ fn check_mode(
     if tier2_active {
         if let Some(bf) = &baseline.model_findings {
             for (key, &count) in &model_counts {
+                if !show_unverified_audit && key.ends_with("::model-audit") {
+                    continue;
+                }
                 let allowed = *bf.get(key).unwrap_or(&0);
                 if count > allowed {
                     let path = key.rsplit_once("::").map(|(p, _)| p).unwrap_or(key.as_str()).to_string();
@@ -1340,6 +1386,9 @@ fn check_mode(
             }
             if !scoped {
                 for (key, &allowed) in bf {
+                    if !show_unverified_audit && key.ends_with("::model-audit") {
+                        continue;
+                    }
                     let actual = *model_counts.get(key).unwrap_or(&0);
                     if actual < allowed {
                         let path = key.rsplit_once("::").map(|(p, _)| p).unwrap_or(key.as_str()).to_string();
@@ -1375,7 +1424,7 @@ fn check_mode(
             }
         }
     }
-    if verified_only && verify_resp.is_some() {
+    if !show_unverified_audit || (verified_only && verify_resp.is_some()) {
         audit.clear();
     }
     for f in &failures {
@@ -1384,6 +1433,14 @@ fn check_mode(
     }
     for f in &audit {
         println!("WARN {} {} [model-audit] probability {:.3} {}{}", f.file_path, f.test_id, f.defect_probability, f.category, reasons_suffix(&f.reasons));
+    }
+    if let Some(resp) = &verify_resp {
+        for v in &resp.verified {
+            if v.verdict == "verify_crash_only" {
+                let sac_str = v.sac_counts.as_ref().map(|s| format!("S={} A={} C={}", s.s, s.a, s.c)).unwrap_or_default();
+                println!("INFO {} {} [verify-crash-only] {} ({})", v.file_path, v.test_id, v.verdict_reason, sac_str);
+            }
+        }
     }
     if let Some(report) = &rollup_report {
         print_rollup_summary(report);
@@ -1405,8 +1462,11 @@ fn check_mode(
         println!("{}: {} model audit warning(s)", CHECK, audit.len());
     }
     if let Some(o) = &referee_outcome {
-        if o.unverified_downgraded > 0 {
+        if show_unverified_audit && o.unverified_downgraded > 0 {
             println!("WARN {} test(s) unverified (inconclusive) -> kept as non-blocking [model-audit]", o.unverified_downgraded);
+        }
+        if o.crash_only_info > 0 {
+            println!("INFO {} test(s) killed mutants via crashes only with no surviving mutant (non-blocking [verify-crash-only])", o.crash_only_info);
         }
         let refuted = o.refuted_blocks + o.refuted_audits;
         if refuted > 0 {
@@ -1678,6 +1738,12 @@ fn report_mode_with_findings(
         }
     }
     if let Some(resp) = verify_resp {
+        for v in &resp.verified {
+            if v.verdict == "verify_crash_only" {
+                let sac_str = v.sac_counts.as_ref().map(|s| format!("S={} A={} C={}", s.s, s.a, s.c)).unwrap_or_default();
+                println!("INFO {} {} [verify-crash-only] {} ({})", v.file_path, v.test_id, v.verdict_reason, sac_str);
+            }
+        }
         println!("{}", summary_line(resp));
     }
     println!("{}: scanned {} tests in {} files, {} findings {}", CHECK, tests, candidates_len, found.len(), py_counts_json(&by_rule));
@@ -1940,6 +2006,7 @@ fn run() -> i32 {
                 verify_cfg.as_ref(),
                 ref_cfg.as_ref(),
                 args.verified_only,
+                args.show_unverified_audit,
                 args.suite_rollup,
                 &rollup_cfg,
                 args.harden_json.as_deref(),
@@ -1950,7 +2017,7 @@ fn run() -> i32 {
             report_mode(&root, expanded.as_deref(), args.json, diff_state.as_ref())
         }
     } else {
-        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), tier_rt.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verified_only, args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
+        check_mode(&root, expanded.as_deref(), &baseline_path, (args.files.is_empty() || has_dir_arg) && diff_state.is_none(), args.model_endpoint.as_deref(), native_model.as_ref(), tier_rt.as_ref(), verify_cfg.as_ref(), ref_cfg.as_ref(), args.verified_only, args.show_unverified_audit, args.verify_cache.as_deref(), diff_state.as_ref(), args.suite_rollup, &rollup_cfg, args.harden_json.as_deref(), args.explain)
     };
     match result {
         Ok(code) => code,
@@ -2125,6 +2192,7 @@ fn run_report_with_model(
     verify_cfg: Option<&VerifyConfig>,
     ref_cfg: Option<&test_audit::referee::RefereeConfig>,
     verified_only: bool,
+    show_unverified_audit: bool,
     suite_rollup: bool,
     rollup_cfg: &RollupConfig,
     harden_json: Option<&Path>,
@@ -2291,7 +2359,8 @@ fn run_report_with_model(
                 }
             };
             for v in &resp.verified {
-                if v.verdict == "verified_defect" {
+                let has_survivor = v.sac_counts.as_ref().map(|s| s.s >= 1).unwrap_or(!v.surviving_diffs.is_empty());
+                if v.verdict == "verified_defect" && has_survivor {
                     let line = if v.line > 0 { v.line } else { *span_by_test.get(&(v.file_path.clone(), v.test_id.clone())).unwrap_or(&1) };
                     if let Some(existing) = found.iter_mut().find(|f| f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id) {
                         existing.rule = "verified-defect".into();
@@ -2318,13 +2387,22 @@ fn run_report_with_model(
                     } else {
                         found.retain(|f| !(f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id));
                     }
+                } else if v.verdict == "verify_crash_only" || (v.verdict == "verified_defect" && !has_survivor) {
+                    if explain {
+                        if let Some(existing) = found.iter_mut().find(|f| f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id) {
+                            existing.category = Some("verify-crash-only".into());
+                            existing.hint = "killed mutants via crashes only with no surviving mutant".into();
+                        }
+                    } else {
+                        found.retain(|f| !(f.rule == "model-defect" && f.path == v.file_path && f.test == v.test_id));
+                    }
                 }
             }
             Some(resp)
         }
         None => None,
     };
-    if verified_only && verify_resp.is_some() {
+    if verify_resp.is_some() && (verified_only || (!show_unverified_audit && !explain)) {
         found.retain(|f| !(f.rule == "model-defect" && f.category.as_deref() == Some("model-audit")));
     }
     let harden_report = verify_resp.as_ref().map(|resp| {

@@ -32,7 +32,7 @@ No external server, PyTorch runtime, or scratch directory is required:
 | --- | ---: | --- |
 | `models/direct_v32_mono_lang_bundle.json` | `3.3 MiB` | Stage-1 v3.2 native GBDT (`51` `v3.2` features + empirical-Bayes per-language Platt offsets). Default for `--model-bundle auto` (or an explicit path; override via `TEST_AUDIT_MODEL_BUNDLE`). |
 | `models/direct_v221_mono_lang_bundle.json` | `3.0 MiB` | Legacy Stage-1 fallback (`43` `v22_clean` features), used only when the v3.2 bundle is absent. |
-| `models/v32_cascade_config.json` | `547 B` | v3.2 `climb_cv`-only cascade routing cutoffs (`tau_route_block=0.40`, `tau_route_audit=0.20`). |
+| `models/v32_cascade_config.json` | `547 B` | v3.2 `climb_cv`-only cascade routing cutoffs (`tau_route_block=0.45`, `tau_route_audit=0.20`). |
 | `models/v221_cascade_config.json` | `679 B` | Legacy v2.2.1 routing cutoffs (`tau_route_block=0.55`, `tau_route_audit=0.20`, `tau_route_balanced=0.15`). |
 | `models/v32_site_ranker_bundle.json` | `225.9 KiB` | Stage-3 v3.2 pure-Rust mutant ranker (`53`-feature `site_gbdt_native` + hierarchical `(lang, op)` priors, loaded by `--verify`; disable via `TEST_AUDIT_SITE_BUNDLE=off`). |
 | `models/v3_site_ranker_bundle.json` | `202.7 KiB` | Legacy Stage-3 ranker fallback (`0.25 * site_gbdt_native + 0.75 * op_freq`). |
@@ -58,7 +58,7 @@ test-audit --root /path/to/project --model-bundle auto --verify --harden-json ha
 - **`cascade`:** scores with `fast`, then routes rows at or above `tau_route_audit` (`0.20` in `models/v32_cascade_config.json`; `57.08%` of `climb_cv` OOF rows at `98.68%` audit-TP retention) through the optional v3.2 neural student. Under `--diff`, only `test_modified` tests are routed; siblings stay on `fast` for full-suite context.
 - **`deep`:** scores every eligible row with the neural student.
 
-The neural weights are optional, MIT-licensed, and published separately at [huggingface.co/jaxver/test-audit](https://huggingface.co/jaxver/test-audit) (tag `v3.2.0`). C# and Rust guard `tau_block = 1.01`, routing compiled-language flags to `model-audit` + `--verify`.
+The neural weights are optional, MIT-licensed, and published separately at [huggingface.co/jaxver/test-audit](https://huggingface.co/jaxver/test-audit) (tag `v3.2.0`). Python, C#, and Rust guard `tau_block = 1.01`, routing flags to `model-audit` + `--verify`.
 
 ```sh
 cargo build --release --features neural  # or neural-cuda / neural-metal
@@ -76,8 +76,8 @@ Model directory resolution: `--neural-model-dir DIR` > `TEST_AUDIT_MODEL_CACHE` 
 - **`--model-bundle <PATH|auto> [--explain]`:** Pure-Rust Stage-1 scoring (`direct_v32_mono_lang_bundle.json`, `direct_v221_mono_lang_bundle.json` fallback), emitting lazy TreeSHAP top reason tags on non-`ok` findings (`--explain` includes all rows).
 - **`--model-tier fast|cascade|deep [--neural-model-dir DIR]`:** Selects Stage-1-only, routed, or full neural scoring (see Model Tiers above).
 - **`--suite-rollup`:** Aggregates per-SUT checked field coverage and branch pressure across sibling tests; requires non-empty `sut_return_fields` (`field_cov_defined`) before suppressing focused-sibling audits.
-- **`--diff <base_ref|staged> [--diff-committed-only] [--diff-strict-sut]`:** Selects modified tests (including pure deletions), tests targeting modified SUTs, and flags 6 BASE→HEAD assertion-weakening transitions.
-- **`--verify [--verify-top-k N] [--verify-cache PATH] [--strict-unverified] [--verified-only]`:** Runs isolated `(S, A, C)` micro-mutation refereeing over shortlisted flags using `models/v32_site_ranker_bundle.json` (`v3_site_ranker_bundle.json` fallback) and `ml/mining/schemata_v3.py` (`redundancy_2kill` sound fault matrix). `--verified-only` drops unverified `model-audit` findings once verification has run.
+- **`--diff <base_ref|staged> [--diff-committed-only] [--diff-strict-sut] [--include-reverse-deps] [--max-reverse-dep-files N]`:** Defaults to PR-touched tests (`test_modified`, same-file `helper_modified`, and pure deletions) plus 6 BASE→HEAD assertion-weakening transitions (including asserting cross-file helpers). Pass `--include-reverse-deps` to opt into transitive `sut_modified` and cross-file helper fan-out (capped at `25` files by default).
+- **`--verify [--verify-top-k N] [--verify-cache PATH] [--strict-unverified] [--verified-only] [--show-unverified-audit]`:** Runs isolated `(S, A, C)` micro-mutation refereeing over shortlisted flags using `models/v32_site_ranker_bundle.json` (`v3_site_ranker_bundle.json` fallback) and `ml/mining/schemata_v3.py` (`redundancy_2kill` sound fault matrix). Requires `SURVIVED >= 1` for `verified-defect` (demoting crash-only kills to non-blocking `verify_crash_only`), and suppresses unverified/unprobed `model-audit` rows under `--verify` / `--check` unless `--show-unverified-audit` is passed.
 - **`--harden-json PATH`:** Emits RIPR-guided hardening guidance (`add_boundary_input`, `verify_side_effect_or_triage_equivalent`, `strengthen_assertion`).
 - **`--model-endpoint URL [--model-threshold P]`:** Optional external scoring endpoint (mutually exclusive with `--model-bundle` and `--dump-pairs`).
 

@@ -44,6 +44,7 @@ EB_PRIOR_STRENGTH = 20.0
 DEFAULT_BLEND_GBDT_WEIGHT = 0.25
 DEFAULT_BLEND_OP_WEIGHT = 0.75
 CANONICAL_LANGS = ("python", "csharp", "typescript", "rust")
+GUARDED_BLOCK_LANGUAGES = frozenset({"rust", "csharp", "python"})
 STAGE1_PARITY_LIMIT = 32
 SITE_PARITY_LIMIT = 64
 BLEND_GRID = tuple(round(i * 0.1, 1) for i in range(11))
@@ -547,8 +548,9 @@ def _train_stage1(
         if not mask.any():
             continue
         th_l = calibrate.thresholds_for_oof({"p": oof_p[mask], "y": y[mask], "fold": fold[mask]})
+        tb_l = 1.01 if _normalize_lang(lang) in GUARDED_BLOCK_LANGUAGES else _threshold_float(th_l.get("tau_block"))
         tau_by_lang[lang] = {
-            "tau_block": _threshold_float(th_l.get("tau_block")),
+            "tau_block": tb_l,
             "tau_audit": _threshold_float(th_l.get("tau_audit")),
         }
         metrics_by_lang[lang] = {

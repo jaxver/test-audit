@@ -173,22 +173,36 @@ pub fn format_surviving_diffs(diffs: &[SurvivingDiff]) -> String {
 pub fn summary_line(resp: &VerifyResponse) -> String {
     let mut defect = 0usize;
     let mut ok = 0usize;
+    let mut crash_only = 0usize;
     let mut inconclusive = 0usize;
     for v in &resp.verified {
         match v.verdict.as_str() {
             "verified_defect" => defect += 1,
             "verified_ok" => ok += 1,
+            "verify_crash_only" => crash_only += 1,
             _ => inconclusive += 1,
         }
     }
-    format!(
-        "test-audit: verified {} test(s) ({} defect, {} ok, {} inconclusive, {} skipped)",
-        resp.verified.len(),
-        defect,
-        ok,
-        inconclusive,
-        resp.skipped.len()
-    )
+    if crash_only > 0 {
+        format!(
+            "test-audit: verified {} test(s) ({} defect, {} ok, {} crash-only, {} inconclusive, {} skipped)",
+            resp.verified.len(),
+            defect,
+            ok,
+            crash_only,
+            inconclusive,
+            resp.skipped.len()
+        )
+    } else {
+        format!(
+            "test-audit: verified {} test(s) ({} defect, {} ok, {} inconclusive, {} skipped)",
+            resp.verified.len(),
+            defect,
+            ok,
+            inconclusive,
+            resp.skipped.len()
+        )
+    }
 }
 
 pub fn run_verify(

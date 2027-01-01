@@ -131,6 +131,64 @@ def outside_method_lines(tree: ast.AST) -> set[int]:
     return {int(c.lineno) for c in _outside_constant_nodes(tree)}
 
 
+def or_fallback_indices(tree: ast.AST) -> set[int]:
+    """Return ast.walk indices of value-producing `x or default()` fallback expressions.
+
+    Boolean predicates inside `if`/`while`/`assert`/ternary tests, `not (...)`, or
+    pure comparison disjunctions (`a == 1 or b == 2`) are excluded so branch predicates
+    retain normal mutation priority.
+    """
+    node_to_idx = {id(n): i for i, n in enumerate(ast.walk(tree))}
+    out: set[int] = set()
+
+    def _visit(node: ast.AST, in_bool_ctx: bool) -> None:
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            if not in_bool_ctx and not all(
+                isinstance(v, (ast.Compare, ast.UnaryOp)) for v in node.values
+            ):
+                idx = node_to_idx.get(id(node))
+                if idx is not None:
+                    out.add(idx)
+            for v in node.values:
+                _visit(v, in_bool_ctx)
+            return
+        if isinstance(node, ast.BoolOp):
+            for v in node.values:
+                _visit(v, in_bool_ctx)
+            return
+        if isinstance(node, (ast.If, ast.While)):
+            _visit(node.test, True)
+            for stmt in node.body:
+                _visit(stmt, False)
+            for stmt in node.orelse:
+                _visit(stmt, False)
+            return
+        if isinstance(node, ast.IfExp):
+            _visit(node.test, True)
+            _visit(node.body, False)
+            _visit(node.orelse, False)
+            return
+        if isinstance(node, ast.Assert):
+            _visit(node.test, True)
+            if node.msg is not None:
+                _visit(node.msg, False)
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            _visit(node.operand, True)
+            return
+        if isinstance(node, ast.comprehension):
+            _visit(node.target, False)
+            _visit(node.iter, False)
+            for cond in node.ifs:
+                _visit(cond, True)
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child, False)
+
+    _visit(tree, False)
+    return out
+
+
 def candidates(
     tree: ast.AST,
     lines: set[int],

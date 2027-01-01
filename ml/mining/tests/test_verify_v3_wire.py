@@ -198,6 +198,39 @@ class AggregateSutMatrixTests(unittest.TestCase):
         self.assertEqual(res["groups"][0]["evaluated"], False)
 
 
+class VerifyCrashOnlyAndOrFallbackTests(unittest.TestCase):
+    def test_or_fallback_indices_flags_value_defaults_not_branch_predicates(self):
+        import ast
+        import py_mutator as pm
+
+        src = (
+            "def f(a, b, now_utc, d):\n"
+            "    ts = now_utc or _utc_now()\n"
+            "    val = d.get('k') or ''\n"
+            "    flag = (a == 1) or (b == 2)\n"
+            "    if a or b:\n"
+            "        return ts or val\n"
+            "    return flag\n"
+        )
+        tree = ast.parse(src)
+        fb = pm.or_fallback_indices(tree)
+        cands = pm.candidates(tree, pm.body_lines(tree))
+        fb_lines = sorted(line for idx, op, line in cands if op == "boolean-flip" and idx in fb)
+        non_fb_bool_lines = sorted(line for idx, op, line in cands if op == "boolean-flip" and idx not in fb)
+        self.assertEqual(fb_lines, [2, 3, 6])
+        self.assertEqual(non_fb_bool_lines, [4, 5])
+
+    def test_map_verdict_demotes_crash_only_and_requires_survivor(self):
+        verdict, reason = vtk._map_verdict(None, {"S": 0, "A": 0, "C": 3, "del_assert_kills": 0})
+        self.assertEqual(verdict, "verify_crash_only")
+        self.assertEqual(reason, "CRASH_ONLY_NO_SURVIVOR")
+        verdict2, reason2 = vtk._map_verdict("DEFECT", {"S": 0, "A": 0, "C": 2, "del_assert_kills": 0})
+        self.assertEqual(verdict2, "verify_crash_only")
+        self.assertEqual(reason2, "CRASH_ONLY_NO_SURVIVOR")
+        verdict3, _ = vtk._map_verdict("DEFECT", {"S": 2, "A": 0, "C": 1, "del_assert_kills": 0})
+        self.assertEqual(verdict3, "verified_defect")
+
+
 class EmittedJsonBackwardCompatTests(unittest.TestCase):
     def test_top_level_keys_preserved_and_flags_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:

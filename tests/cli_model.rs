@@ -66,16 +66,28 @@ fn result_body(extra: &str) -> String {
 }
 
 #[test]
-fn check_with_model_audit_exits_zero_and_prints_warning() {
+fn check_with_model_audit_exits_zero_and_suppresses_by_default_until_opt_in() {
     let dir = fixture("audit");
     let body: &'static str = Box::leak(result_body(",\"tier\":\"audit\"").into_boxed_str());
     let (url, handle) = serve_once(body);
     let (code, out) = run(&dir, &url);
     let request = handle.join().unwrap();
     assert_eq!(code, 0, "{}", out);
-    assert!(out.contains("WARN tests/test_add.py test_add [model-audit]"), "{}", out);
-    assert!(out.contains("1 model audit warning(s)"), "{}", out);
+    assert!(!out.contains("WARN tests/test_add.py test_add [model-audit]"), "unverified audit suppressed by default: {}", out);
+    assert!(out.contains("0 model audit warning(s)"), "{}", out);
     assert!(request.contains("\"file_path\":\"tests/test_add.py\""), "{}", request);
+
+    let (url2, handle2) = serve_once(body);
+    let out2 = Command::new(BIN)
+        .current_dir(&dir)
+        .args(["--root", dir.to_str().unwrap(), "--check", "tests/test_add.py", "--model-endpoint", &url2, "--show-unverified-audit"])
+        .output()
+        .unwrap();
+    handle2.join().unwrap();
+    let s2 = format!("{}{}", String::from_utf8_lossy(&out2.stdout), String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(out2.status.code(), Some(0), "{}", s2);
+    assert!(s2.contains("WARN tests/test_add.py test_add [model-audit]"), "{}", s2);
+    assert!(s2.contains("1 model audit warning(s)"), "{}", s2);
 }
 
 #[test]
@@ -199,6 +211,7 @@ fn model_tier_deep_fallback_script_protocol() {
             "--check", "tests/test_add.py",
             "--model-tier", "deep",
             "--neural-model-dir", model_dir.to_str().unwrap(),
+            "--show-unverified-audit",
         ])
         .output()
         .unwrap();

@@ -480,8 +480,18 @@ fn diff_csharp_cross_file_helper_recovers_dependent_test_and_excludes_generated(
         "namespace App.Tests.Preflight {\n  public class Harness { public static int Run() => 2; }\n}\n",
     )
     .unwrap();
+    // Default --diff does not fan out cross-file fakes into unmodified test files.
+    let out_default = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout_default = String::from_utf8_lossy(&out_default.stdout);
+    assert_eq!(out_default.status.code(), Some(0), "stdout={stdout_default}");
+    assert!(!stdout_default.contains("FlowTests.cs"), "stdout={stdout_default}");
+
+    // With --include-reverse-deps, cross-file helper fan-out recovers dependent test.
     let out = Command::new(bin())
-        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--dump-pairs"])
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--include-reverse-deps", "--dump-pairs"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
@@ -492,6 +502,38 @@ fn diff_csharp_cross_file_helper_recovers_dependent_test_and_excludes_generated(
     assert!(suts.iter().any(|s| s["symbol"] == "Service.Compute"), "{:?}", suts);
     assert!(!suts.iter().any(|s| s["symbol"] == "Service"), "should scope to member, not class: {:?}", suts);
     assert!(!suts.iter().any(|s| s["path"].as_str().unwrap_or("").contains("Contracts.g.cs")), "{:?}", suts);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_cross_file_asserting_helper_weakening_still_flags_in_default_diff() {
+    let dir = git_repo("cross-helper-weaken");
+    fs::create_dir_all(dir.join("App.Tests/Preflight")).unwrap();
+    fs::write(
+        dir.join("App.Tests/Preflight/Harness.cs"),
+        "using Xunit;\nnamespace App.Tests.Preflight {\n  public class Harness {\n    public static void AssertReady(int x) {\n      Assert.Equal(2, x);\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("App.Tests/Preflight/FlowTests.cs"),
+        "using Xunit;\nnamespace App.Tests.Preflight {\n  public class FlowTests {\n    [Fact]\n    public void UsesHarness() { Harness.AssertReady(2); }\n  }\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("App.Tests/Preflight/Harness.cs"),
+        "using Xunit;\nnamespace App.Tests.Preflight {\n  public class Harness {\n    public static void AssertReady(int x) {\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("[diff-assertion-weakened]"), "stdout={stdout}");
+    assert!(stdout.contains("Harness::AssertReady"), "stdout={stdout}");
+    assert!(!stdout.contains("FlowTests.cs"), "should not fan out to unmodified tests: {stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
 

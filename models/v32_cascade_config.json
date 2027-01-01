@@ -2,22 +2,22 @@
   "schema_version": 2,
   "extractor_version": "3.2",
   "source": "climb_cv OOF only (never tuned on canary_dev, holdout_v2, or v1_holdout)",
-  "tau_route_block": 0.4,
+  "tau_route_block": 0.45,
   "tau_route_block_climb_stats": {
-    "routed_frac": 0.2833,
-    "routed_n": 2542,
+    "routed_frac": 0.24,
+    "routed_n": 2153,
     "total_n": 8972,
-    "tb_tp": 458,
-    "tb_total": 458,
-    "tp_retention": 1.0
+    "tb_tp": 285,
+    "tb_total": 286,
+    "tp_retention": 0.9965
   },
   "tau_route_audit": 0.2,
   "tau_route_audit_climb_stats": {
-    "routed_frac": 0.5708,
-    "routed_n": 5121,
+    "routed_frac": 0.5701,
+    "routed_n": 5115,
     "total_n": 8972,
-    "ta_tp": 2172,
-    "ta_total": 2201,
-    "tp_retention": 0.9868
+    "ta_tp": 2175,
+    "ta_total": 2218,
+    "tp_retention": 0.9806
   }
 }

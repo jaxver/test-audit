@@ -366,7 +366,7 @@ fn referee_top_k_budget_respect() {
         .env("MOCK_LOG", &log)
         .args([
             "--root", dir.to_str().unwrap(), "--check", "--model-endpoint", &url,
-            "--verify", "--verify-timeout", "30", "--verify-top-k", "3",
+            "--verify", "--verify-timeout", "30", "--verify-top-k", "3", "--show-unverified-audit",
         ]);
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -388,9 +388,14 @@ fn referee_top_k_budget_respect() {
 fn referee_inconclusive_degradation_and_malformed_exit_2() {
     let dir = referee_fixture("inconclusive");
     let script = referee_script(&dir);
-    // Default (no --strict-unverified): downgrade to WARN, exit 0
+    // Default (no --strict-unverified, no --show-unverified-audit): suppressed from warnings, exit 0.
+    let body0 = model_body("tests/test_pricing.py", &[("test_smoke", 0.9, "block")]);
+    let (code0, out0, err0) = run_referee(&dir, &script, &serve_model(body0), "inconclusive", &[]);
+    assert_eq!(code0, 0, "stdout={out0} stderr={err0}");
+    assert!(!out0.contains("WARN tests/test_pricing.py test_smoke [model-audit]"), "stdout={out0}");
+    // With --show-unverified-audit: downgrade to WARN, exit 0.
     let body1 = model_body("tests/test_pricing.py", &[("test_smoke", 0.9, "block")]);
-    let (code, out, err) = run_referee(&dir, &script, &serve_model(body1), "inconclusive", &[]);
+    let (code, out, err) = run_referee(&dir, &script, &serve_model(body1), "inconclusive", &["--show-unverified-audit"]);
     assert_eq!(code, 0, "stdout={out} stderr={err}");
     assert!(out.contains("WARN 1 test(s) unverified"), "stdout={out}");
     assert!(out.contains("WARN tests/test_pricing.py test_smoke [model-audit]"), "stdout={out}");
@@ -652,6 +657,7 @@ fn referee_null_tau_block_language_audit_prioritized_in_verify() {
             "1",
             "--diff",
             "HEAD",
+            "--show-unverified-audit",
         ])
         .output()
         .unwrap();
@@ -806,5 +812,107 @@ print(json.dumps({"verified": verified, "skipped": skipped, "elapsed_s": 0.1}))
     assert!(findings.iter().all(|f| f["category"] != "model-audit"), "unverified audit must be dropped: {v}");
     assert_eq!(v["skipped"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["skipped"][0]["reason"], "no_covered_mutants", "{v}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_suppresses_unverified_audit_by_default_and_demotes_crash_only() {
+    let dir = temp_repo("verify-default-gate");
+    fs::write(
+        dir.join("tests/test_pricing.py"),
+        "from pricing import discount\n\ndef test_smoke():\n    assert discount(120) is not None\n\ndef test_strong():\n    assert discount(120) == 108.0\n\ndef test_zero():\n    discount(120)\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".test-audit-baseline.json"), "{\"version\":1,\"files\":{}}\n").unwrap();
+    let mock = write_mock_script(
+        &dir,
+        r#"#!/usr/bin/env python3
+import json, sys
+rows = [json.loads(l) for l in sys.stdin.read().splitlines() if l.strip()]
+verified, skipped = [], []
+for r in rows:
+    if r["test_id"] == "test_smoke":
+        verified.append({
+            "file_path": r["file_path"],
+            "test_id": r["test_id"],
+            "test_selector": r.get("test_selector", r["test_id"]),
+            "language": "python",
+            "line": 3,
+            "verdict": "verify_crash_only",
+            "verdict_reason": "CRASH_ONLY_NO_SURVIVOR",
+            "sac_counts": {"S": 0, "A": 0, "C": 3},
+            "surviving_diffs": [],
+            "elapsed_s": 0.1,
+        })
+    else:
+        skipped.append({"file_path": r["file_path"], "test_id": r["test_id"], "reason": "no_covered_mutants"})
+print(json.dumps({"verified": verified, "skipped": skipped, "elapsed_s": 0.1}))
+"#,
+    );
+    let tree = "{\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],\"split_indices\":[0,0,0],\"split_conditions\":[0.5,0.4054651,1.38629436],\"default_left\":[0,0,0]}";
+    let bundle = write_referee_bundle(&dir, "bundle.json", tree, "0.95", "0.70", "{}");
+
+    // Report --verify --json without --show-unverified-audit: suppresses skipped model-audit and crash-only, keeps py-no-assert.
+    let out = Command::new(bin())
+        .env("TEST_AUDIT_VERIFY_SCRIPT", &mock)
+        .args([
+            "--root",
+            dir.to_str().unwrap(),
+            "--model-bundle",
+            bundle.to_str().unwrap(),
+            "--verify",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let findings = v.as_array().unwrap();
+    assert!(findings.iter().any(|f| f["rule"] == "py-no-assert" && f["test"] == "test_zero"), "deterministic rule must stay active: {v}");
+    assert!(findings.iter().all(|f| f["category"] != "model-audit"), "unverified model-audit must be suppressed by default under --verify: {v}");
+    assert!(findings.iter().all(|f| f["rule"] != "verified-defect"), "crash-only must not promote to verified-defect: {v}");
+
+    // With --show-unverified-audit: skipped model-audit row is surfaced.
+    let out_show = Command::new(bin())
+        .env("TEST_AUDIT_VERIFY_SCRIPT", &mock)
+        .args([
+            "--root",
+            dir.to_str().unwrap(),
+            "--model-bundle",
+            bundle.to_str().unwrap(),
+            "--verify",
+            "--show-unverified-audit",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v_show: serde_json::Value = serde_json::from_slice(&out_show.stdout).expect("json");
+    assert!(v_show.as_array().unwrap().iter().any(|f| f["category"] == "model-audit" && f["test"] == "test_strong"), "{v_show}");
+
+    // Check mode with only crash-only + skipped audit (remove test_zero): exits 0 with INFO crash-only line.
+    fs::write(
+        dir.join("tests/test_pricing.py"),
+        "from pricing import discount\n\ndef test_smoke():\n    assert discount(120) is not None\n\ndef test_strong():\n    assert discount(120) == 108.0\n",
+    )
+    .unwrap();
+    let chk = Command::new(bin())
+        .env("TEST_AUDIT_VERIFY_SCRIPT", &mock)
+        .args([
+            "--root",
+            dir.to_str().unwrap(),
+            "--check",
+            "--model-bundle",
+            bundle.to_str().unwrap(),
+            "--verify",
+            "--strict-unverified",
+        ])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert_eq!(chk.status.code(), Some(0), "crash-only + skipped audit must exit 0: {chk_out}");
+    assert!(chk_out.contains("[verify-crash-only]"), "stdout={chk_out}");
+    assert!(!chk_out.contains("FAIL"), "stdout={chk_out}");
     let _ = fs::remove_dir_all(&dir);
 }

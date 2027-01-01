@@ -98,7 +98,13 @@ fn run(dir: &Path, args: &[&str]) -> (i32, String) {
 fn check_model_bundle_audit_exits_zero_and_warns() {
     let dir = fixture("audit");
     let bundle = write_bundle(&dir, "bundle.json", tree_leaf(1.0), "null", "0.5", "{}");
-    let (code, out) = run(&dir, &["--check", "tests/test_add.py", "--model-bundle", bundle.to_str().unwrap()]);
+    // Suppressed by default under --check unless --show-unverified-audit is passed.
+    let (code0, out0) = run(&dir, &["--check", "tests/test_add.py", "--model-bundle", bundle.to_str().unwrap()]);
+    assert_eq!(code0, 0, "{}", out0);
+    assert!(!out0.contains("WARN tests/test_add.py test_add [model-audit]"), "{}", out0);
+    assert!(out0.contains("0 model audit warning(s)"), "{}", out0);
+
+    let (code, out) = run(&dir, &["--check", "tests/test_add.py", "--model-bundle", bundle.to_str().unwrap(), "--show-unverified-audit"]);
     assert_eq!(code, 0, "{}", out);
     assert!(out.contains("WARN tests/test_add.py test_add [model-audit] probability 0.731"), "{}", out);
     assert!(out.contains("1 model audit warning(s)"), "{}", out);
@@ -156,7 +162,7 @@ fn check_model_bundle_audit_includes_reasons() {
     let bundle = write_split_bundle(&dir, "bundle.json", "null", "0.5", "{}");
     let (code, out) = run(
         &dir,
-        &["--check", "tests/test_ok.py", "tests/test_flagged.py", "--model-bundle", bundle.to_str().unwrap()],
+        &["--check", "tests/test_ok.py", "tests/test_flagged.py", "--model-bundle", bundle.to_str().unwrap(), "--show-unverified-audit"],
     );
     assert_eq!(code, 0, "{}", out);
     assert!(
@@ -268,7 +274,11 @@ fn net_new_model_audit_fails_check_and_blocks_baseline_raise() {
         "from unittest.mock import Mock\n\ndef test_flagged2():\n    m = Mock()\n    assert add(m, 2) == 3\n",
     )
     .unwrap();
-    let (code, out) = run(&dir, &["--check", "--model-bundle", bp]);
+    // Default --check suppresses unverified model-audit from exit-code gating.
+    let (code0, out0) = run(&dir, &["--check", "--model-bundle", bp]);
+    assert_eq!(code0, 0, "{}", out0);
+    // Opting in with --show-unverified-audit enforces baseline ratchet on model-audit.
+    let (code, out) = run(&dir, &["--check", "--model-bundle", bp, "--show-unverified-audit"]);
     assert_eq!(code, 1, "{}", out);
     assert!(out.contains("FAIL") && out.contains("net-new"), "{}", out);
     let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp]);
@@ -284,7 +294,7 @@ fn fixed_model_finding_fails_lock_gain_and_shrinks_baseline() {
     let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp, "--allow-new"]);
     assert_eq!(code, 0, "{}", out);
     fs::write(dir.join("tests/test_flagged.py"), "def test_flagged():\n    assert add(1, 2) == 3\n").unwrap();
-    let (code, out) = run(&dir, &["--check", "--model-bundle", bp]);
+    let (code, out) = run(&dir, &["--check", "--model-bundle", bp, "--show-unverified-audit"]);
     assert_eq!(code, 1, "{}", out);
     assert!(out.contains("lock the gain in: rerun with --update-baseline"), "{}", out);
     let (code, out) = run(&dir, &["--update-baseline", "--model-bundle", bp]);
@@ -369,7 +379,7 @@ fn v22_bundle_offsets_and_language_tau_drive_cli_score_and_shap() {
     let p_reflect = 1.0f64 / (1.0 + (-(1.5f64 * 1.2 - 0.2 + 0.4)).exp());
     let (code, text) = run(
         &dir,
-        &["--check", "tests/test_add.py", "tests/test_reflect.py", "--model-bundle", bp],
+        &["--check", "tests/test_add.py", "tests/test_reflect.py", "--model-bundle", bp, "--show-unverified-audit"],
     );
     assert_eq!(code, 1, "{}", text);
     assert!(text.contains(&format!("probability {:.3}", p_add)), "{}", text);

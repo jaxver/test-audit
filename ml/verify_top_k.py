@@ -70,12 +70,23 @@ def _normalize_diffs(raw_diffs: list[dict[str, Any]], work_root: Path) -> list[d
     return out
 
 
-def _map_verdict(label: str | None) -> str:
+def _map_verdict(label: str | None, stats: dict[str, Any] | None = None) -> tuple[str, str | None]:
+    """Map SAC outcome into verifier verdict; require non-benign SURVIVED >= 1 for verified_defect."""
+    s_cnt = int((stats or {}).get("S") or 0)
+    a_cnt = int((stats or {}).get("A") or 0)
+    c_cnt = int((stats or {}).get("C") or 0)
+    del_ak = int((stats or {}).get("del_assert_kills") or 0)
     if label == "DEFECT":
-        return "verified_defect"
+        if stats is None or s_cnt >= 1:
+            return "verified_defect", None
+        if a_cnt == 0 and del_ak == 0 and c_cnt >= 1:
+            return "verify_crash_only", "CRASH_ONLY_NO_SURVIVOR"
+        return "verified_inconclusive", "NO_SURVIVING_MUTANT"
     if label == "OK":
-        return "verified_ok"
-    return "verified_inconclusive"
+        return "verified_ok", None
+    if s_cnt == 0 and a_cnt == 0 and del_ak == 0 and c_cnt >= 1:
+        return "verify_crash_only", "CRASH_ONLY_NO_SURVIVOR"
+    return "verified_inconclusive", None
 
 
 _XMT_RETURN = frozenset({"return-constant", "return-default", "fnvalue", "return-none", "return-empty"})
@@ -534,8 +545,16 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
             covered = cov_in_span
     blines = pm.body_lines(tree) & covered
     cands = pm.candidates(tree, blines)
-    # Extreme-first: coarsest return replacements first, deletions last
-    ordered, order_source = order_mutants_with_site_model(cands, rec, site_scorer=site_scorer)
+    fallback_idxs = pm.or_fallback_indices(tree)
+    primary_cands = [c for c in cands if not (c[1] == "boolean-flip" and c[0] in fallback_idxs)]
+    fallback_cands = [c for c in cands if c[1] == "boolean-flip" and c[0] in fallback_idxs]
+    # Extreme-first / site-ranked on primary branch/comparison/return mutations;
+    # deprioritize `x or default()` fallback expressions behind them.
+    if primary_cands:
+        ordered_primary, order_source = order_mutants_with_site_model(primary_cands, rec, site_scorer=site_scorer)
+        ordered = ordered_primary + order_mutants_xmt(fallback_cands, lang="python")
+    else:
+        ordered, order_source = order_mutants_with_site_model(cands, rec, site_scorer=site_scorer)
     chosen = ordered[:max_mutants]
     if fail_fast and chosen:
         # Ensure at least one covered tier-0 return mutant runs first in fail-fast mode
@@ -549,6 +568,7 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
         return "no_covered_mutants"
 
     s_cnt = a_cnt = c_cnt = invalid = vb_valid = ret_valid = ret_surv = del_ak = 0
+    non_benign_s = 0
     surviving_diffs: list[dict[str, Any]] = []
     mutant_outcomes: list[dict[str, Any]] = []
     covered_sites = [
@@ -607,15 +627,18 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
                 })
             is_vb = op in pm.VALUE_BRANCH_OPS
             is_ret = op == "return-constant"
+            is_fallback = op == "boolean-flip" and idx in fallback_idxs
             if is_vb:
                 vb_valid += 1
                 if is_ret:
                     ret_valid += 1
                 if raw == "survived":
-                    s_cnt += 1
-                    if is_ret:
-                        ret_surv += 1
-                    surviving_diffs.append({"file": sut_file, "line": line, "op": op, "before": before, "after": after})
+                    if not is_fallback:
+                        s_cnt += 1
+                        non_benign_s += 1
+                        if is_ret:
+                            ret_surv += 1
+                        surviving_diffs.append({"file": sut_file, "line": line, "op": op, "before": before, "after": after})
                 elif raw == "caught-assert":
                     a_cnt += 1
                     if fail_fast:
@@ -646,8 +669,12 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
     stats["mutant_outcomes"] = mutant_outcomes
     stats["all_mutant_outcomes"] = mutant_outcomes
     stats["covered_sites"] = covered_sites
+    stats["non_benign_survived"] = non_benign_s
     if early_exit:
         label, reason = "OK", "FAST_ASSERT_KILL"
+    elif label == "DEFECT" and non_benign_s == 0:
+        label = None
+        reason = "CRASH_ONLY_NO_SURVIVOR" if (a_cnt == 0 and del_ak == 0 and c_cnt >= 1) else "NO_NON_BENIGN_SURVIVOR"
     return {"label": label, "reason": reason, "stats": stats}
 
 
@@ -939,14 +966,15 @@ def main() -> int:
                 sut_symbol = ""
                 if isinstance(resolved_sut, list) and resolved_sut and isinstance(resolved_sut[0], dict):
                     sut_symbol = str(resolved_sut[0].get("symbol") or "")
+                verdict_str, reason_override = _map_verdict(res.get("label"), stats)
                 verified.append({
                     "file_path": fp,
                     "test_id": tid,
                     "test_selector": str(r.get("test_selector") or tid),
                     "language": lang,
                     "line": int(span[0]) if span else 1,
-                    "verdict": _map_verdict(res.get("label")),
-                    "verdict_reason": str(res.get("reason") or ""),
+                    "verdict": verdict_str,
+                    "verdict_reason": reason_override or str(res.get("reason") or ""),
                     "sac_counts": {
                         "S": int(stats.get("S") or 0),
                         "A": int(stats.get("A") or 0),

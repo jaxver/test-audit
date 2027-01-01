@@ -152,8 +152,23 @@ pub struct RefereeOutcome {
     pub verified: Vec<VerifyItem>,
     pub refuted_blocks: usize,
     pub refuted_audits: usize,
+    pub crash_only_info: usize,
     pub unverified_downgraded: usize,
     pub skipped: Vec<VerifySkipped>,
+}
+
+fn has_surviving_mutant(item: &VerifyItem) -> bool {
+    match &item.sac_counts {
+        Some(s) => s.s >= 1,
+        None => !item.surviving_diffs.is_empty(),
+    }
+}
+
+fn is_crash_only_without_survivor(item: &VerifyItem) -> bool {
+    match &item.sac_counts {
+        Some(s) => s.s == 0 && s.a == 0 && s.c >= 1,
+        None => false,
+    }
 }
 
 fn sac_str(item: &VerifyItem) -> String {
@@ -204,7 +219,17 @@ pub fn adjudicate(
                 )));
             }
         }
-        let verdict = item.as_ref().map(|v| v.verdict.as_str()).unwrap_or("skipped");
+        let raw_verdict = item.as_ref().map(|v| v.verdict.as_str()).unwrap_or("skipped");
+        let verdict = match (raw_verdict, item.as_ref()) {
+            ("verified_defect", Some(it)) if !has_surviving_mutant(it) => {
+                if is_crash_only_without_survivor(it) {
+                    "verify_crash_only"
+                } else {
+                    "verified_inconclusive"
+                }
+            }
+            (v, _) => v,
+        };
         let mut ev_item = item.clone();
         if entry.tier == "block" {
             match verdict {
@@ -236,6 +261,14 @@ pub fn adjudicate(
                     it.final_tier = Some("ok".into());
                     it.transition = Some("block_refuted".into());
                     out.refuted_blocks += 1;
+                }
+                "verify_crash_only" => {
+                    let it = ev_item.as_mut().expect("verified item");
+                    it.verdict = "verify_crash_only".into();
+                    it.ml_tier_in = Some("block".into());
+                    it.final_tier = Some("info".into());
+                    it.transition = Some("crash_only_info".into());
+                    out.crash_only_info += 1;
                 }
                 _ => {
                     let reason = skip_reason.clone().unwrap_or_else(|| "inconclusive".into());
@@ -299,6 +332,14 @@ pub fn adjudicate(
                     it.final_tier = Some("ok".into());
                     it.transition = Some("audit_refuted".into());
                     out.refuted_audits += 1;
+                }
+                "verify_crash_only" => {
+                    let it = ev_item.as_mut().expect("verified item");
+                    it.verdict = "verify_crash_only".into();
+                    it.ml_tier_in = Some("audit".into());
+                    it.final_tier = Some("info".into());
+                    it.transition = Some("crash_only_info".into());
+                    out.crash_only_info += 1;
                 }
                 _ => {
                     if let Some(it) = ev_item.as_mut() {
@@ -459,5 +500,42 @@ mod tests {
         assert_eq!(order, vec!["cs_hi", "ts_mid"]);
         assert_eq!(sl.unshortlisted_audits.len(), 1);
         assert_eq!(sl.unshortlisted_audits[0].test_id, "cs_lo");
+    }
+
+    #[test]
+    fn crash_only_without_survivor_is_non_blocking_info() {
+        let records = vec![rec("python", "tests/test_x.py", "t1")];
+        let findings = vec![finding("tests/test_x.py", "t1", 0.90, "block")];
+        let mut cfg = RefereeConfig::default();
+        cfg.strict_unverified = true;
+        let sl = build_shortlist(&records, &findings, &cfg);
+        let resp = VerifyResponse {
+            verified: vec![VerifyItem {
+                file_path: "tests/test_x.py".into(),
+                test_id: "t1".into(),
+                test_selector: "tests/test_x.py::t1".into(),
+                language: "python".into(),
+                line: 1,
+                verdict: "verified_defect".into(),
+                verdict_reason: "WEAK_ORACLE_CRASH_ONLY".into(),
+                sac_counts: Some(crate::verify::SacCounts { s: 0, a: 0, c: 2, ..Default::default() }),
+                surviving_diffs: vec![],
+                mutants_run: Some(2),
+                early_exit: false,
+                elapsed_s: 0.2,
+                ml_tier_in: None,
+                final_tier: None,
+                transition: None,
+                cached: false,
+                probe_order_source: None,
+                unchecked_outcomes: vec![],
+            }],
+            ..Default::default()
+        };
+        let out = adjudicate(&sl, &findings, &resp, &cfg).unwrap();
+        assert!(out.failures.is_empty(), "{:?}", out.failures);
+        assert!(out.audits.is_empty(), "{:?}", out.audits);
+        assert_eq!(out.crash_only_info, 1);
+        assert_eq!(out.verified[0].verdict, "verify_crash_only");
     }
 }

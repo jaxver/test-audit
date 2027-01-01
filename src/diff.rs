@@ -715,24 +715,22 @@ fn is_existence_or_reflection_assert(language: &str, stmt: &str, full_code: &str
     false
 }
 
-fn only_redundant_existence_or_reflection_deleted(base: &DumpRecord, head: &DumpRecord) -> bool {
-    if head.static_signals.assertions == 0 {
-        return false;
-    }
-    if head.static_signals.rules.iter().any(|r| r == "py-weak-only") {
-        return false;
-    }
-    let base_stmts = extract_assert_stmts(&base.language, &base.test_code_normalized);
-    let head_stmts = extract_assert_stmts(&head.language, &head.test_code_normalized);
+fn only_redundant_existence_or_reflection_deleted_stmts(
+    language: &str,
+    base_stmts: &[String],
+    head_stmts: &[String],
+    base_code: &str,
+    head_code: &str,
+) -> bool {
     if base_stmts.is_empty() || head_stmts.is_empty() {
         return false;
     }
     let mut head_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for s in &head_stmts {
+    for s in head_stmts {
         *head_counts.entry(s.as_str()).or_insert(0) += 1;
     }
     let mut removed: Vec<&str> = Vec::new();
-    for s in &base_stmts {
+    for s in base_stmts {
         if let Some(c) = head_counts.get_mut(s.as_str()) {
             if *c > 0 {
                 *c -= 1;
@@ -746,19 +744,193 @@ fn only_redundant_existence_or_reflection_deleted(base: &DumpRecord, head: &Dump
     }
     if !removed
         .iter()
-        .all(|s| is_existence_or_reflection_assert(&base.language, s, &base.test_code_normalized))
+        .all(|s| is_existence_or_reflection_assert(language, s, base_code))
     {
         return false;
     }
     let base_behavioral = base_stmts
         .iter()
-        .filter(|s| !is_existence_or_reflection_assert(&base.language, s, &base.test_code_normalized))
+        .filter(|s| !is_existence_or_reflection_assert(language, s, base_code))
         .count();
     let head_behavioral = head_stmts
         .iter()
-        .filter(|s| !is_existence_or_reflection_assert(&head.language, s, &head.test_code_normalized))
+        .filter(|s| !is_existence_or_reflection_assert(language, s, head_code))
         .count();
     head_behavioral >= 1 && head_behavioral >= base_behavioral
+}
+
+fn only_redundant_existence_or_reflection_deleted(base: &DumpRecord, head: &DumpRecord) -> bool {
+    if head.static_signals.assertions == 0 {
+        return false;
+    }
+    if head.static_signals.rules.iter().any(|r| r == "py-weak-only") {
+        return false;
+    }
+    let base_stmts = extract_assert_stmts(&base.language, &base.test_code_normalized);
+    let head_stmts = extract_assert_stmts(&head.language, &head.test_code_normalized);
+    only_redundant_existence_or_reflection_deleted_stmts(
+        &base.language,
+        &base_stmts,
+        &head_stmts,
+        &base.test_code_normalized,
+        &head.test_code_normalized,
+    )
+}
+
+fn extract_helper_functions(language: &str, src: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut parser = tree_sitter::Parser::new();
+    let ts_lang = match language {
+        "python" | "py" => tree_sitter_python::LANGUAGE.into(),
+        "csharp" | "cs" => tree_sitter_c_sharp::LANGUAGE.into(),
+        "rust" | "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "typescript" | "ts" | "tsx" | "javascript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        _ => return out,
+    };
+    if parser.set_language(&ts_lang).is_err() {
+        return out;
+    }
+    let Some(tree) = parser.parse(src, None) else {
+        return out;
+    };
+    let bytes = src.as_bytes();
+    fn visit(
+        node: tree_sitter::Node<'_>,
+        bytes: &[u8],
+        src: &str,
+        language: &str,
+        enclosing_class: Option<&str>,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        let kind = node.kind();
+        let next_class = if matches!(
+            kind,
+            "class_definition" | "class_declaration" | "struct_declaration" | "record_declaration"
+        ) {
+            node.child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+                .or(enclosing_class)
+        } else {
+            enclosing_class
+        };
+        let is_fn = match language {
+            "python" | "py" => kind == "function_definition",
+            "csharp" | "cs" => kind == "method_declaration",
+            "rust" | "rs" => kind == "function_item",
+            "typescript" | "ts" | "tsx" | "javascript" => {
+                matches!(kind, "function_declaration" | "method_definition")
+            }
+            _ => false,
+        };
+        if is_fn {
+            if let Some(name) = node.child_by_field_name("name").and_then(|n| n.utf8_text(bytes).ok()) {
+                let key = match enclosing_class {
+                    Some(cls) if !cls.is_empty() => format!("{cls}::{name}"),
+                    _ => name.to_string(),
+                };
+                if let Some(text) = src.get(node.start_byte()..node.end_byte()) {
+                    out.entry(key).or_insert_with(|| text.to_string());
+                }
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            visit(child, bytes, src, language, next_class, out);
+        }
+    }
+    visit(tree.root_node(), bytes, src, language, None, &mut out);
+    out
+}
+
+/// Detect deterministic assertion weakening directly inside a modified cross-file helper
+/// (even when unmodified dependent test files are not fanned out under default `--diff`).
+pub fn detect_helper_assertion_weakening(
+    language: &str,
+    file_path: &str,
+    base_src: &str,
+    head_src: &str,
+) -> Vec<AssertionDelta> {
+    let base_fns = extract_helper_functions(language, base_src);
+    let head_fns = extract_helper_functions(language, head_src);
+    let mut deltas = Vec::new();
+    for (fn_name, base_body) in &base_fns {
+        let base_stmts = extract_assert_stmts(language, base_body);
+        let base_specs = extract_exception_specs(language, base_body);
+        if base_stmts.is_empty() && base_specs.is_empty() {
+            continue;
+        }
+        let head_body = match head_fns.get(fn_name) {
+            Some(b) => b.as_str(),
+            None => "",
+        };
+        let head_stmts = extract_assert_stmts(language, head_body);
+        let head_specs = extract_exception_specs(language, head_body);
+        let base_a = base_stmts.len();
+        let head_a = head_stmts.len();
+        let base_beh = base_stmts
+            .iter()
+            .filter(|s| !is_existence_or_reflection_assert(language, s, base_body))
+            .count();
+        let head_beh = head_stmts
+            .iter()
+            .filter(|s| !is_existence_or_reflection_assert(language, s, head_body))
+            .count();
+        let base_exist = base_a.saturating_sub(base_beh);
+        let head_exist = head_a.saturating_sub(head_beh);
+        let mut reasons: Vec<String> = Vec::new();
+        if head_a < base_a
+            && !only_redundant_existence_or_reflection_deleted_stmts(
+                language,
+                &base_stmts,
+                &head_stmts,
+                base_body,
+                head_body,
+            )
+        {
+            reasons.push("assertions_deleted".to_string());
+        }
+        if head_beh < base_beh && head_exist > base_exist {
+            reasons.push("exact_to_presence".to_string());
+        }
+        let mut used = vec![false; head_specs.len()];
+        let mut exc_broadened = false;
+        for bspec in &base_specs {
+            if let Some((idx, _)) = head_specs
+                .iter()
+                .enumerate()
+                .find(|(i, hspec)| !used[*i] && spec_satisfies(bspec, hspec))
+            {
+                used[idx] = true;
+            } else {
+                exc_broadened = true;
+            }
+        }
+        if exc_broadened {
+            reasons.push("exception_broadened".to_string());
+        }
+        if reasons.is_empty() {
+            continue;
+        }
+        deltas.push(AssertionDelta {
+            test_id: fn_name.clone(),
+            file_path: file_path.to_string(),
+            reasons,
+            base_assertions: base_a,
+            head_assertions: head_a,
+            base_sut_ret_value: base_beh,
+            head_sut_ret_value: head_beh,
+            base_sut_ret_smoke: base_exist,
+            head_sut_ret_smoke: head_exist,
+            base_mock_verifies: 0,
+            head_mock_verifies: 0,
+            base_mock_passthrough_ratio: 0.0,
+            head_mock_passthrough_ratio: 0.0,
+            base_exc_specs: base_specs.iter().map(format_exc_spec).collect(),
+            head_exc_specs: head_specs.iter().map(format_exc_spec).collect(),
+        });
+    }
+    deltas
 }
 
 pub fn detect_assertion_weakening(
@@ -1479,5 +1651,28 @@ mod review_tests {
             "{:?}",
             deltas
         );
+    }
+
+    #[test]
+    fn cross_file_helper_assertion_weakening_flags_asserting_helper_and_ignores_fake() {
+        let base_py = "def assert_valid_response(resp):\n    assert resp.status_code == 200\n    assert resp.json()['ok'] is True\n";
+        let head_py = "def assert_valid_response(resp):\n    assert resp.status_code == 200\n";
+        let py_deltas = detect_helper_assertion_weakening("python", "tests/helpers.py", base_py, head_py);
+        assert_eq!(py_deltas.len(), 1, "{:?}", py_deltas);
+        assert_eq!(py_deltas[0].test_id, "assert_valid_response");
+        assert!(py_deltas[0].reasons.iter().any(|r| r == "assertions_deleted"), "{:?}", py_deltas);
+
+        let base_cs_assert = "public class Harness {\n    public static void AssertReady(int x) {\n        Assert.Equal(2, x);\n    }\n}\n";
+        let head_cs_assert = "public class Harness {\n    public static void AssertReady(int x) {\n        Assert.NotNull(x);\n    }\n}\n";
+        let cs_deltas = detect_helper_assertion_weakening("csharp", "App.Tests/Harness.cs", base_cs_assert, head_cs_assert);
+        assert_eq!(cs_deltas.len(), 1, "{:?}", cs_deltas);
+        assert_eq!(cs_deltas[0].test_id, "Harness::AssertReady");
+        assert!(cs_deltas[0].reasons.iter().any(|r| r == "exact_to_presence"), "{:?}", cs_deltas);
+
+        // Pure non-asserting fake edit emits zero deltas.
+        let base_fake = "public class NoOpApi { public int Ping() => 1; }\n";
+        let head_fake = "public class NoOpApi { public int Ping() => 2; public int Pong() => 3; }\n";
+        let fake_deltas = detect_helper_assertion_weakening("csharp", "App.Tests/NoOpApi.cs", base_fake, head_fake);
+        assert!(fake_deltas.is_empty(), "{:?}", fake_deltas);
     }
 }
