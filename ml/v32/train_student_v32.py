@@ -229,12 +229,62 @@ def _map_span_with_sequence_ids(
 
 def _site_to_char_span(rec: dict[str, Any], site: dict[str, Any]):
     span = site.get("mut_char_span")
-    if span is not None:
-        return span
+    if isinstance(span, (list, tuple)) and len(span) == 2:
+        try:
+            s, e = int(span[0]), int(span[1])
+            if s >= 0 and e > s:
+                return [s, e]
+        except (TypeError, ValueError):
+            pass
     line_val = site.get("mut_line") if site.get("mut_line") is not None else site.get("line")
     if line_val is None:
         return None
     return sh._candidate_char_span(rec, {"line": line_val})
+
+
+def _resolve_site_span_and_base(
+    rec: dict[str, Any],
+    second_in: str,
+    site: dict[str, Any],
+    default_base: int,
+) -> tuple[list[int] | None, int]:
+    span = site.get("mut_char_span")
+    if isinstance(span, (list, tuple)) and len(span) == 2:
+        try:
+            s, e = int(span[0]), int(span[1])
+            if s >= 0 and e > s:
+                return [s, e], default_base
+        except (TypeError, ValueError):
+            pass
+    line_val = site.get("mut_line") if site.get("mut_line") is not None else site.get("line")
+    if line_val is not None:
+        try:
+            ln = int(line_val)
+        except (TypeError, ValueError):
+            return None, default_base
+        site_file = _norm_rel_path(site.get("sut_file"))
+        for entry in rec.get("resolved_sut") or []:
+            if not isinstance(entry, dict):
+                continue
+            code = str(entry.get("code") or "")
+            sp = entry.get("line_span")
+            ep = _norm_rel_path(entry.get("path"))
+            if not code or not isinstance(sp, (list, tuple)) or len(sp) != 2:
+                continue
+            if site_file and ep and ep != site_file and not ep.endswith("/" + site_file) and not site_file.endswith("/" + ep):
+                continue
+            lo, hi = int(sp[0]), int(sp[1])
+            if lo <= ln <= hi:
+                lines = code.splitlines(keepends=True)
+                rel_idx = ln - lo
+                if 0 <= rel_idx < len(lines):
+                    start = sum(len(x) for x in lines[:rel_idx])
+                    end = start + len(lines[rel_idx].rstrip("\r\n"))
+                    if end > start:
+                        base = second_in.find(code)
+                        if base >= 0:
+                            return [start, end], base
+    return _site_to_char_span(rec, site), default_base
 
 
 def encode_anchored_pair(
@@ -297,9 +347,9 @@ def encode_anchored_pair(
     mapped_sites: list[dict[str, Any]] = []
     if sites:
         for pos, site in enumerate(sites):
-            char_span = _site_to_char_span(rec, site)
+            char_span, site_base = _resolve_site_span_and_base(rec, second_in, site, sut_base)
             tok_start, tok_end = _map_span_with_sequence_ids(
-                offsets, seq_ids, sep_idx, char_span, sut_base, len(ids)
+                offsets, seq_ids, sep_idx, char_span, site_base, len(ids)
             )
             if tok_start is None or tok_end is None:
                 continue
