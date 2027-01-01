@@ -28,6 +28,104 @@ impl OutputFormat {
     }
 }
 
+/// Policy controlling which finding categories fail the gate (exit code 1) vs warn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailOnPolicy {
+    /// Deterministic structural defects (`cannot-fail-no-assert`, `silent-early-return`, `deleted-test`, `assertion-weakening`).
+    pub structural: bool,
+    /// Deterministic contract checks (`unexercised-contract`, `contract-claim-stripped`).
+    pub contracts: bool,
+    /// Diff-site surviving mutants (`PSEUDO_TESTED_DIFF` outcome=survived).
+    pub survived: bool,
+    /// Diff-site crash-only probes (`PSEUDO_TESTED_DIFF` outcome=crash_only).
+    pub crash_only: bool,
+    /// Diff-site zero-reach findings (`UNCOVERED_IN_SCOPED_SUITE`, plus `UNCOVERED_OUTSIDE_SCOPE` when `--strict-cone`).
+    pub uncovered: bool,
+}
+
+impl FailOnPolicy {
+    pub const fn all() -> Self {
+        Self {
+            structural: true,
+            contracts: true,
+            survived: true,
+            crash_only: true,
+            uncovered: true,
+        }
+    }
+
+    pub const fn deterministic() -> Self {
+        Self {
+            structural: true,
+            contracts: true,
+            survived: false,
+            crash_only: false,
+            uncovered: false,
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            structural: false,
+            contracts: false,
+            survived: false,
+            crash_only: false,
+            uncovered: false,
+        }
+    }
+
+    pub fn parse(spec: &str) -> Result<Self, ToolError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(ToolError(
+                "invalid --fail-on value '': expected all, deterministic, none, or comma-separated tiers (structural, contracts, survived, crash-only, uncovered)".to_string(),
+            ));
+        }
+        let mut policy = Self::none();
+        for raw_tok in trimmed.split(',') {
+            let tok = raw_tok.trim().to_ascii_lowercase();
+            match tok.as_str() {
+                "all" => {
+                    policy = Self::all();
+                }
+                "deterministic" => {
+                    policy.structural = true;
+                    policy.contracts = true;
+                }
+                "structural" => {
+                    policy.structural = true;
+                }
+                "contracts" | "contract" => {
+                    policy.contracts = true;
+                }
+                "survived" => {
+                    policy.survived = true;
+                }
+                "crash-only" | "crash_only" => {
+                    policy.crash_only = true;
+                }
+                "uncovered" => {
+                    policy.uncovered = true;
+                }
+                "none" => {}
+                other => {
+                    return Err(ToolError(format!(
+                        "unknown --fail-on tier '{}': expected all, deterministic, none, structural, contracts, survived, crash-only, or uncovered",
+                        other
+                    )));
+                }
+            }
+        }
+        Ok(policy)
+    }
+}
+
+impl Default for FailOnPolicy {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeltaTestGateResult {
     pub file_path: String,
@@ -57,22 +155,39 @@ pub struct GateReport {
     #[serde(default)]
     pub strict_cone: bool,
     #[serde(default)]
+    pub fail_on: FailOnPolicy,
+    #[serde(default)]
     pub diagnostics: Vec<String>,
 }
 
 impl GateReport {
+    fn site_verdict_blocks(&self, verdict: &DiffSiteVerdict) -> bool {
+        match verdict {
+            DiffSiteVerdict::PseudoTestedSurvived { .. } => self.fail_on.survived,
+            DiffSiteVerdict::PseudoTestedCrashOnly { .. } => self.fail_on.crash_only,
+            DiffSiteVerdict::UncoveredInScopedSuite => self.fail_on.uncovered,
+            DiffSiteVerdict::UncoveredOutsideScope { .. } => {
+                self.strict_cone && self.fail_on.uncovered
+            }
+            DiffSiteVerdict::Killed { .. }
+            | DiffSiteVerdict::VerificationInconclusive { .. } => false,
+        }
+    }
+
     pub fn has_blocking_failures(&self) -> bool {
         self.site_results
             .iter()
-            .any(|r| r.verdict.is_blocking(self.strict_cone))
-            || self
-                .delta_test_results
-                .iter()
-                .any(|r| r.verdict.is_blocking())
-            || !self.contract_violations.is_empty()
-            || self.contract_renames.iter().any(|r| !r.acknowledged)
-            || !self.assertion_weakening.is_empty()
-            || self.deleted_tests.iter().any(|d| !d.acknowledged)
+            .any(|r| self.site_verdict_blocks(&r.verdict))
+            || (self.fail_on.structural
+                && (self
+                    .delta_test_results
+                    .iter()
+                    .any(|r| r.verdict.is_blocking())
+                    || !self.assertion_weakening.is_empty()
+                    || self.deleted_tests.iter().any(|d| !d.acknowledged)))
+            || (self.fail_on.contracts
+                && (!self.contract_violations.is_empty()
+                    || self.contract_renames.iter().any(|r| !r.acknowledged)))
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -93,6 +208,7 @@ impl GateReport {
                     reached_count,
                     probes_run,
                 } => {
+                    let level = if self.fail_on.survived { "FAIL" } else { "WARN" };
                     let tests_summary = if sr.reached_tests.len() <= 5 {
                         sr.reached_tests.join(",")
                     } else {
@@ -103,7 +219,8 @@ impl GateReport {
                         )
                     };
                     lines.push(format!(
-                        "[FAIL] PSEUDO_TESTED_DIFF {}:{} `{}` -> `{}` (outcome=survived, reached={}, probes={}, ms={}, tests=[{}])",
+                        "[{}] PSEUDO_TESTED_DIFF {}:{} `{}` -> `{}` (outcome=survived, reached={}, probes={}, ms={}, tests=[{}])",
+                        level,
                         s.file_path,
                         s.line,
                         s.before,
@@ -117,23 +234,34 @@ impl GateReport {
                 DiffSiteVerdict::PseudoTestedCrashOnly {
                     reached_count,
                     crashing_test,
-                } => lines.push(format!(
-                    "[FAIL] PSEUDO_TESTED_DIFF {}:{} `{}` -> `{}` (outcome=crash_only, reached={}, probes={}, ms={}, crashing_test={})",
-                    s.file_path,
-                    s.line,
-                    s.before,
-                    s.after,
-                    reached_count,
-                    sr.probes.len(),
-                    sr.elapsed_ms,
-                    crashing_test
-                )),
-                DiffSiteVerdict::UncoveredInScopedSuite => lines.push(format!(
-                    "[FAIL] UNCOVERED_IN_SCOPED_SUITE {}:{} `{}` (cone=complete, callers_in_diff=0)",
-                    s.file_path, s.line, s.symbol
-                )),
+                } => {
+                    let level = if self.fail_on.crash_only { "FAIL" } else { "WARN" };
+                    lines.push(format!(
+                        "[{}] PSEUDO_TESTED_DIFF {}:{} `{}` -> `{}` (outcome=crash_only, reached={}, probes={}, ms={}, crashing_test={})",
+                        level,
+                        s.file_path,
+                        s.line,
+                        s.before,
+                        s.after,
+                        reached_count,
+                        sr.probes.len(),
+                        sr.elapsed_ms,
+                        crashing_test
+                    ));
+                }
+                DiffSiteVerdict::UncoveredInScopedSuite => {
+                    let level = if self.fail_on.uncovered { "FAIL" } else { "WARN" };
+                    lines.push(format!(
+                        "[{}] UNCOVERED_IN_SCOPED_SUITE {}:{} `{}` (cone=complete, callers_in_diff=0)",
+                        level, s.file_path, s.line, s.symbol
+                    ));
+                }
                 DiffSiteVerdict::UncoveredOutsideScope { skipped_targets } => {
-                    let level = if self.strict_cone { "FAIL" } else { "WARN" };
+                    let level = if self.strict_cone && self.fail_on.uncovered {
+                        "FAIL"
+                    } else {
+                        "WARN"
+                    };
                     let summary = if skipped_targets.len() <= 5 {
                         skipped_targets.join(",")
                     } else {
@@ -162,25 +290,28 @@ impl GateReport {
                 )),
             }
         }
+        let structural_level = if self.fail_on.structural { "FAIL" } else { "WARN" };
+        let contracts_level = if self.fail_on.contracts { "FAIL" } else { "WARN" };
         for dt in &self.delta_test_results {
             match &dt.verdict {
                 DeltaTestVerdict::Ok => {}
                 DeltaTestVerdict::CannotFailNoAssert => lines.push(format!(
-                    "[FAIL] CANNOT_FAIL_NO_ASSERT {}:{} {}",
-                    dt.file_path, dt.line, dt.test_id
+                    "[{}] CANNOT_FAIL_NO_ASSERT {}:{} {}",
+                    structural_level, dt.file_path, dt.line, dt.test_id
                 )),
                 DeltaTestVerdict::SilentEarlyReturn {
                     prod_frames_hit,
                     assertions_executed,
                 } => lines.push(format!(
-                    "[FAIL] SILENT_EARLY_RETURN {}:{} {} (prod_frames_hit={}, assertions_executed={})",
-                    dt.file_path, dt.line, dt.test_id, prod_frames_hit, assertions_executed
+                    "[{}] SILENT_EARLY_RETURN {}:{} {} (prod_frames_hit={}, assertions_executed={})",
+                    structural_level, dt.file_path, dt.line, dt.test_id, prod_frames_hit, assertions_executed
                 )),
             }
         }
         for v in &self.contract_violations {
             lines.push(format!(
-                "[FAIL] UNEXERCISED_CONTRACT {}:{} {} (class={}, claim={}, traced_error_branches={}, fault_mocks={})",
+                "[{}] UNEXERCISED_CONTRACT {}:{} {} (class={}, claim={}, traced_error_branches={}, fault_mocks={})",
+                contracts_level,
                 v.file_path,
                 v.line,
                 v.test_id,
@@ -191,7 +322,11 @@ impl GateReport {
             ));
         }
         for r in &self.contract_renames {
-            let level = if r.acknowledged { "INFO" } else { "FAIL" };
+            let level = if r.acknowledged {
+                "INFO"
+            } else {
+                contracts_level
+            };
             lines.push(format!(
                 "[{}] CONTRACT_CLAIM_STRIPPED {}:{} `{}` -> `{}` (stripped={}, body_sim={:.2})",
                 level,
@@ -205,14 +340,19 @@ impl GateReport {
         }
         for a in &self.assertion_weakening {
             lines.push(format!(
-                "[FAIL] ASSERTION_WEAKENED {}:0 {} ({})",
+                "[{}] ASSERTION_WEAKENED {}:0 {} ({})",
+                structural_level,
                 a.file_path,
                 a.test_id,
                 a.reasons.join(", ")
             ));
         }
         for d in &self.deleted_tests {
-            let level = if d.acknowledged { "INFO" } else { "FAIL" };
+            let level = if d.acknowledged {
+                "INFO"
+            } else {
+                structural_level
+            };
             lines.push(format!(
                 "[{}] TEST_DELETED {} {} (base_assertions={})",
                 level, d.file_path, d.test_id, d.base_assertions
@@ -249,9 +389,11 @@ impl GateReport {
 
     pub fn format_text(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
+        let structural_tag = if self.fail_on.structural { "FAIL" } else { "WARN" };
         for a in &self.assertion_weakening {
             lines.push(format!(
-                "FAIL test-audit - {} [diff-assertion-weakened] {} ({})",
+                "{} test-audit - {} [diff-assertion-weakened] {} ({})",
+                structural_tag,
                 a.file_path,
                 a.test_id,
                 a.reasons.join(", ")
@@ -266,15 +408,17 @@ impl GateReport {
                 ));
             } else {
                 lines.push(format!(
-                    "FAIL test-audit - {} [diff-test-deleted] {} (base assertions: {})",
-                    d.file_path, d.test_id, d.base_assertions
+                    "{} test-audit - {} [diff-test-deleted] {} (base assertions: {})",
+                    structural_tag, d.file_path, d.test_id, d.base_assertions
                 ));
             }
         }
         let compact = self.format_agent_compact();
         for line in compact.lines() {
             if line.starts_with("[FAIL] ASSERTION_WEAKENED ")
+                || line.starts_with("[WARN] ASSERTION_WEAKENED ")
                 || line.starts_with("[FAIL] TEST_DELETED ")
+                || line.starts_with("[WARN] TEST_DELETED ")
                 || line.starts_with("[INFO] TEST_DELETED ")
             {
                 continue;

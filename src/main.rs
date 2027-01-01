@@ -10,7 +10,7 @@ use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding, Reaso
 use test_audit::rules::*;
 use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyItem, VerifyResponse};
 use test_audit::gate::{run_gate, GateConfig};
-use test_audit::gate_report::OutputFormat;
+use test_audit::gate_report::{FailOnPolicy, OutputFormat};
 use test_audit::harden::{build_harden_report, HardenReport};
 use test_audit::neural::{self, CascadeConfig, ModelTier, DEFAULT_NEURAL_VERSION};
 use test_audit::rollup::{RollupConfig, RollupReport};
@@ -78,6 +78,7 @@ struct Args {
     max_diff_mutants: usize,
     gate_budget_ms: u64,
     strict_cone: bool,
+    fail_on: FailOnPolicy,
     max_test_targets: usize,
     exclude_e2e: bool,
     language_filter: Option<String>,
@@ -85,7 +86,7 @@ struct Args {
 }
 
 fn usage_error(msg: &str) -> ! {
-    eprintln!("usage: test-audit [gate|triage] [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--format text|json|agent-compact] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup|--no-suite-rollup] [--diff REF|staged] [--max-diff-mutants N] [--gate-budget-ms MS] [--strict-cone] [--max-test-targets N] [--exclude-e2e] [--include-reverse-deps] [--max-reverse-dep-files N] [--verify] [--show-unverified-audit] [--harden-json PATH] [files ...]");
+    eprintln!("usage: test-audit [gate|triage] [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--format text|json|agent-compact] [--fail-on all|deterministic|none|structural,contracts,survived,crash-only,uncovered] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup|--no-suite-rollup] [--diff REF|staged] [--max-diff-mutants N] [--gate-budget-ms MS] [--strict-cone] [--max-test-targets N] [--exclude-e2e] [--include-reverse-deps] [--max-reverse-dep-files N] [--verify] [--show-unverified-audit] [--harden-json PATH] [files ...]");
     eprintln!("error: {}", msg);
     std::process::exit(2);
 }
@@ -292,6 +293,11 @@ fn parse_args() -> Args {
             args.gate_budget_ms = v.parse::<u64>().unwrap_or_else(|_| usage_error("invalid integer value for --gate-budget-ms"));
         } else if a == "--strict-cone" {
             args.strict_cone = true;
+        } else if a == "--fail-on" {
+            let v = take_val("--fail-on");
+            args.fail_on = FailOnPolicy::parse(&v).unwrap_or_else(|e| usage_error(&e.0));
+        } else if let Some(v) = a.strip_prefix("--fail-on=") {
+            args.fail_on = FailOnPolicy::parse(v).unwrap_or_else(|e| usage_error(&e.0));
         } else if a == "--max-test-targets" {
             let v = take_val("--max-test-targets");
             args.max_test_targets = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --max-test-targets"));
@@ -1896,6 +1902,7 @@ fn run_gate_cli(root: &Path, args: &Args) -> i32 {
                     arid_suppressed: 0,
                     wall_ms: 0,
                     strict_cone: args.strict_cone,
+                    fail_on: args.fail_on,
                     diagnostics: Vec::new(),
                 };
                 if let Ok(s) = empty.to_json_pretty() {
@@ -1912,6 +1919,7 @@ fn run_gate_cli(root: &Path, args: &Args) -> i32 {
         max_diff_mutants: args.max_diff_mutants,
         gate_budget_ms: args.gate_budget_ms,
         strict_cone: args.strict_cone,
+        fail_on: args.fail_on,
         max_test_targets: args.max_test_targets,
         exclude_e2e: args.exclude_e2e,
         language_filter: args.language_filter.clone(),

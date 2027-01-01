@@ -117,6 +117,54 @@ fn gate_passes_on_well_tested_diff_and_fails_on_pseudo_tested_diff() {
         stdout_fail.contains("[FAIL] PSEUDO_TESTED_DIFF"),
         "stdout={stdout_fail}"
     );
+
+    // 3. With `--fail-on deterministic`, surviving diff mutant downgrades to [WARN] while
+    //    deterministic ASSERTION_WEAKENED still blocks (exit 1).
+    let out_det = Command::new(bin())
+        .args([
+            "gate",
+            "--root",
+            dir.to_str().unwrap(),
+            "--diff",
+            "HEAD",
+            "--fail-on",
+            "deterministic",
+            "--format",
+            "agent-compact",
+        ])
+        .output()
+        .unwrap();
+    let stdout_det = String::from_utf8_lossy(&out_det.stdout);
+    assert_eq!(out_det.status.code(), Some(1), "stdout={stdout_det}");
+    assert!(
+        stdout_det.contains("[WARN] PSEUDO_TESTED_DIFF")
+            && stdout_det.contains("[FAIL] ASSERTION_WEAKENED"),
+        "stdout={stdout_det}"
+    );
+
+    // 4. With `--fail-on contracts` (neither structural nor survived), both downgrade to [WARN] and exit 0.
+    let out_warn = Command::new(bin())
+        .args([
+            "gate",
+            "--root",
+            dir.to_str().unwrap(),
+            "--diff",
+            "HEAD",
+            "--fail-on",
+            "contracts",
+            "--format",
+            "agent-compact",
+        ])
+        .output()
+        .unwrap();
+    let stdout_warn = String::from_utf8_lossy(&out_warn.stdout);
+    assert_eq!(out_warn.status.code(), Some(0), "stdout={stdout_warn}");
+    assert!(
+        stdout_warn.contains("[WARN] PSEUDO_TESTED_DIFF")
+            && stdout_warn.contains("[WARN] ASSERTION_WEAKENED")
+            && stdout_warn.contains("[PASS] gate ok:"),
+        "stdout={stdout_warn}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -12,6 +12,30 @@ pub enum AridReason {
     DefensiveTautology,
     ClockOrIdFallback,
     ReadThroughCache,
+    PathCompositionOperator,
+    StringConcatOperator,
+    FloatEpsilonBoundary,
+    DeclarativeWiringOrUiLayout,
+}
+
+fn is_epsilon_token(lower: &str) -> bool {
+    lower.contains("epsilon")
+        || lower.contains("1e-5")
+        || lower.contains("1e-6")
+        || lower.contains("1e-7")
+        || lower.contains("1e-8")
+        || lower.contains("1e-9")
+        || lower.contains("1e-10")
+        || lower.contains("1e-12")
+}
+
+fn is_strictness_only_relational_flip(before: &str, after: &str) -> bool {
+    for (a, b) in [("<=", "<"), (">=", ">"), ("<", "<="), (">", ">=")] {
+        if before.contains(a) && before.replacen(a, b, 1) == after {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `Some(reason)` when a changed line is semantically arid (not worth mutating).
@@ -28,8 +52,9 @@ pub fn classify_arid(
         return None;
     }
     let lower = line.to_lowercase();
+    let before_lower = before.trim().to_lowercase();
+    let after_lower = after.trim().to_lowercase();
     let changed_lower = format!("{} {}", before, after).to_lowercase();
-    let _ = language;
 
     // Diagnostics / telemetry.
     if lower.contains("tracing::")
@@ -48,6 +73,96 @@ pub fn classify_arid(
         || lower.contains("stopwatch")
     {
         return Some(AridReason::DiagnosticsOrTelemetry);
+    }
+
+    // Python pathlib.Path `/` path composition is not arithmetic division (`/` -> `*` always TypeErrors).
+    if language == "python" && before_lower.contains('/') && after_lower.contains('*') {
+        let is_path_join = before_lower.contains("path(")
+            || before_lower.contains("parents[")
+            || before_lower.contains("/ \"")
+            || before_lower.contains("/ '")
+            || before_lower.contains("/\"")
+            || before_lower.contains("/'")
+            || before_lower.contains("/ f\"")
+            || before_lower.contains("/ f'")
+            || before_lower.contains("/f\"")
+            || before_lower.contains("/f'")
+            || lower.contains("path(")
+            || lower.contains("parents[")
+            || lower.contains("directory() /")
+            || lower.contains("_dir /")
+            || lower.contains("_path /")
+            || lower.contains("root /")
+            || lower.contains("dir /");
+        if is_path_join {
+            return Some(AridReason::PathCompositionOperator);
+        }
+    }
+
+    // String concatenation `+` -> `-` is a non-arithmetic operator flip (always TypeError/invalid).
+    if before_lower.contains('+') && after_lower.contains('-') {
+        let is_string_concat = before_lower.contains("+ \"")
+            || before_lower.contains("+ '")
+            || before_lower.contains("+\"")
+            || before_lower.contains("+'")
+            || before_lower.contains("+ f\"")
+            || before_lower.contains("+ f'")
+            || before_lower.contains("\" +")
+            || before_lower.contains("' +")
+            || before_lower.contains("json.dumps(")
+            || before_lower.contains("string.concat")
+            || before_lower.contains("format!(")
+            || lower.contains("json.dumps(") && (lower.contains("+ \"") || lower.contains("+ '"))
+            || lower.contains("string.concat");
+        if is_string_concat {
+            return Some(AridReason::StringConcatOperator);
+        }
+    }
+
+    // Measure-zero floating-point epsilon strictness toggles (`<`/`<=` or `>`/`>=` against epsilon).
+    if is_strictness_only_relational_flip(before.trim(), after.trim())
+        && (is_epsilon_token(&before_lower) || is_epsilon_token(&lower))
+    {
+        return Some(AridReason::FloatEpsilonBoundary);
+    }
+
+    // Declarative DI container registrations, UI styling/layout constants, property-setter dedup, and schema docs metadata.
+    let fn_lower_early = enclosing_fn.to_lowercase();
+    let is_cs_setter_dedup = language == "csharp"
+        && fn_lower_early == "set"
+        && (lower.contains("equalitycomparer")
+            || (lower.contains("return")
+                && (lower.contains("== value")
+                    || lower.contains("value ==")
+                    || lower.contains("equals("))))
+        && !delta_t_text.to_lowercase().contains("propertychanged");
+    if is_cs_setter_dedup
+        || lower.contains(".addsingleton")
+        || lower.contains(".addscoped")
+        || lower.contains(".addtransient")
+        || lower.contains(".tryaddsingleton")
+        || lower.contains(".tryaddscoped")
+        || lower.contains(".tryaddtransient")
+        || lower.contains(".registersingleton")
+        || lower.contains(".registerscoped")
+        || lower.contains(".registertransient")
+        || lower.contains("avaloniaproperty.register")
+        || lower.contains("styledproperty")
+        || lower.contains("directproperty")
+        || lower.contains("pseudoclasses.set(")
+        || lower.contains("new thickness(")
+        || lower.contains("new cornerradius(")
+        || lower.contains("new solidcolorbrush(")
+        || lower.contains("color.parse(")
+        || lower.contains("horizontalalignment.")
+        || lower.contains("verticalalignment.")
+        || lower.contains("grid.setrow(")
+        || lower.contains("grid.setcolumn(")
+        || (language == "python"
+            && (lower.contains("json_schema_extra=")
+                || (lower.contains("field(") && lower.contains("description="))))
+    {
+        return Some(AridReason::DeclarativeWiringOrUiLayout);
     }
 
     // Capacity / allocation hints.

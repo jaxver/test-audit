@@ -280,8 +280,14 @@ pub struct SiteGateResult {
 pub struct LanguageGatePlan {
     pub language: String,
     pub sites: Vec<SelectedDiffSite>,
-    /// Sibling-inclusive baseline trace test files/targets.
+    /// Sibling-inclusive baseline trace test files/targets (union of Stage A and Stage B).
     pub trace_test_files: Vec<String>,
+    /// Stage A (Direct Fast Ring): PR-touched non-heavy tests + 1-hop stem/direct-import unit tests.
+    #[serde(default)]
+    pub stage_a_test_files: Vec<String>,
+    /// Stage B (Outer Reverse Cone): multi-hop reverse-cone and heavy/property/integration tests.
+    #[serde(default)]
+    pub stage_b_test_files: Vec<String>,
     /// All non-generated delta-S production files for this language (used by contract tracing).
     #[serde(default)]
     pub delta_s_files: Vec<String>,

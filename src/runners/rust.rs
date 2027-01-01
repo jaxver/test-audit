@@ -920,6 +920,35 @@ pub fn run_rust_gate(root: &Path, plan: &LanguageGatePlan) -> LanguageGateOutput
         discovered = all_tests;
     }
 
+    // Order Stage A (PR-touched + 1-hop) tests ahead of Stage B (outer cone) tests.
+    let stage_a_files = if !plan.stage_a_test_files.is_empty() {
+        &plan.stage_a_test_files
+    } else {
+        &plan.trace_test_files
+    };
+    let mut stage_a_tests: Vec<DiscoveredTest> = Vec::new();
+    let mut stage_b_tests: Vec<DiscoveredTest> = Vec::new();
+    for tc in discovered {
+        let target_name = artifacts
+            .iter()
+            .find(|(exe, _, _)| exe == &tc.bin)
+            .map(|(_, name, _)| name.as_str())
+            .unwrap_or("");
+        if plan.stage_b_test_files.is_empty()
+            || target_matches_trace(stage_a_files, target_name, &tc.src_path, root)
+            || plan.delta_test_ids.iter().any(|d| d.ends_with(&tc.name))
+        {
+            stage_a_tests.push(tc);
+        } else {
+            stage_b_tests.push(tc);
+        }
+    }
+    let mut ordered_discovered: Vec<DiscoveredTest> = Vec::new();
+    ordered_discovered.extend(stage_a_tests);
+    let stage_a_count = ordered_discovered.len();
+    ordered_discovered.extend(stage_b_tests);
+    let discovered = ordered_discovered;
+
     let max_site = plan
         .sites
         .iter()
@@ -942,9 +971,24 @@ pub fn run_rust_gate(root: &Path, plan: &LanguageGatePlan) -> LanguageGateOutput
     let site_ids: Vec<u32> = plan.sites.iter().map(|s| s.site_id).collect();
     let shm_env = shm.env_vars();
 
-    let trace_start = Instant::now();
+    let overall_start = Instant::now();
+    let budget_dur = Duration::from_millis(plan.gate_budget_ms);
+    let trace_ceiling = if plan.gate_budget_ms > 0 {
+        Some(overall_start + budget_dur.mul_f64(0.60))
+    } else {
+        None
+    };
+    let overall_deadline = if plan.gate_budget_ms > 0 {
+        Some(overall_start + budget_dur)
+    } else {
+        None
+    };
     let mut traces: Vec<TestTraceRecord> = Vec::new();
-    for tc in &discovered {
+    let mut trace_ms: u64 = 0;
+    let mut probe_ms_total: u64 = 0;
+    let mut trace_budget_hit = false;
+
+    let run_trace = |tc: &DiscoveredTest| -> TestTraceRecord {
         shm.clear();
         let mut cmd = Command::new(&tc.bin);
         cmd.arg(&tc.name)
@@ -956,11 +1000,18 @@ pub fn run_rust_gate(root: &Path, plan: &LanguageGatePlan) -> LanguageGateOutput
         for (k, v) in &shm_env {
             cmd.env(k, v);
         }
-        let (success, timed_out, _out, elapsed) = run_captured(cmd, Duration::from_secs(30));
+        let timeout = trace_ceiling
+            .map(|d| {
+                d.saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(30))
+                    .max(Duration::from_millis(500))
+            })
+            .unwrap_or_else(|| Duration::from_secs(30));
+        let (success, timed_out, _out, elapsed) = run_captured(cmd, timeout);
         let passed = success && !timed_out;
         let reached = shm.reached(&site_ids);
         let prod_hits = reached.len() as u32;
-        traces.push(TestTraceRecord {
+        TestTraceRecord {
             test_id: tc.name.clone(),
             file_path: rel_path_string(&tc.src_path, root),
             was_skipped: tc.ignored,
@@ -972,38 +1023,71 @@ pub fn run_rust_gate(root: &Path, plan: &LanguageGatePlan) -> LanguageGateOutput
             traced_error_branches: 0,
             traced_negative_return_branches: 0,
             has_static_sut_ref: plan.delta_test_ids.iter().any(|d| d.ends_with(&tc.name)),
-        });
-    }
-    let trace_ms = trace_start.elapsed().as_millis() as u64;
+        }
+    };
 
-    let probe_start = Instant::now();
-    let mut probe_ms_total: u64 = 0;
     let mut ordered_sites: Vec<&SelectedDiffSite> = plan.sites.iter().collect();
     ordered_sites.sort_by(|a, b| {
         b.survival_score
             .partial_cmp(&a.survival_score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut results_by_site: HashMap<u32, SiteGateResult> = HashMap::new();
-    for site in ordered_sites {
-        let site_start = Instant::now();
-        let reach = order_reach(site, &discovered, &traces, root, &plan.delta_test_ids);
-        let reached_tests: Vec<String> = reach
-            .iter()
-            .map(|&idx| discovered[idx].name.clone())
-            .collect();
-        let budget_elapsed = probe_start.elapsed().as_millis() as u64;
-        let budget_exhausted =
-            plan.gate_budget_ms == 0 || budget_elapsed >= plan.gate_budget_ms;
-        let mut probes: Vec<ProbeRecord> = Vec::new();
-        let verdict = if reach.is_empty() {
-            rollup_site_verdict(site.role, 0, &probes, &plan.cone)
-        } else if budget_exhausted {
-            DiffSiteVerdict::VerificationInconclusive {
-                reason: InconclusiveReason::GateBudgetExceeded,
+
+    struct RustSiteAccum {
+        reached_indices: Vec<usize>,
+        probes: Vec<ProbeRecord>,
+        killed: Option<(String, u32)>,
+        probe_budget_hit: bool,
+        elapsed_ms: u64,
+    }
+    let mut accum_by_site: HashMap<u32, RustSiteAccum> = plan
+        .sites
+        .iter()
+        .map(|s| {
+            (
+                s.site_id,
+                RustSiteAccum {
+                    reached_indices: Vec::new(),
+                    probes: Vec::new(),
+                    killed: None,
+                    probe_budget_hit: false,
+                    elapsed_ms: 0,
+                },
+            )
+        })
+        .collect();
+
+    let probe_new_range = |start_idx: usize,
+                               traces: &[TestTraceRecord],
+                               accum_by_site: &mut HashMap<u32, RustSiteAccum>,
+                               probe_ms_total: &mut u64| {
+        for site in &ordered_sites {
+            let Some(accum) = accum_by_site.get_mut(&site.site_id) else {
+                continue;
+            };
+            if accum.killed.is_some() {
+                continue;
             }
-        } else {
-            for &idx in &reach {
+            let site_start = Instant::now();
+            let all_reach = order_reach(site, &discovered, traces, root, &plan.delta_test_ids);
+            let new_reach: Vec<usize> = all_reach
+                .into_iter()
+                .filter(|&idx| idx >= start_idx && !accum.reached_indices.contains(&idx))
+                .collect();
+            if new_reach.is_empty() {
+                continue;
+            }
+            for &idx in &new_reach {
+                accum.reached_indices.push(idx);
+            }
+            for &idx in &new_reach {
+                let budget_exhausted = overall_deadline
+                    .map(|dl| Instant::now() >= dl)
+                    .unwrap_or(true);
+                if budget_exhausted {
+                    accum.probe_budget_hit = true;
+                    break;
+                }
                 let tc = &discovered[idx];
                 let baseline_ms = traces[idx].baseline_ms;
                 let timeout_ms = baseline_ms.saturating_mul(3).max(250);
@@ -1019,7 +1103,7 @@ pub fn run_rust_gate(root: &Path, plan: &LanguageGatePlan) -> LanguageGateOutput
                 }
                 let (success, timed_out, output, elapsed) =
                     run_captured(cmd, Duration::from_millis(timeout_ms));
-                probe_ms_total += elapsed;
+                *probe_ms_total += elapsed;
                 let raw = if success && !timed_out {
                     RawProbeOutcome::Passed
                 } else {
@@ -1027,34 +1111,117 @@ pub fn run_rust_gate(root: &Path, plan: &LanguageGatePlan) -> LanguageGateOutput
                 };
                 let outcome = classify_raw_outcome(site.role, raw);
                 let killed = matches!(outcome, CellOutcome::AssertKill { .. });
-                probes.push(ProbeRecord {
+                accum.probes.push(ProbeRecord {
                     test_id: tc.name.clone(),
                     outcome,
                     elapsed_ms: elapsed,
                 });
                 if killed {
+                    accum.killed = Some((tc.name.clone(), accum.probes.len() as u32));
                     break;
                 }
             }
-            rollup_site_verdict(site.role, reached_tests.len() as u32, &probes, &plan.cone)
-        };
-        let elapsed_ms = site_start.elapsed().as_millis() as u64;
-        results_by_site.insert(
-            site.site_id,
-            SiteGateResult {
-                site: site.clone(),
-                verdict,
-                reached_tests,
-                probes,
-                elapsed_ms,
-            },
-        );
+            accum.elapsed_ms += site_start.elapsed().as_millis() as u64;
+        }
+    };
+
+    // Stage A: trace direct tests up to 60% trace ceiling, then probe immediately.
+    let ta0 = Instant::now();
+    for (idx, tc) in discovered.iter().take(stage_a_count).enumerate() {
+        if let Some(dl) = trace_ceiling {
+            if Instant::now() >= dl {
+                trace_budget_hit = true;
+                diagnostics.push(format!(
+                    "gate_budget_exceeded: rust stage_a trace stopped at {}/{} tests",
+                    idx, stage_a_count
+                ));
+                break;
+            }
+        }
+        traces.push(run_trace(tc));
+    }
+    trace_ms += ta0.elapsed().as_millis() as u64;
+    probe_new_range(0, &traces, &mut accum_by_site, &mut probe_ms_total);
+
+    // Stage B: trace outer cone tests only if open sites remain and trace ceiling allows.
+    let any_open = plan.sites.iter().any(|s| {
+        accum_by_site
+            .get(&s.site_id)
+            .map(|a| a.killed.is_none())
+            .unwrap_or(false)
+    });
+    if any_open && stage_a_count < discovered.len() {
+        let b_start = traces.len();
+        let tb0 = Instant::now();
+        for (offset, tc) in discovered.iter().skip(stage_a_count).enumerate() {
+            if let Some(dl) = trace_ceiling {
+                if Instant::now() >= dl {
+                    trace_budget_hit = true;
+                    diagnostics.push(format!(
+                        "gate_budget_exceeded: rust stage_b trace stopped at {}/{} tests",
+                        stage_a_count + offset,
+                        discovered.len()
+                    ));
+                    break;
+                }
+            }
+            traces.push(run_trace(tc));
+        }
+        trace_ms += tb0.elapsed().as_millis() as u64;
+        if traces.len() > b_start {
+            probe_new_range(b_start, &traces, &mut accum_by_site, &mut probe_ms_total);
+        }
     }
 
     let site_results: Vec<SiteGateResult> = plan
         .sites
         .iter()
-        .filter_map(|s| results_by_site.remove(&s.site_id))
+        .map(|site| {
+            let accum = accum_by_site.remove(&site.site_id).unwrap_or(RustSiteAccum {
+                reached_indices: Vec::new(),
+                probes: Vec::new(),
+                killed: None,
+                probe_budget_hit: false,
+                elapsed_ms: 0,
+            });
+            let reached_tests: Vec<String> = accum
+                .reached_indices
+                .iter()
+                .map(|&idx| discovered[idx].name.clone())
+                .collect();
+            let verdict = if let Some((killer_test, probes_run)) = accum.killed {
+                DiffSiteVerdict::Killed {
+                    killer_test,
+                    probes_run,
+                }
+            } else if reached_tests.is_empty() {
+                if trace_budget_hit {
+                    DiffSiteVerdict::VerificationInconclusive {
+                        reason: InconclusiveReason::GateBudgetExceeded,
+                    }
+                } else {
+                    rollup_site_verdict(site.role, 0, &accum.probes, &plan.cone)
+                }
+            } else if accum.probes.is_empty() && accum.probe_budget_hit {
+                DiffSiteVerdict::VerificationInconclusive {
+                    reason: InconclusiveReason::GateBudgetExceeded,
+                }
+            } else {
+                rollup_site_verdict(
+                    site.role,
+                    reached_tests.len() as u32,
+                    &accum.probes,
+                    &plan.cone,
+                )
+            };
+            SiteGateResult {
+                site: site.clone(),
+                verdict,
+                reached_tests,
+                probes: accum.probes,
+                elapsed_ms: accum.elapsed_ms,
+            }
+        })
         .collect();
     LanguageGateOutput {
         language: plan.language.clone(),

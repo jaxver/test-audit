@@ -2,8 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use test_audit::runners::csharp::{
-    canary_diagnostic, canary_required, classify_canary_result, classify_csharp_assembly,
-    classify_csharp_exception, run_csharp_gate, CanaryOutcome, CsharpAssemblyKind,
+    canary_diagnostic, canary_required, choose_test_projects, classify_canary_result,
+    classify_csharp_assembly, classify_csharp_exception, run_csharp_gate, CanaryOutcome,
+    CsharpAssemblyKind,
 };
 use test_audit::runners::ts::{map_ts_exception, run_ts_gate};
 use test_audit::verdict::{
@@ -276,6 +277,8 @@ public static class Program {
             prod,
         )],
         trace_test_files: vec!["Tests.cs".to_string()],
+        stage_a_test_files: Vec::new(),
+        stage_b_test_files: Vec::new(),
         delta_s_files: Vec::new(),
         delta_test_ids: vec!["Tests.PoisonTest".to_string()],
         cone: ConeCompleteness::Complete,
@@ -402,6 +405,8 @@ export function silentTest() {
         language: "ts".to_string(),
         sites: site_defs,
         trace_test_files: vec!["tests/gate.test.mjs".to_string()],
+        stage_a_test_files: Vec::new(),
+        stage_b_test_files: Vec::new(),
         delta_s_files: Vec::new(),
         delta_test_ids: vec![
             "tests/gate.test.mjs::killedTest".to_string(),
@@ -467,6 +472,145 @@ export function silentTest() {
     assert_eq!(
         classify_delta_test(false, Some(killed_trace)),
         DeltaTestVerdict::Ok
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn choose_test_projects_ranks_unit_assembly_before_ui_and_batches_multiple() {
+    let root = temp_dir("cs_multi_proj");
+    fs::create_dir_all(root.join("Core")).unwrap();
+    fs::create_dir_all(root.join("SharedTests")).unwrap();
+    fs::create_dir_all(root.join("UiTests")).unwrap();
+    fs::create_dir_all(root.join("LinkedTests")).unwrap();
+
+    fs::write(
+        root.join("Core/Core.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Core/Scale.cs"),
+        "public static class Scale { public static int F(int x) => x * 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("SharedTests/Shared.Tests.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"..\\Core\\Core.csproj\" /><Compile Include=\"..\\LinkedTests\\**\\*.cs\" /></ItemGroup><ItemGroup><PackageReference Include=\"xunit.v3\" /><PackageReference Include=\"Avalonia.Headless\" /></ItemGroup></Project>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("UiTests/Port.Tests.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"..\\Core\\Core.csproj\" /><PackageReference Include=\"Avalonia.Headless.XUnit\" /></ItemGroup></Project>",
+    )
+    .unwrap();
+    fs::write(root.join("LinkedTests/ScaleTests.cs"), "public class ScaleTests {}").unwrap();
+    for i in 1..=5 {
+        fs::write(
+            root.join(format!("UiTests/PreviewTests{i}.cs")),
+            format!("public class PreviewTests{i} {{}}"),
+        )
+        .unwrap();
+    }
+
+    let projects = vec![
+        root.join("Core/Core.csproj"),
+        root.join("UiTests/Port.Tests.csproj"),
+        root.join("SharedTests/Shared.Tests.csproj"),
+    ];
+    let s = site(
+        1,
+        "Core/Scale.cs",
+        "x * 2",
+        "x * 3",
+        "Scale.F",
+        SiteRole::Standard,
+        "public static class Scale { public static int F(int x) => x * 2; }\n",
+    );
+    let (selected, skipped) = choose_test_projects(
+        &projects,
+        &root,
+        &[
+            "LinkedTests/ScaleTests.cs".to_string(),
+            "UiTests/PreviewTests1.cs".to_string(),
+            "UiTests/PreviewTests2.cs".to_string(),
+            "UiTests/PreviewTests3.cs".to_string(),
+            "UiTests/PreviewTests4.cs".to_string(),
+            "UiTests/PreviewTests5.cs".to_string(),
+        ],
+        &[s],
+        3,
+    );
+    assert!(skipped.is_empty());
+    assert_eq!(selected.len(), 2);
+    assert_eq!(
+        selected[0].file_name().unwrap().to_str().unwrap(),
+        "Shared.Tests.csproj"
+    );
+    assert_eq!(
+        selected[1].file_name().unwrap().to_str().unwrap(),
+        "Port.Tests.csproj"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ts_gate_resolves_tsconfig_path_aliases_extensionless_ts_and_css_stubs() {
+    let root = temp_dir("ts_aliases");
+    fs::create_dir_all(root.join("src/utils")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{
+  // Comment and alias mapping
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let calc_src = "import './styles.css';\nexport function double(x: number): number {\n  return x * 2;\n}\n";
+    fs::write(root.join("src/utils/styles.css"), ".box { color: red; }\n").unwrap();
+    fs::write(root.join("src/utils/calc.ts"), calc_src).unwrap();
+    fs::write(
+        root.join("tests/calc.test.ts"),
+        "import assert from 'node:assert/strict';\nimport { double } from '@/utils/calc';\nexport function aliasTest() {\n  assert.equal(double(4), 8);\n}\n",
+    )
+    .unwrap();
+
+    let plan = LanguageGatePlan {
+        language: "typescript".to_string(),
+        sites: vec![site(
+            1,
+            "src/utils/calc.ts",
+            "x * 2",
+            "x * 3",
+            "double",
+            SiteRole::Standard,
+            calc_src,
+        )],
+        trace_test_files: vec!["tests/calc.test.ts".to_string()],
+        stage_a_test_files: vec!["tests/calc.test.ts".to_string()],
+        stage_b_test_files: Vec::new(),
+        delta_s_files: vec!["src/utils/calc.ts".to_string()],
+        delta_test_ids: vec!["tests/calc.test.ts::aliasTest".to_string()],
+        cone: ConeCompleteness::Complete,
+        gate_budget_ms: 30_000,
+    };
+    let output = run_ts_gate(&root, &plan).expect("ts alias gate");
+    assert_eq!(output.site_results.len(), 1);
+    assert!(
+        matches!(
+            &output.site_results[0].verdict,
+            DiffSiteVerdict::Killed { killer_test, .. } if killer_test == "tests/calc.test.ts::aliasTest"
+        ),
+        "verdict={:?} diags={:?}",
+        output.site_results[0].verdict,
+        output.diagnostics
     );
     let _ = fs::remove_dir_all(&root);
 }

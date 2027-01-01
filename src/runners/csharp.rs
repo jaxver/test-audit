@@ -410,32 +410,129 @@ fn is_test_csproj_text(proj: &Path, lower_text: &str) -> bool {
         || lower_text.contains("mstest")
 }
 
-fn choose_test_project(projects: &[PathBuf], root: &Path, trace_test_files: &[String]) -> PathBuf {
-    let mut best = projects[0].clone();
-    let mut best_score = i32::MIN;
+fn csproj_project_references(proj: &Path, text: &str) -> Vec<PathBuf> {
+    let proj_dir = proj.parent().unwrap_or(proj);
+    let re = Regex::new(r#"<ProjectReference\s+[^>]*Include="([^"]+)""#).expect("projref regex");
+    let mut out = Vec::new();
+    for cap in re.captures_iter(text) {
+        let Some(raw) = cap.get(1).map(|m| m.as_str()) else { continue };
+        let norm = raw.replace('\\', "/");
+        let p = Path::new(&norm);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            proj_dir.join(p)
+        };
+        out.push(normalize_lexical(&joined));
+    }
+    out
+}
+
+fn csproj_transitive_refs(
+    start: &Path,
+    refs_map: &std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+) -> std::collections::HashSet<PathBuf> {
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    let norm_start = normalize_lexical(start);
+    visited.insert(norm_start.clone());
+    queue.push_back(norm_start);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(nexts) = refs_map.get(&cur) {
+            for n in nexts {
+                if visited.insert(n.clone()) {
+                    queue.push_back(n.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn is_ui_csproj_text(lower_text: &str) -> bool {
+    lower_text.contains("avalonia.headless.xunit")
+        || lower_text.contains("avalonia.headless.nunit")
+        || lower_text.contains("avalonia.desktop")
+        || lower_text.contains("usewpf")
+        || lower_text.contains("system.windows")
+}
+
+fn is_windows_only_csproj_text(lower_text: &str) -> bool {
+    lower_text.contains("-windows</targetframework")
+        || lower_text.contains("-windows;")
+        || lower_text.contains("<usewpf>true</usewpf>")
+        || lower_text.contains("<usewindowsforms>true</usewindowsforms>")
+}
+
+/// Selects up to `max_projects` cone-matched C# test `.csproj` assemblies in execution order
+/// (fast unit test projects before Avalonia/WPF UI assemblies), returning `(selected, skipped)`.
+pub fn choose_test_projects(
+    projects: &[PathBuf],
+    root: &Path,
+    trace_test_files: &[String],
+    sites: &[SelectedDiffSite],
+    max_projects: usize,
+) -> (Vec<PathBuf>, Vec<String>) {
+    if projects.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let proj_meta: Vec<(PathBuf, String, String, bool, bool)> = projects
+        .iter()
+        .map(|p| {
+            let txt = fs::read_to_string(p).unwrap_or_default();
+            let lower = txt.to_ascii_lowercase();
+            let is_test = is_test_csproj_text(p, &lower);
+            let is_ui = is_ui_csproj_text(&lower);
+            (normalize_lexical(p), txt, lower, is_test, is_ui)
+        })
+        .collect();
+    let mut refs_map: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    for (p, txt, _, _, _) in &proj_meta {
+        refs_map.insert(p.clone(), csproj_project_references(p, txt));
+    }
+    let mut site_owner_projs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for site in sites {
+        let abs = root.join(&site.file_path);
+        if let Some((owner_p, _, _, _, _)) = proj_meta
+            .iter()
+            .filter(|(p, txt, _, _, _)| csproj_owns_file(p, txt, &abs))
+            .min_by_key(|(p, _, _, is_test, _)| {
+                let depth_key = usize::MAX - p.parent().map(|d| d.as_os_str().len()).unwrap_or(0);
+                (if *is_test { 1usize } else { 0usize }, depth_key)
+            })
+        {
+            site_owner_projs.insert(owner_p.clone());
+        }
+    }
+
     let abs_traces: Vec<PathBuf> = trace_test_files.iter().map(|f| root.join(f)).collect();
-    for proj in projects {
-        let text = fs::read_to_string(proj).unwrap_or_default();
-        let lower = text.to_ascii_lowercase();
-        let mut score = 0;
+    let mut scored: Vec<(i32, bool, i32, bool, PathBuf, String)> = Vec::new();
+    for (orig_idx, (norm_p, txt, lower, is_test, is_ui)) in proj_meta.iter().enumerate() {
         let mut direct_hits = 0i32;
         for (rel, abs) in trace_test_files.iter().zip(abs_traces.iter()) {
-            if csproj_owns_file(proj, &text, abs) {
+            if csproj_owns_file(norm_p, txt, abs) {
                 direct_hits += 1;
             } else if let Some(fname) = abs.file_name().and_then(|s| s.to_str()) {
-                if text.contains(fname) || text.contains(rel.as_str()) {
+                if txt.contains(fname) || txt.contains(rel.as_str()) {
                     direct_hits += 1;
                 }
             }
         }
-        score += direct_hits * 20;
-        // Prefer pure unit test projects over Avalonia/WPF headless UI test assemblies when
-        // both own PR test files, because unit assemblies run ~10x faster and cover models/VMs.
-        let is_ui = lower.contains("avalonia.") || lower.contains("usewpf");
-        if direct_hits > 0 && !is_ui {
-            score += 35;
+        let trans_refs = csproj_transitive_refs(norm_p, &refs_map);
+        let covers_site = !site_owner_projs.is_empty()
+            && site_owner_projs.iter().any(|sp| trans_refs.contains(sp));
+        if !*is_test && direct_hits == 0 {
+            continue;
         }
-        if is_test_csproj_text(proj, &lower) {
+        let mut score = direct_hits * 25;
+        if covers_site {
+            score += 40;
+        }
+        if (direct_hits > 0 || covers_site) && !*is_ui {
+            score += 60;
+        }
+        if *is_test {
             score += 10;
         }
         if lower.contains("<outputtype>exe</outputtype>")
@@ -446,18 +543,51 @@ fn choose_test_project(projects: &[PathBuf], root: &Path, trace_test_files: &[St
         if lower.contains("xunit") || lower.contains("mstest") || lower.contains("nunit") {
             score += 3;
         }
-        if lower.contains("microsoft.testing.platform") || lower.contains("usemicrosofttestingplatformrunner") {
+        if lower.contains("microsoft.testing.platform")
+            || lower.contains("usemicrosofttestingplatformrunner")
+        {
             score += 2;
         }
-        if proj.parent().map(|p| p.join("Tests.cs").is_file()).unwrap_or(false) {
-            score += 1;
-        }
-        if score > best_score {
-            best_score = score;
-            best = proj.clone();
+        let fname = projects[orig_idx]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        scored.push((score, *is_ui, direct_hits, covers_site, projects[orig_idx].clone(), fname));
+    }
+
+    if scored.is_empty() {
+        return (vec![projects[0].clone()], Vec::new());
+    }
+    // Keep cone-relevant test assemblies (either own trace files or reference mutated projects).
+    let has_relevant = scored.iter().any(|(_, _, hits, cov, _, _)| *hits > 0 || *cov);
+    if has_relevant {
+        scored.retain(|(_, _, hits, cov, _, _)| *hits > 0 || *cov);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let has_cross_platform = scored.iter().any(|(_, _, _, _, p, _)| {
+            let l = fs::read_to_string(p).unwrap_or_default().to_ascii_lowercase();
+            !is_windows_only_csproj_text(&l)
+        });
+        if has_cross_platform {
+            scored.retain(|(_, _, _, _, p, _)| {
+                let l = fs::read_to_string(p).unwrap_or_default().to_ascii_lowercase();
+                !is_windows_only_csproj_text(&l)
+            });
         }
     }
-    best
+    // Sort: non-UI unit assemblies with relevance first, then descending score, then path.
+    scored.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+
+    let cap = max_projects.max(1);
+    let selected: Vec<PathBuf> = scored.iter().take(cap).map(|x| x.4.clone()).collect();
+    let skipped: Vec<String> = scored.iter().skip(cap).map(|x| x.5.clone()).collect();
+    (selected, skipped)
 }
 
 fn resolve_target_path(root: &Path, proj: &Path, csproj_text: &str) -> Option<PathBuf> {
@@ -570,6 +700,7 @@ struct CsCandidate {
     file_path: String,
     is_class_scope: bool,
     touched: bool,
+    in_stage_a: bool,
 }
 
 fn normalize_delta_cs_id(raw: &str) -> String {
@@ -617,10 +748,11 @@ fn is_heavy_cs_class(cls: &str) -> bool {
 fn collect_candidate_tests(
     plan: &LanguageGatePlan,
     root: &Path,
-    proj_dir: &Path,
+    proj: &Path,
+    csproj_text: &str,
     dc: &DirectConfig,
     class_mode: bool,
-) -> Vec<CsCandidate> {
+) -> (Vec<CsCandidate>, bool) {
     let delta_norm: Vec<String> = plan
         .delta_test_ids
         .iter()
@@ -632,6 +764,11 @@ fn collect_candidate_tests(
         .filter_map(|s| s.split("::").next().map(|p| p.to_string()))
         .filter(|p| p.ends_with(".cs"))
         .collect();
+    let stage_a_set: std::collections::HashSet<&str> = if plan.stage_a_test_files.is_empty() {
+        plan.trace_test_files.iter().map(|s| s.as_str()).collect()
+    } else {
+        plan.stage_a_test_files.iter().map(|s| s.as_str()).collect()
+    };
     let attr_re = Regex::new(
         r"(?:\[(?:Fact|Theory|Test|AvaloniaFact|AvaloniaTheory)\b)[^\]]*\]\s*(?:\r?\n\s*(?:\[[^\]]*\]\s*)*)*public\s+(?:static\s+)?(?:async\s+)?(?:Task|void)\s+([A-Za-z_]\w*)",
     )
@@ -655,7 +792,7 @@ fn collect_candidate_tests(
 
     for file in &plan.trace_test_files {
         let abs = root.join(file);
-        if !abs.starts_with(proj_dir) {
+        if !csproj_owns_file(proj, csproj_text, &abs) {
             continue;
         }
         let Ok(src) = fs::read_to_string(&abs) else { continue };
@@ -713,6 +850,7 @@ fn collect_candidate_tests(
                             .iter()
                             .any(|mc| mc.ends_with(&format!(".{}", d_cls)) || mc == d_cls))
             });
+        let file_stage_a = file_touched || stage_a_set.contains(file.as_str());
         if class_mode {
             for full_class in matched_classes {
                 if !file_touched && is_heavy_cs_class(&full_class) {
@@ -725,6 +863,7 @@ fn collect_candidate_tests(
                         file_path: file.clone(),
                         is_class_scope: true,
                         touched: file_touched,
+                        in_stage_a: file_stage_a,
                     });
                 }
             }
@@ -752,6 +891,7 @@ fn collect_candidate_tests(
                     file_path: file.clone(),
                     is_class_scope: false,
                     touched: is_delta || file_touched,
+                    in_stage_a: is_delta || file_stage_a,
                 });
             }
         }
@@ -759,50 +899,87 @@ fn collect_candidate_tests(
     if out.is_empty() {
         for raw in &plan.delta_test_ids {
             let id = normalize_delta_cs_id(raw);
+            let raw_file = raw.split("::").next().unwrap_or("");
+            if raw_file.ends_with(".cs")
+                && !csproj_owns_file(proj, csproj_text, &root.join(raw_file))
+            {
+                continue;
+            }
             if !id.is_empty() && seen.insert(id.clone()) {
-                let class_fqn = id.rsplit_once('.').map(|(c, _)| c.to_string()).unwrap_or_else(|| id.clone());
+                let class_fqn = id
+                    .rsplit_once('.')
+                    .map(|(c, _)| c.to_string())
+                    .unwrap_or_else(|| id.clone());
                 out.push(CsCandidate {
                     id,
                     class_fqn,
-                    file_path: plan.trace_test_files.first().cloned().unwrap_or_default(),
+                    file_path: if raw_file.ends_with(".cs") {
+                        raw_file.to_string()
+                    } else {
+                        plan.trace_test_files.first().cloned().unwrap_or_default()
+                    },
                     is_class_scope: false,
                     touched: true,
+                    in_stage_a: true,
                 });
             }
         }
     }
-    // Prioritize PR-touched classes/tests first, then bound non-touched direct fan-out.
-    out.sort_by(|a, b| (!a.touched).cmp(&!b.touched).then_with(|| a.id.cmp(&b.id)));
+    // Prioritize PR-touched classes first, then Stage A 1-hop matches, then Stage B outer cone.
+    out.sort_by(|a, b| {
+        (!a.touched)
+            .cmp(&!b.touched)
+            .then_with(|| (!a.in_stage_a).cmp(&!b.in_stage_a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     if class_mode {
         let mut kept = Vec::new();
         let mut non_touched = 0usize;
+        let mut truncated = false;
         for c in out {
-            if c.touched || non_touched < 8 {
+            if c.touched || non_touched < 10 {
                 if !c.touched {
                     non_touched += 1;
                 }
                 kept.push(c);
+            } else {
+                truncated = true;
             }
         }
-        return kept;
+        return (kept, truncated);
     }
-    out
+    (out, false)
 }
 
 fn test_has_static_sut_ref(root: &Path, plan: &LanguageGatePlan, test_id: &str) -> bool {
-    if plan.sites.is_empty() {
+    if plan.sites.is_empty() && plan.delta_s_files.is_empty() {
         return false;
     }
     let method = test_id.rsplit('.').next().unwrap_or(test_id);
+    let mut needles: Vec<String> = Vec::new();
+    for site in &plan.sites {
+        for part in site.symbol.split('.') {
+            let p = part.trim();
+            if p.len() >= 3 && !needles.iter().any(|n| n == p) {
+                needles.push(p.to_string());
+            }
+        }
+    }
+    for f in &plan.delta_s_files {
+        if let Some(stem) = Path::new(f).file_stem().and_then(|s| s.to_str()) {
+            let base = stem.split('.').next().unwrap_or(stem);
+            if base.len() >= 3 && !needles.iter().any(|n| n == base) {
+                needles.push(base.to_string());
+            }
+        }
+    }
+    if needles.is_empty() {
+        return false;
+    }
     for file in &plan.trace_test_files {
         if let Ok(src) = fs::read_to_string(root.join(file)) {
-            if src.contains(method) {
-                if let Some(site) = plan.sites.first() {
-                    let class = site.symbol.split('.').next().unwrap_or(&site.symbol);
-                    if src.contains(class) {
-                        return true;
-                    }
-                }
+            if src.contains(method) && needles.iter().any(|n| src.contains(n.as_str())) {
+                return true;
             }
         }
     }
@@ -1212,7 +1389,33 @@ fn parse_cs_error_locations(build_output: &str) -> Vec<(String, usize)> {
     out
 }
 
-/// Runs the C# two-tier gate: single-build schemata, baseline trace, then warm probes.
+struct CsSiteAccum {
+    reached_tests: Vec<String>,
+    probes: Vec<ProbeRecord>,
+    elapsed_ms: u64,
+    killed: Option<(String, u32)>,
+    reached_by_direct_unit_proj: bool,
+    compiled_in_any_executed_proj: bool,
+    probe_budget_hit: bool,
+}
+
+impl CsSiteAccum {
+    fn new() -> Self {
+        Self {
+            reached_tests: Vec::new(),
+            probes: Vec::new(),
+            elapsed_ms: 0,
+            killed: None,
+            reached_by_direct_unit_proj: false,
+            compiled_in_any_executed_proj: false,
+            probe_budget_hit: false,
+        }
+    }
+}
+
+/// Runs the C# multi-assembly two-tier gate: builds up to 3 cone-matched test `.csproj`
+/// assemblies (unit tests before UI assemblies), short-circuiting sites once killed, with
+/// Stage A -> Stage B tracing, incidental-reach guard, and budget-expiry soundness.
 pub fn run_csharp_gate(
     root: &Path,
     plan: &LanguageGatePlan,
@@ -1227,138 +1430,639 @@ pub fn run_csharp_gate(
             root.display()
         )));
     }
-    let proj = choose_test_project(&projects, root, &plan.trace_test_files);
-    let csproj_text = fs::read_to_string(&proj).map_err(|e| ToolError(e.to_string()))?;
-    let proj_dir = proj
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| root.to_path_buf());
-    let test_source_texts: Vec<String> = plan
-        .trace_test_files
-        .iter()
-        .filter_map(|f| fs::read_to_string(root.join(f)).ok())
-        .collect();
-    let test_source_refs: Vec<&str> = test_source_texts.iter().map(|s| s.as_str()).collect();
-    let assembly_kind = classify_csharp_assembly(&csproj_text, &test_source_refs);
+    const MAX_CS_TEST_PROJECTS: usize = 3;
+    let (selected_projs, skipped_cap_projs) = choose_test_projects(
+        &projects,
+        root,
+        &plan.trace_test_files,
+        &plan.sites,
+        MAX_CS_TEST_PROJECTS,
+    );
 
-    let mut pruned_site_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let proj_texts: Vec<(PathBuf, PathBuf, String, bool, bool)> = projects
+        .iter()
+        .map(|p| {
+            let txt = fs::read_to_string(p).unwrap_or_default();
+            let lower = txt.to_ascii_lowercase();
+            let is_test = is_test_csproj_text(p, &lower);
+            let is_ui = is_ui_csproj_text(&lower);
+            (p.clone(), normalize_lexical(p), txt, is_test, is_ui)
+        })
+        .collect();
+    let mut refs_map: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    for (_, norm_p, txt, _, _) in &proj_texts {
+        refs_map.insert(norm_p.clone(), csproj_project_references(norm_p, txt));
+    }
+    let mut site_owner_proj: std::collections::HashMap<u32, Option<PathBuf>> =
+        std::collections::HashMap::new();
+    for site in &plan.sites {
+        let abs = root.join(&site.file_path);
+        let owner = proj_texts
+            .iter()
+            .filter(|(_, norm_p, txt, _, _)| csproj_owns_file(norm_p, txt, &abs))
+            .min_by_key(|(_, norm_p, _, is_test, _)| {
+                let depth_key =
+                    usize::MAX - norm_p.parent().map(|d| d.as_os_str().len()).unwrap_or(0);
+                (if *is_test { 1usize } else { 0usize }, depth_key)
+            })
+            .map(|(_, norm_p, _, _, _)| norm_p.clone());
+        site_owner_proj.insert(site.site_id, owner);
+    }
+
+    let mut accum_by_site: std::collections::HashMap<u32, CsSiteAccum> = plan
+        .sites
+        .iter()
+        .map(|s| (s.site_id, CsSiteAccum::new()))
+        .collect();
+    let mut all_traces: Vec<TestTraceRecord> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
     let mut build_ms = 0u64;
-    let mut build_ok = false;
+    let mut trace_ms = 0u64;
+    let mut probe_ms = 0u64;
+    let mut any_build_succeeded = false;
     let mut last_build_err = String::new();
-    for round in 0..3 {
-        let mut guard = FileRestoreGuard::new();
-        let mut cs_sites: Vec<&SelectedDiffSite> = plan
+    let mut any_baseline_ran = false;
+    let mut any_baseline_passed = false;
+    let mut trace_budget_hit = false;
+    let mut truncated_any_candidates = false;
+    let mut budget_skipped_projs: Vec<PathBuf> = Vec::new();
+    let mut pruned_ever: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+    let total_budget = Duration::from_millis(plan.gate_budget_ms.max(1));
+    let mut spent_runtime = Duration::ZERO;
+
+    for (proj_idx, proj) in selected_projs.iter().enumerate() {
+        let proj_name = proj
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let csproj_text = fs::read_to_string(proj).map_err(|e| ToolError(e.to_string()))?;
+        let proj_dir = proj
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| root.to_path_buf());
+        let norm_proj = normalize_lexical(proj);
+        let trans_refs = csproj_transitive_refs(&norm_proj, &refs_map);
+        let is_ui_proj = is_ui_csproj_text(&csproj_text.to_ascii_lowercase());
+
+        // Check if every site owned/referenced by this project is already killed and
+        // this project owns no untraced delta tests.
+        let open_site_ids: std::collections::HashSet<u32> = plan
             .sites
             .iter()
             .filter(|s| {
-                (s.language == "csharp" || s.language == "cs")
-                    && !pruned_site_ids.contains(&s.site_id)
+                accum_by_site
+                    .get(&s.site_id)
+                    .map(|a| a.killed.is_none())
+                    .unwrap_or(true)
             })
+            .map(|s| s.site_id)
             .collect();
-        cs_sites.sort_by(|a, b| {
-            a.file_path
-                .cmp(&b.file_path)
-                .then_with(|| b.byte_span[0].cmp(&a.byte_span[0]))
-                .then_with(|| b.site_id.cmp(&a.site_id))
+        let proj_has_open_relevant_site = plan.sites.iter().any(|s| {
+            if !open_site_ids.contains(&s.site_id) {
+                return false;
+            }
+            match site_owner_proj.get(&s.site_id).and_then(|o| o.as_ref()) {
+                Some(owner) => trans_refs.contains(owner),
+                None => csproj_owns_file(proj, &csproj_text, &root.join(&s.file_path)),
+            }
         });
-        let proj_texts: Vec<(PathBuf, String, bool)> = projects
+        let owns_untraced_delta = plan.delta_test_ids.iter().any(|raw| {
+            let f = raw.split("::").next().unwrap_or("");
+            f.ends_with(".cs")
+                && csproj_owns_file(proj, &csproj_text, &root.join(f))
+                && !all_traces.iter().any(|t| t.file_path == f)
+        });
+        if proj_idx > 0 && !proj_has_open_relevant_site && !owns_untraced_delta {
+            diagnostics.push(format!("cs_proj_skipped_all_killed={}", proj_name));
+            continue;
+        }
+        if proj_idx > 0 && spent_runtime >= total_budget {
+            budget_skipped_projs.push(proj.clone());
+            diagnostics.push(format!(
+                "gate_budget_exceeded: skipped cs_proj={}",
+                proj_name
+            ));
+            continue;
+        }
+
+        let proj_test_sources: Vec<String> = plan
+            .trace_test_files
             .iter()
-            .map(|p| {
-                let txt = fs::read_to_string(p).unwrap_or_default();
-                let is_test = is_test_csproj_text(p, &txt.to_ascii_lowercase());
-                (p.clone(), txt, is_test)
-            })
+            .filter(|f| csproj_owns_file(proj, &csproj_text, &root.join(f)))
+            .filter_map(|f| fs::read_to_string(root.join(f)).ok())
             .collect();
-        let mut schemata_proj_dirs: Vec<PathBuf> = Vec::new();
-        for site in &cs_sites {
-            if inject_site(&mut guard, root, site)? {
-                let site_abs = root.join(&site.file_path);
-                let owner = proj_texts
-                    .iter()
-                    .filter(|(p, txt, _)| csproj_owns_file(p, txt, &site_abs))
-                    .min_by_key(|(p, _, is_test)| {
-                        let depth_key = usize::MAX - p.parent().map(|d| d.as_os_str().len()).unwrap_or(0);
-                        (if *is_test { 1usize } else { 0usize }, depth_key)
-                    })
-                    .and_then(|(p, _, _)| p.parent().map(|d| d.to_path_buf()));
-                if let Some(d) = owner {
-                    if !schemata_proj_dirs.contains(&d) {
-                        schemata_proj_dirs.push(d);
+        let proj_test_refs: Vec<&str> = proj_test_sources.iter().map(|s| s.as_str()).collect();
+        let assembly_kind = classify_csharp_assembly(&csproj_text, &proj_test_refs);
+
+        // Only inject open sites whose owning project is compiled/referenced by this test project.
+        let mut pruned_this_proj: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut build_ok = false;
+        let mut injected_site_ids: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
+        for round in 0..3 {
+            let mut guard = FileRestoreGuard::new();
+            injected_site_ids.clear();
+            let mut cs_sites: Vec<&SelectedDiffSite> = plan
+                .sites
+                .iter()
+                .filter(|s| {
+                    (s.language == "csharp" || s.language == "cs")
+                        && open_site_ids.contains(&s.site_id)
+                        && !pruned_this_proj.contains(&s.site_id)
+                        && site_owner_proj
+                            .get(&s.site_id)
+                            .and_then(|o| o.as_ref())
+                            .map(|owner| trans_refs.contains(owner))
+                            .unwrap_or(true)
+                })
+                .collect();
+            cs_sites.sort_by(|a, b| {
+                a.file_path
+                    .cmp(&b.file_path)
+                    .then_with(|| b.byte_span[0].cmp(&a.byte_span[0]))
+                    .then_with(|| b.site_id.cmp(&a.site_id))
+            });
+            let mut schemata_proj_dirs: Vec<PathBuf> = Vec::new();
+            for site in &cs_sites {
+                if inject_site(&mut guard, root, site)? {
+                    injected_site_ids.insert(site.site_id);
+                    if let Some(Some(owner)) = site_owner_proj.get(&site.site_id) {
+                        if let Some(d) = owner.parent() {
+                            let dp = d.to_path_buf();
+                            if !schemata_proj_dirs.contains(&dp) {
+                                schemata_proj_dirs.push(dp);
+                            }
+                        }
+                    }
+                }
+            }
+            if schemata_proj_dirs.is_empty() {
+                schemata_proj_dirs.push(proj_dir.clone());
+            }
+            for d in &schemata_proj_dirs {
+                guard.write_injected(&d.join("TaSchemata.g.cs"), TASCHEMATA_CS)?;
+            }
+            if assembly_kind == CsharpAssemblyKind::StatelessUnit {
+                guard.write_injected(&proj_dir.join("TaWarmHost.g.cs"), TAWARMHOST_CS)?;
+            }
+
+            let build_start = Instant::now();
+            let mut build_cmd = Command::new("dotnet");
+            build_cmd
+                .current_dir(root)
+                .args([
+                    "build",
+                    proj.to_str().unwrap_or(""),
+                    "-c",
+                    "Release",
+                    "--nologo",
+                    "-v",
+                    "q",
+                    "-p:RunAnalyzers=false",
+                    "-p:GenerateDocumentationFile=false",
+                    "-p:DebugType=none",
+                    "-p:DebugSymbols=false",
+                    "-p:TreatWarningsAsErrors=false",
+                    "-p:WarningsAsErrors=",
+                    "-p:NoWarn=CS8602%3BCS8604%3BCS8600%3BCS8601%3BCS8618%3BCS8625%3BCS0162",
+                ])
+                .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+                .env("DOTNET_NOLOGO", "1");
+            if let Ok(extra) = std::env::var("TEST_AUDIT_DOTNET_BUILD_ARGS") {
+                for tok in extra.split_whitespace() {
+                    build_cmd.arg(tok);
+                }
+            }
+            let build = build_cmd
+                .output()
+                .map_err(|e| ToolError(format!("failed to run dotnet build: {}", e)))?;
+            build_ms += build_start.elapsed().as_millis() as u64;
+            // Restore workspace source files immediately after compilation finishes.
+            drop(guard);
+
+            if build.status.success() {
+                build_ok = true;
+                break;
+            }
+            let stderr = String::from_utf8_lossy(&build.stderr).to_string();
+            let stdout = String::from_utf8_lossy(&build.stdout).to_string();
+            last_build_err = format!("{} {}", stdout.trim(), stderr.trim());
+            if round == 2 {
+                break;
+            }
+            let err_locs = parse_cs_error_locations(&last_build_err);
+            let mut newly_pruned = 0usize;
+            for site in &cs_sites {
+                let norm_site = site.file_path.replace('\\', "/");
+                if err_locs.iter().any(|(ep, el)| {
+                    (ep.ends_with(&norm_site) || norm_site.ends_with(ep.as_str()))
+                        && el.abs_diff(site.line) <= 5
+                }) && pruned_this_proj.insert(site.site_id)
+                {
+                    pruned_ever.insert(site.site_id);
+                    newly_pruned += 1;
+                }
+            }
+            if newly_pruned == 0 {
+                break;
+            }
+        }
+        if !build_ok {
+            diagnostics.push(format!(
+                "cs_proj_build_failed={}: {}",
+                proj_name, last_build_err
+            ));
+            continue;
+        }
+        any_build_succeeded = true;
+        for sid in &injected_site_ids {
+            if let Some(a) = accum_by_site.get_mut(sid) {
+                a.compiled_in_any_executed_proj = true;
+            }
+        }
+        // Also mark sites owned by projects referenced by this test project as compiled (even if 0 sites injected).
+        for site in &plan.sites {
+            if !pruned_this_proj.contains(&site.site_id) {
+                if let Some(Some(owner)) = site_owner_proj.get(&site.site_id) {
+                    if trans_refs.contains(owner) {
+                        if let Some(a) = accum_by_site.get_mut(&site.site_id) {
+                            a.compiled_in_any_executed_proj = true;
+                        }
                     }
                 }
             }
         }
-        if schemata_proj_dirs.is_empty() {
-            schemata_proj_dirs.push(proj_dir.clone());
-        }
-        for d in &schemata_proj_dirs {
-            guard.write_injected(&d.join("TaSchemata.g.cs"), TASCHEMATA_CS)?;
-        }
-        if assembly_kind == CsharpAssemblyKind::StatelessUnit {
-            guard.write_injected(&proj_dir.join("TaWarmHost.g.cs"), TAWARMHOST_CS)?;
-        }
 
-        let build_start = Instant::now();
-        let mut build_cmd = Command::new("dotnet");
-        build_cmd
-            .current_dir(root)
-            .args([
-                "build",
-                proj.to_str().unwrap_or(""),
-                "-c",
-                "Release",
-                "--nologo",
-                "-v",
-                "q",
-                "-p:RunAnalyzers=false",
-                "-p:GenerateDocumentationFile=false",
-                "-p:DebugType=none",
-                "-p:DebugSymbols=false",
-                "-p:TreatWarningsAsErrors=false",
-                "-p:WarningsAsErrors=",
-                "-p:NoWarn=CS8602%3BCS8604%3BCS8600%3BCS8601%3BCS8618%3BCS8625%3BCS0162",
-            ])
-            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-            .env("DOTNET_NOLOGO", "1");
-        if let Ok(extra) = std::env::var("TEST_AUDIT_DOTNET_BUILD_ARGS") {
-            for tok in extra.split_whitespace() {
-                build_cmd.arg(tok);
+        let Some(target) = resolve_target_path(root, proj, &csproj_text) else {
+            diagnostics.push(format!("cs_proj_no_target={}", proj_name));
+            continue;
+        };
+        let direct_cfg = build_direct_config(root, &csproj_text, &target);
+        let via_dotnet = direct_cfg.dll.is_file();
+        let worker_target = if via_dotnet {
+            direct_cfg.dll.clone()
+        } else {
+            target.clone()
+        };
+
+        let hit_dir = std::env::temp_dir().join(format!(
+            "ta_cs_hits_{}_{}",
+            std::process::id(),
+            proj_idx
+        ));
+        let _ = fs::create_dir_all(&hit_dir);
+        let one_shot = assembly_kind == CsharpAssemblyKind::StatefulOrUi;
+        let mut warm_pool: Option<WorkerPool> = if !one_shot {
+            let mut pool = WorkerPool::new(worker_target, via_dotnet, hit_dir.clone(), false);
+            if pool.start(2).is_ok() {
+                Some(pool)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let direct_active = warm_pool.is_none();
+        let class_mode = direct_active && direct_cfg.mode == RunnerMode::XunitStandalone;
+
+        let (candidates, truncated) =
+            collect_candidate_tests(plan, root, proj, &csproj_text, &direct_cfg, class_mode);
+        if truncated {
+            truncated_any_candidates = true;
+        }
+        let mut stage_a_cands: Vec<CsCandidate> = Vec::new();
+        let mut stage_b_cands: Vec<CsCandidate> = Vec::new();
+        for c in candidates {
+            if c.in_stage_a {
+                stage_a_cands.push(c);
+            } else {
+                stage_b_cands.push(c);
             }
         }
-        let build = build_cmd
-            .output()
-            .map_err(|e| ToolError(format!("failed to run dotnet build: {}", e)))?;
-        build_ms += build_start.elapsed().as_millis() as u64;
-        // Restore workspace source files immediately after compilation finishes.
-        drop(guard);
+        if stage_a_cands.is_empty() && !stage_b_cands.is_empty() {
+            stage_a_cands = std::mem::take(&mut stage_b_cands);
+        }
 
-        if build.status.success() {
-            build_ok = true;
-            break;
-        }
-        let stderr = String::from_utf8_lossy(&build.stderr).to_string();
-        let stdout = String::from_utf8_lossy(&build.stdout).to_string();
-        last_build_err = format!("{} {}", stdout.trim(), stderr.trim());
-        if round == 2 {
-            break;
-        }
-        let err_locs = parse_cs_error_locations(&last_build_err);
-        let mut newly_pruned = 0usize;
-        for site in &cs_sites {
-            let norm_site = site.file_path.replace('\\', "/");
-            if err_locs.iter().any(|(ep, el)| {
-                (ep.ends_with(&norm_site) || norm_site.ends_with(ep.as_str()))
-                    && el.abs_diff(site.line) <= 5
-            }) && pruned_site_ids.insert(site.site_id)
-            {
-                newly_pruned += 1;
+        let proj_runtime_start = Instant::now();
+        let remaining_total = total_budget.saturating_sub(spent_runtime);
+        // Cap baseline tracing at 60% of remaining budget, reserving 40% strictly for mutant probing.
+        let proj_trace_deadline = proj_runtime_start + remaining_total.mul_f64(0.60);
+        let proj_deadline = proj_runtime_start + remaining_total;
+        let mut proj_traces: Vec<TestTraceRecord> = Vec::new();
+        let mut class_scope_by_id: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut survived_streak: u32 = 0;
+
+        let run_baseline_cands = |cands: &[CsCandidate],
+                                  warm_pool: &mut Option<WorkerPool>,
+                                  proj_traces: &mut Vec<TestTraceRecord>,
+                                  class_scope_by_id: &mut std::collections::HashMap<String, bool>,
+                                  trace_ms: &mut u64,
+                                  trace_budget_hit: &mut bool|
+         -> Result<(), ToolError> {
+            let t0 = Instant::now();
+            for cand in cands {
+                let test_id = &cand.id;
+                class_scope_by_id.insert(test_id.clone(), cand.is_class_scope);
+                let remaining = proj_trace_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    *trace_budget_hit = true;
+                    break;
+                }
+                let timeout = remaining.min(Duration::from_secs(if cand.is_class_scope {
+                    25
+                } else {
+                    10
+                }));
+                let job = if let Some(pool) = warm_pool.as_mut() {
+                    match pool.checkout() {
+                        Ok(mut w) => {
+                            let job = w.run_job(test_id, 0, timeout);
+                            if job.timed_out || !job.alive {
+                                pool.discard(w)?;
+                            } else if one_shot {
+                                pool.retire_one_shot(w)?;
+                            } else {
+                                pool.checkin(w);
+                            }
+                            job
+                        }
+                        Err(_) => WorkerJob::failure(false, 0),
+                    }
+                } else {
+                    let hf = hit_dir.join(format!("direct_base_{}.bin", proj_traces.len()));
+                    let d = run_direct(
+                        &direct_cfg,
+                        test_id,
+                        cand.is_class_scope,
+                        0,
+                        Some(&hf),
+                        timeout,
+                    );
+                    let _ = fs::remove_file(&hf);
+                    let prod_hits = d.reached_site_ids.len() as u32;
+                    WorkerJob {
+                        ok: d.ok,
+                        raw: d.raw,
+                        reached_site_ids: d.reached_site_ids,
+                        prod_frames_hit: if d.ok { prod_hits.max(1) } else { prod_hits },
+                        assertions_executed: if d.ok { 1 } else { 0 },
+                        elapsed_ms: d.elapsed_ms,
+                        timed_out: matches!(d.raw, RawProbeOutcome::TimedOut),
+                        alive: true,
+                    }
+                };
+                proj_traces.push(TestTraceRecord {
+                    test_id: test_id.clone(),
+                    file_path: cand.file_path.clone(),
+                    was_skipped: false,
+                    passed: job.ok,
+                    baseline_ms: job.elapsed_ms,
+                    reached_site_ids: job.reached_site_ids,
+                    prod_frames_hit: job.prod_frames_hit,
+                    assertions_executed: job.assertions_executed,
+                    traced_error_branches: 0,
+                    traced_negative_return_branches: 0,
+                    has_static_sut_ref: test_has_static_sut_ref(root, plan, &cand.class_fqn),
+                });
+            }
+            *trace_ms += t0.elapsed().as_millis() as u64;
+            Ok(())
+        };
+
+        let probe_new_traces = |start_trace_idx: usize,
+                                    warm_pool: &mut Option<WorkerPool>,
+                                    proj_traces: &[TestTraceRecord],
+                                    class_scope_by_id: &std::collections::HashMap<String, bool>,
+                                    accum_by_site: &mut std::collections::HashMap<u32, CsSiteAccum>,
+                                    survived_streak: &mut u32,
+                                    probe_ms: &mut u64,
+                                    diagnostics: &mut Vec<String>|
+         -> Result<(), ToolError> {
+            let p0 = Instant::now();
+            for site in &plan.sites {
+                if !injected_site_ids.contains(&site.site_id) {
+                    continue;
+                }
+                let Some(accum) = accum_by_site.get_mut(&site.site_id) else {
+                    continue;
+                };
+                if accum.killed.is_some() {
+                    continue;
+                }
+                let new_reached: Vec<String> = proj_traces[start_trace_idx..]
+                    .iter()
+                    .filter(|t| t.passed && t.reached_site_ids.contains(&site.site_id))
+                    .map(|t| t.test_id.clone())
+                    .filter(|tid| !accum.reached_tests.contains(tid))
+                    .collect();
+                if new_reached.is_empty() {
+                    continue;
+                }
+                if !is_ui_proj {
+                    accum.reached_by_direct_unit_proj = true;
+                }
+                let site_start = Instant::now();
+                for test_id in &new_reached {
+                    accum.reached_tests.push(test_id.clone());
+                }
+                for test_id in &new_reached {
+                    let remaining = proj_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        accum.probe_budget_hit = true;
+                        diagnostics.push(format!(
+                            "gate_budget_exceeded: site={} test={}",
+                            site.site_id, test_id
+                        ));
+                        break;
+                    }
+                    let is_cls = class_scope_by_id.get(test_id).copied().unwrap_or(false);
+                    let timeout = remaining.min(Duration::from_secs(if is_cls { 25 } else { 10 }));
+                    let elapsed_probe;
+                    let raw_outcome;
+                    if let Some(pool) = warm_pool.as_mut() {
+                        let mut w = pool.checkout()?;
+                        let mut job = w.run_job(test_id, site.site_id, timeout);
+                        let mut worker_alive = job.alive && !job.timed_out;
+                        if assembly_kind == CsharpAssemblyKind::StatelessUnit && worker_alive {
+                            if matches!(job.raw, RawProbeOutcome::Passed) {
+                                *survived_streak += 1;
+                            } else {
+                                *survived_streak = 0;
+                            }
+                            if canary_required(job.raw, *survived_streak) {
+                                let canary = w.run_job(test_id, 0, timeout);
+                                *survived_streak = 0;
+                                match classify_canary_result(
+                                    canary.raw == RawProbeOutcome::Passed
+                                        && canary.alive
+                                        && !canary.timed_out,
+                                ) {
+                                    CanaryOutcome::Clean => {
+                                        if canary.timed_out || !canary.alive {
+                                            pool.discard(w)?;
+                                        } else if one_shot {
+                                            pool.retire_one_shot(w)?;
+                                        } else {
+                                            pool.checkin(w);
+                                        }
+                                    }
+                                    CanaryOutcome::Poisoned => {
+                                        diagnostics.push(canary_diagnostic(test_id, w.id));
+                                        pool.discard(w)?;
+                                        let mut fresh = pool.checkout()?;
+                                        let rerun = fresh.run_job(test_id, site.site_id, timeout);
+                                        if rerun.timed_out || !rerun.alive {
+                                            pool.discard(fresh)?;
+                                        } else if one_shot {
+                                            pool.retire_one_shot(fresh)?;
+                                        } else {
+                                            pool.checkin(fresh);
+                                        }
+                                        job = rerun;
+                                        worker_alive = job.alive && !job.timed_out;
+                                    }
+                                }
+                            } else if one_shot {
+                                pool.retire_one_shot(w)?;
+                            } else {
+                                pool.checkin(w);
+                            }
+                        } else if one_shot {
+                            pool.retire_one_shot(w)?;
+                        } else if !worker_alive {
+                            pool.discard(w)?;
+                        } else {
+                            pool.checkin(w);
+                        }
+                        if !worker_alive && matches!(job.raw, RawProbeOutcome::OtherCrash) {
+                            diagnostics.push(format!("worker_lost: test={}", test_id));
+                        }
+                        elapsed_probe = job.elapsed_ms;
+                        raw_outcome = job.raw;
+                    } else {
+                        let d = run_direct(&direct_cfg, test_id, is_cls, site.site_id, None, timeout);
+                        elapsed_probe = d.elapsed_ms;
+                        raw_outcome = d.raw;
+                    }
+                    let outcome: CellOutcome = classify_raw_outcome(site.role, raw_outcome);
+                    accum.probes.push(ProbeRecord {
+                        test_id: test_id.clone(),
+                        outcome,
+                        elapsed_ms: elapsed_probe,
+                    });
+                    if matches!(outcome, CellOutcome::AssertKill { .. }) {
+                        accum.killed = Some((test_id.clone(), accum.probes.len() as u32));
+                        break;
+                    }
+                }
+                accum.elapsed_ms += site_start.elapsed().as_millis() as u64;
+            }
+            *probe_ms += p0.elapsed().as_millis() as u64;
+            Ok(())
+        };
+
+        // Stage A: trace + immediately probe reached open sites.
+        run_baseline_cands(
+            &stage_a_cands,
+            &mut warm_pool,
+            &mut proj_traces,
+            &mut class_scope_by_id,
+            &mut trace_ms,
+            &mut trace_budget_hit,
+        )?;
+        probe_new_traces(
+            0,
+            &mut warm_pool,
+            &proj_traces,
+            &class_scope_by_id,
+            &mut accum_by_site,
+            &mut survived_streak,
+            &mut probe_ms,
+            &mut diagnostics,
+        )?;
+
+        // Stage B: only if open sites remain in this project and trace budget ceiling allows.
+        let still_open_in_proj = injected_site_ids.iter().any(|sid| {
+            accum_by_site
+                .get(sid)
+                .map(|a| a.killed.is_none())
+                .unwrap_or(false)
+        });
+        if still_open_in_proj && !stage_b_cands.is_empty() {
+            if Instant::now() >= proj_trace_deadline {
+                trace_budget_hit = true;
+            } else {
+                let b_start_idx = proj_traces.len();
+                run_baseline_cands(
+                    &stage_b_cands,
+                    &mut warm_pool,
+                    &mut proj_traces,
+                    &mut class_scope_by_id,
+                    &mut trace_ms,
+                    &mut trace_budget_hit,
+                )?;
+                probe_new_traces(
+                    b_start_idx,
+                    &mut warm_pool,
+                    &proj_traces,
+                    &class_scope_by_id,
+                    &mut accum_by_site,
+                    &mut survived_streak,
+                    &mut probe_ms,
+                    &mut diagnostics,
+                )?;
             }
         }
-        if newly_pruned == 0 {
-            break;
+
+        spent_runtime += proj_runtime_start.elapsed();
+
+        if let Some(pool) = warm_pool {
+            for w in pool.workers {
+                w.kill();
+            }
         }
+        let _ = fs::remove_dir_all(&hit_dir);
+
+        if !proj_traces.is_empty() {
+            any_baseline_ran = true;
+            if proj_traces.iter().any(|t| t.passed) {
+                any_baseline_passed = true;
+            }
+        }
+        let failed_baseline = proj_traces.iter().filter(|t| !t.passed).count();
+        diagnostics.push(format!(
+            "cs_proj={} stage_a={} stage_b={} hits={}",
+            proj_name,
+            stage_a_cands.len(),
+            stage_b_cands.len(),
+            proj_traces
+                .iter()
+                .filter(|t| !t.reached_site_ids.is_empty())
+                .count()
+        ));
+        if direct_active {
+            diagnostics.push(if one_shot {
+                "stateful_ui_direct_xunit_isolated".to_string()
+            } else {
+                "warm_ipc_unavailable_fallback_direct".to_string()
+            });
+        }
+        if failed_baseline > 0 {
+            diagnostics.push(format!(
+                "baseline_partial_failures: {}/{} targets failed ({})",
+                failed_baseline,
+                proj_traces.len(),
+                proj_name
+            ));
+        }
+        all_traces.extend(proj_traces);
     }
-    if !build_ok {
+
+    if !any_build_succeeded {
         return Ok(LanguageGateOutput {
             language: plan.language.clone(),
             site_results: plan
@@ -1374,155 +2078,34 @@ pub fn run_csharp_gate(
                     elapsed_ms: 0,
                 })
                 .collect(),
-            test_traces: Vec::new(),
+            test_traces: all_traces,
             build_ms,
-            trace_ms: 0,
-            probe_ms: 0,
-            diagnostics: vec![format!("schemata_compile_failed: {}", last_build_err)],
+            trace_ms,
+            probe_ms,
+            diagnostics: {
+                diagnostics.push(format!("schemata_compile_failed: {}", last_build_err));
+                diagnostics
+            },
         });
     }
-    let target = resolve_target_path(root, &proj, &csproj_text)
-        .ok_or_else(|| ToolError("could not resolve TargetPath".into()))?;
-    let direct_cfg = build_direct_config(root, &csproj_text, &target);
-    let via_dotnet = direct_cfg.dll.is_file();
-    let worker_target = if via_dotnet {
-        direct_cfg.dll.clone()
-    } else {
-        target.clone()
-    };
 
-    let hit_dir = std::env::temp_dir().join(format!("ta_cs_hits_{}", std::process::id()));
-    let _ = fs::create_dir_all(&hit_dir);
-    let one_shot = assembly_kind == CsharpAssemblyKind::StatefulOrUi;
-    // Only use TaWarmHost reflection pool on StatelessUnit assemblies; StatefulOrUi
-    // (Avalonia/WPF/fixtures) runs via isolated per-process direct xunit.v3 / MTP invocation.
-    let mut warm_pool: Option<WorkerPool> = if !one_shot {
-        let mut pool = WorkerPool::new(worker_target, via_dotnet, hit_dir.clone(), false);
-        if pool.start(2).is_ok() {
-            Some(pool)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let direct_active = warm_pool.is_none();
-    let class_mode = direct_active && direct_cfg.mode == RunnerMode::XunitStandalone;
-
-    let budget = Duration::from_millis(plan.gate_budget_ms.max(1));
-    let trace_start = Instant::now();
-    let deadline = trace_start + budget;
-    let candidates = collect_candidate_tests(plan, root, &proj_dir, &direct_cfg, class_mode);
-    let mut traces: Vec<TestTraceRecord> = Vec::new();
-    let mut class_scope_by_id: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
-    let mut timed_budget_hit = false;
-
-    for cand in &candidates {
-        let test_id = &cand.id;
-        class_scope_by_id.insert(test_id.clone(), cand.is_class_scope);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            timed_budget_hit = true;
-            break;
-        }
-        let timeout = remaining.min(Duration::from_secs(if cand.is_class_scope { 25 } else { 10 }));
-        let job = if let Some(pool) = warm_pool.as_mut() {
-            match pool.checkout() {
-                Ok(mut w) => {
-                    let job = w.run_job(test_id, 0, timeout);
-                    if job.timed_out || !job.alive {
-                        pool.discard(w)?;
-                    } else if one_shot {
-                        pool.retire_one_shot(w)?;
-                    } else {
-                        pool.checkin(w);
-                    }
-                    job
-                }
-                Err(_) => WorkerJob::failure(false, 0),
-            }
-        } else {
-            let hf = hit_dir.join(format!("direct_base_{}.bin", traces.len()));
-            let d = run_direct(&direct_cfg, test_id, cand.is_class_scope, 0, Some(&hf), timeout);
-            let _ = fs::remove_file(&hf);
-            let prod_hits = d.reached_site_ids.len() as u32;
-            WorkerJob {
-                ok: d.ok,
-                raw: d.raw,
-                reached_site_ids: d.reached_site_ids,
-                // Direct runner only instruments delta-S slots, not unchanged SUT classes;
-                // do not falsely classify passing non-delta-S tests as SilentEarlyReturn.
-                prod_frames_hit: if d.ok { prod_hits.max(1) } else { prod_hits },
-                assertions_executed: if d.ok { 1 } else { 0 },
-                elapsed_ms: d.elapsed_ms,
-                timed_out: matches!(d.raw, RawProbeOutcome::TimedOut),
-                alive: true,
-            }
-        };
-        let baseline_ok = job.ok;
-        traces.push(TestTraceRecord {
-            test_id: test_id.clone(),
-            file_path: cand.file_path.clone(),
-            was_skipped: false,
-            passed: baseline_ok,
-            baseline_ms: job.elapsed_ms,
-            reached_site_ids: job.reached_site_ids,
-            prod_frames_hit: job.prod_frames_hit,
-            assertions_executed: job.assertions_executed,
-            traced_error_branches: 0,
-            traced_negative_return_branches: 0,
-            has_static_sut_ref: test_has_static_sut_ref(root, plan, &cand.class_fqn),
-        });
-    }
-    let trace_ms = trace_start.elapsed().as_millis() as u64;
-    let mut diagnostics: Vec<String> = Vec::new();
-    diagnostics.push(format!(
-        "cs_proj={} candidates={} hits={}",
-        proj.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        candidates.len(),
-        traces.iter().filter(|t| !t.reached_site_ids.is_empty()).count()
-    ));
-    if timed_budget_hit {
-        diagnostics.push(format!(
-            "gate_budget_exceeded: trace budget {}ms exhausted",
-            plan.gate_budget_ms
-        ));
-    }
-    if direct_active {
-        diagnostics.push(if one_shot {
-            "stateful_ui_direct_xunit_isolated".to_string()
-        } else {
-            "warm_ipc_unavailable_fallback_direct".to_string()
-        });
-    }
-    let failed_baseline = traces.iter().filter(|t| !t.passed).count();
-    if failed_baseline > 0 {
-        diagnostics.push(format!(
-            "baseline_partial_failures: {}/{} targets failed",
-            failed_baseline,
-            traces.len()
-        ));
-    }
-    if !traces.is_empty() && traces.iter().all(|t| !t.passed) {
-        let probe_ms = 0;
-        let site_results = plan
-            .sites
-            .iter()
-            .map(|site| SiteGateResult {
-                site: site.clone(),
-                verdict: DiffSiteVerdict::VerificationInconclusive {
-                    reason: InconclusiveReason::BaselineTestFailed,
-                },
-                reached_tests: Vec::new(),
-                probes: Vec::new(),
-                elapsed_ms: 0,
-            })
-            .collect();
+    if any_baseline_ran && !any_baseline_passed {
         return Ok(LanguageGateOutput {
             language: plan.language.clone(),
-            site_results,
-            test_traces: traces,
+            site_results: plan
+                .sites
+                .iter()
+                .map(|site| SiteGateResult {
+                    site: site.clone(),
+                    verdict: DiffSiteVerdict::VerificationInconclusive {
+                        reason: InconclusiveReason::BaselineTestFailed,
+                    },
+                    reached_tests: Vec::new(),
+                    probes: Vec::new(),
+                    elapsed_ms: 0,
+                })
+                .collect(),
+            test_traces: all_traces,
             build_ms,
             trace_ms,
             probe_ms,
@@ -1530,165 +2113,131 @@ pub fn run_csharp_gate(
         });
     }
 
-    let probe_start = Instant::now();
-    let probe_deadline = probe_start + budget;
+    if trace_budget_hit {
+        diagnostics.push(format!(
+            "gate_budget_exceeded: csharp trace budget {}ms exhausted",
+            plan.gate_budget_ms
+        ));
+    }
+
+    // Build effective cone helper for skipped test assemblies and unreferenced production projects.
+    let mut extra_skipped: Vec<String> = skipped_cap_projs;
+    for bp in &budget_skipped_projs {
+        if let Some(n) = bp.file_name().and_then(|s| s.to_str()) {
+            extra_skipped.push(n.to_string());
+        }
+    }
+    if truncated_any_candidates {
+        extra_skipped.push("truncated_cs_cone_classes".to_string());
+    }
+    extra_skipped.sort();
+    extra_skipped.dedup();
+
+    let effective_cone = match &plan.cone {
+        crate::verdict::ConeCompleteness::Complete if extra_skipped.is_empty() => {
+            crate::verdict::ConeCompleteness::Complete
+        }
+        crate::verdict::ConeCompleteness::Complete => crate::verdict::ConeCompleteness::Partial {
+            skipped_targets: extra_skipped.clone(),
+        },
+        crate::verdict::ConeCompleteness::Partial { skipped_targets } => {
+            let mut merged = skipped_targets.clone();
+            for s in &extra_skipped {
+                if !merged.contains(s) {
+                    merged.push(s.clone());
+                }
+            }
+            crate::verdict::ConeCompleteness::Partial {
+                skipped_targets: merged,
+            }
+        }
+    };
+
     let mut site_results: Vec<SiteGateResult> = Vec::new();
-    let mut survived_streak: u32 = 0;
-
     for site in &plan.sites {
-        let site_start = Instant::now();
-        if pruned_site_ids.contains(&site.site_id) {
-            site_results.push(SiteGateResult {
-                site: site.clone(),
-                verdict: DiffSiteVerdict::VerificationInconclusive {
-                    reason: InconclusiveReason::SchemataCompileFailed,
-                },
-                reached_tests: Vec::new(),
-                probes: Vec::new(),
-                elapsed_ms: 0,
-            });
-            continue;
-        }
-        let reached: Vec<String> = traces
-            .iter()
-            .filter(|t| t.passed && t.reached_site_ids.contains(&site.site_id))
-            .map(|t| t.test_id.clone())
-            .collect();
-        if reached.is_empty() {
-            let verdict = rollup_site_verdict(site.role, 0, &[], &plan.cone);
-            site_results.push(SiteGateResult {
-                site: site.clone(),
-                verdict,
-                reached_tests: reached,
-                probes: Vec::new(),
-                elapsed_ms: site_start.elapsed().as_millis() as u64,
-            });
-            continue;
-        }
-        let mut probes: Vec<ProbeRecord> = Vec::new();
-        let mut probe_budget_hit = false;
-
-        for test_id in &reached {
-            let remaining = probe_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                probe_budget_hit = true;
-                diagnostics.push(format!(
-                    "gate_budget_exceeded: site={} test={}",
-                    site.site_id, test_id
-                ));
-                break;
+        let accum = accum_by_site
+            .remove(&site.site_id)
+            .unwrap_or_else(CsSiteAccum::new);
+        let verdict = if let Some((killer_test, probes_run)) = accum.killed {
+            DiffSiteVerdict::Killed {
+                killer_test,
+                probes_run,
             }
-            let is_cls = class_scope_by_id.get(test_id).copied().unwrap_or(false);
-            let timeout = remaining.min(Duration::from_secs(if is_cls { 25 } else { 10 }));
-            let elapsed_probe;
-            let raw_outcome;
-            if let Some(pool) = warm_pool.as_mut() {
-                let mut w = pool.checkout()?;
-                let mut job = w.run_job(test_id, site.site_id, timeout);
-                let mut worker_alive = job.alive && !job.timed_out;
-                if assembly_kind == CsharpAssemblyKind::StatelessUnit && worker_alive {
-                    if matches!(job.raw, RawProbeOutcome::Passed) {
-                        survived_streak += 1;
-                    } else {
-                        survived_streak = 0;
-                    }
-                    if canary_required(job.raw, survived_streak) {
-                        let canary = w.run_job(test_id, 0, timeout);
-                        survived_streak = 0;
-                        match classify_canary_result(
-                            canary.raw == RawProbeOutcome::Passed && canary.alive && !canary.timed_out,
-                        ) {
-                            CanaryOutcome::Clean => {
-                                if canary.timed_out || !canary.alive {
-                                    pool.discard(w)?;
-                                } else if one_shot {
-                                    pool.retire_one_shot(w)?;
-                                } else {
-                                    pool.checkin(w);
-                                }
-                            }
-                            CanaryOutcome::Poisoned => {
-                                diagnostics.push(canary_diagnostic(test_id, w.id));
-                                pool.discard(w)?;
-                                let mut fresh = pool.checkout()?;
-                                let rerun = fresh.run_job(test_id, site.site_id, timeout);
-                                if rerun.timed_out || !rerun.alive {
-                                    pool.discard(fresh)?;
-                                } else if one_shot {
-                                    pool.retire_one_shot(fresh)?;
-                                } else {
-                                    pool.checkin(fresh);
-                                }
-                                job = rerun;
-                                worker_alive = job.alive && !job.timed_out;
-                            }
-                        }
-                    } else {
-                        // no canary needed
-                        if one_shot {
-                            pool.retire_one_shot(w)?;
-                        } else {
-                            pool.checkin(w);
-                        }
-                    }
-                } else if one_shot {
-                    pool.retire_one_shot(w)?;
-                } else if !worker_alive {
-                    pool.discard(w)?;
-                } else {
-                    pool.checkin(w);
+        } else if !accum.compiled_in_any_executed_proj && pruned_ever.contains(&site.site_id) {
+            DiffSiteVerdict::VerificationInconclusive {
+                reason: InconclusiveReason::SchemataCompileFailed,
+            }
+        } else if accum.reached_tests.is_empty() {
+            if trace_budget_hit || !budget_skipped_projs.is_empty() {
+                DiffSiteVerdict::VerificationInconclusive {
+                    reason: InconclusiveReason::GateBudgetExceeded,
                 }
-                if !worker_alive && matches!(job.raw, RawProbeOutcome::OtherCrash) {
-                    diagnostics.push(format!("worker_lost: test={}", test_id));
+            } else if !accum.compiled_in_any_executed_proj {
+                let owner_label = site_owner_proj
+                    .get(&site.site_id)
+                    .and_then(|o| o.as_ref())
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(|n| format!("unreferenced_project:{}", n))
+                    .unwrap_or_else(|| "unreferenced_cs_project".to_string());
+                DiffSiteVerdict::UncoveredOutsideScope {
+                    skipped_targets: vec![owner_label],
                 }
-                elapsed_probe = job.elapsed_ms;
-                raw_outcome = job.raw;
             } else {
-                let is_cls = class_scope_by_id.get(test_id).copied().unwrap_or(false);
-                let d = run_direct(&direct_cfg, test_id, is_cls, site.site_id, None, timeout);
-                elapsed_probe = d.elapsed_ms;
-                raw_outcome = d.raw;
+                rollup_site_verdict(site.role, 0, &[], &effective_cone)
             }
-            let outcome: CellOutcome = classify_raw_outcome(site.role, raw_outcome);
-            probes.push(ProbeRecord {
-                test_id: test_id.clone(),
-                outcome,
-                elapsed_ms: elapsed_probe,
-            });
-            if matches!(outcome, CellOutcome::AssertKill { .. }) {
-                break;
-            }
-        }
-
-        let verdict = if probe_budget_hit && probes.is_empty() {
+        } else if accum.probe_budget_hit && accum.probes.is_empty() {
             DiffSiteVerdict::VerificationInconclusive {
                 reason: InconclusiveReason::GateBudgetExceeded,
             }
         } else {
-            rollup_site_verdict(site.role, reached.len() as u32, &probes, &plan.cone)
+            let mut v = rollup_site_verdict(
+                site.role,
+                accum.reached_tests.len() as u32,
+                &accum.probes,
+                &effective_cone,
+            );
+            // Priority 2 incidental-reach guard: if reached only by an indirect UI assembly and a
+            // closer non-UI unit test project referencing this site's project was skipped, downgrade.
+            if matches!(v, DiffSiteVerdict::PseudoTestedSurvived { .. })
+                && !accum.reached_by_direct_unit_proj
+            {
+                if let Some(Some(owner)) = site_owner_proj.get(&site.site_id) {
+                    let budget_skipped_unit = budget_skipped_projs.iter().any(|bp| {
+                        let norm_bp = normalize_lexical(bp);
+                        let is_ui = proj_texts
+                            .iter()
+                            .find(|(_, np, _, _, _)| np == &norm_bp)
+                            .map(|(_, _, _, _, ui)| *ui)
+                            .unwrap_or(false);
+                        !is_ui && csproj_transitive_refs(&norm_bp, &refs_map).contains(owner)
+                    });
+                    if budget_skipped_unit {
+                        v = DiffSiteVerdict::VerificationInconclusive {
+                            reason: InconclusiveReason::GateBudgetExceeded,
+                        };
+                    } else if !extra_skipped.is_empty() {
+                        v = DiffSiteVerdict::UncoveredOutsideScope {
+                            skipped_targets: extra_skipped.clone(),
+                        };
+                    }
+                }
+            }
+            v
         };
         site_results.push(SiteGateResult {
             site: site.clone(),
             verdict,
-            reached_tests: reached,
-            probes,
-            elapsed_ms: site_start.elapsed().as_millis() as u64,
+            reached_tests: accum.reached_tests,
+            probes: accum.probes,
+            elapsed_ms: accum.elapsed_ms,
         });
     }
 
-    // Tear down warm workers and hit scratch files.
-    if let Some(pool) = warm_pool {
-        for w in pool.workers {
-            w.kill();
-        }
-    }
-    let _ = fs::remove_dir_all(&hit_dir);
-
-    let probe_ms = probe_start.elapsed().as_millis() as u64;
     Ok(LanguageGateOutput {
         language: plan.language.clone(),
         site_results,
-        test_traces: traces,
+        test_traces: all_traces,
         build_ms,
         trace_ms,
         probe_ms,

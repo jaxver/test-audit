@@ -81,6 +81,7 @@ def _run_zygote(
         capture_output=True,
         timeout=timeout,
         cwd=str(root),
+        check=False,
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
     return json.loads(proc.stdout)
@@ -103,11 +104,17 @@ def test_stress_25_probes_threads_one(tmp_path: Path) -> None:
         "from heavy_math import f1, f2, f3, f4, f5\n"
         "\n"
         "def test_case_0():\n"
-        "    import duckdb\n"
-        "    import polars as pl\n"
-        "    df = pl.DataFrame({'a': [1, 2]}).select(pl.col('a').sum())\n"
-        "    assert int(df.item()) == 3\n"
-        "    assert duckdb.sql('select 1 + 1').fetchone()[0] == 2\n"
+        "    import importlib.util\n"
+        "    if importlib.util.find_spec('polars') and importlib.util.find_spec('duckdb'):\n"
+        "        import duckdb\n"
+        "        import polars as pl\n"
+        "        df = pl.DataFrame({'a': [1, 2]}).select(pl.col('a').sum())\n"
+        "        assert int(df.item()) == 3\n"
+        "        assert duckdb.sql('select 1 + 1').fetchone()[0] == 2\n"
+        "    else:\n"
+        "        from concurrent.futures import ThreadPoolExecutor\n"
+        "        with ThreadPoolExecutor(max_workers=2) as ex:\n"
+        "            assert list(ex.map(lambda v: v + 1, [1, 2])) == [2, 3]\n"
         "    asyncio.run(asyncio.sleep(0))\n"
         "    assert all(isinstance(fn(2), int) for fn in (f1, f2, f3, f4, f5))\n"
         "\n"
@@ -320,3 +327,173 @@ def test_gate_budget_ms_truncation(tmp_path: Path) -> None:
     assert results[1]["probes"] == []
     assert results[2]["verdict"] == "UncoveredInScopedSuite"
     assert results[2]["probes"] == []
+
+
+def test_spec_from_file_location_import_is_mutated(tmp_path: Path) -> None:
+    """Tests loading production scripts via importlib.util.spec_from_file_location must see mutations."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "checker.py").write_text(
+        "def is_valid(n):\n    return n > 0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_checker.py").write_text(
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "spec = importlib.util.spec_from_file_location('checker_mod', Path(__file__).parents[1] / 'tools' / 'checker.py')\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "\n"
+        "def test_positive():\n"
+        "    assert mod.is_valid(1) is True\n"
+        "    assert mod.is_valid(0) is False\n",
+        encoding="utf-8",
+    )
+    plan = _plan(
+        [_site(1, "tools/checker.py", 2, "relational-flip", "n > 0", "n >= 0", symbol="is_valid")],
+        ["tests/test_checker.py"],
+    )
+    output = _run_zygote(tmp_path, plan)
+    results = _by_site(output)
+    assert "Killed" in results[1]["verdict"], f"expected Killed, got {results[1]}"
+
+
+def test_two_stage_cone_short_circuits_stage_b_and_budget_downgrades_uncovered(tmp_path: Path) -> None:
+    """Stage A kills finalize immediately without running Stage B; budget-truncated Stage B downgrades 0-hit sites."""
+    (tmp_path / "svc.py").write_text(
+        "def fast_fn(x):\n    return x > 0\n\ndef outer_only(x):\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_fast.py").write_text(
+        "from svc import fast_fn\n\ndef test_fast():\n    assert fast_fn(1) is True\n    assert fast_fn(0) is False\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_outer.py").write_text(
+        "from svc import outer_only\n\ndef test_outer():\n    assert outer_only(2) == 3\n",
+        encoding="utf-8",
+    )
+    # 1. When all sites are killed in Stage A, Stage B never executes (stage_b=0/1).
+    plan_short = _plan(
+        [_site(1, "svc.py", 2, "relational-flip", "x > 0", "x >= 0", symbol="fast_fn")],
+        ["tests/test_fast.py", "tests/test_outer.py"],
+    )
+    plan_short["stage_a_test_files"] = ["tests/test_fast.py"]
+    plan_short["stage_b_test_files"] = ["tests/test_outer.py"]
+    out_short = _run_zygote(tmp_path, plan_short)
+    assert "Killed" in _by_site(out_short)[1]["verdict"]
+    assert any("stage_b=0/1" in d for d in out_short["diagnostics"]), out_short["diagnostics"]
+
+    # 2. When Stage B is skipped due to gate_budget_ms=0, unreached outer site becomes GateBudgetExceeded (NOT UncoveredInScopedSuite).
+    plan_trunc = _plan(
+        [
+            _site(1, "svc.py", 2, "relational-flip", "x > 0", "x >= 0", symbol="fast_fn"),
+            _site(2, "svc.py", 5, "arith-flip", "x + 1", "x - 1", symbol="outer_only"),
+        ],
+        ["tests/test_fast.py", "tests/test_outer.py"],
+        gate_budget_ms=0,
+    )
+    plan_trunc["stage_a_test_files"] = ["tests/test_fast.py"]
+    plan_trunc["stage_b_test_files"] = ["tests/test_outer.py"]
+    out_trunc = _run_zygote(tmp_path, plan_trunc)
+    assert _by_site(out_trunc)[2]["verdict"] == {
+        "VerificationInconclusive": {"reason": "GateBudgetExceeded"}
+    }
+
+
+def test_partial_streamed_records_survive_baseline_batch_timeout(tmp_path: Path) -> None:
+    """When a later test in a baseline batch times out, completed earlier tests still stream and kill sites."""
+    (tmp_path / "calc.py").write_text(
+        "def inc(x):\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_mixed.py").write_text(
+        "import time\n"
+        "from calc import inc\n\n"
+        "def test_fast_kills():\n"
+        "    assert inc(2) == 3\n\n"
+        "def test_slow_sleeper():\n"
+        "    time.sleep(10.0)\n"
+        "    assert inc(3) == 4\n",
+        encoding="utf-8",
+    )
+    plan = _plan(
+        [_site(1, "calc.py", 2, "arith-flip", "x + 1", "x - 1", symbol="inc")],
+        ["tests/test_mixed.py"],
+        gate_budget_ms=5000,
+    )
+    out = _run_zygote(tmp_path, plan)
+    res = _by_site(out)[1]
+    assert "Killed" in res["verdict"], f"expected Killed via streamed partial record, got {res} diags={out['diagnostics']}"
+    assert any("partial records" in d for d in out["diagnostics"]), out["diagnostics"]
+
+
+def test_code_object_gc_address_reuse_preserves_assertion_and_site_tracing(tmp_path: Path) -> None:
+    """Freed <module>/<class> code objects reusing id() addresses must not drop LINE events."""
+    (tmp_path / "sut.py").write_text(
+        "def is_positive(x: int) -> bool:\n    return x > 0\n",
+        encoding="utf-8",
+    )
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+
+    # Import-time class/helper churn across multiple PyCodeObject size classes allocates,
+    # executes (registering in PY_START), and frees CodeType objects before test_02 is imported,
+    # mimicking Pydantic/dataclass model modules whose freed id(code) slots get reused.
+    churn_lines = [
+        "import gc",
+        "from sut import is_positive",
+        "",
+    ]
+    for i in range(160):
+        pad = "\n".join(f"    v{k} = {k}" for k in range((i % 12) + 1))
+        churn_lines.append(
+            f"class _Model{i}:\n{pad}\n"
+            f"def _ephemeral_{i}():\n{pad}\n    assert is_positive({i + 1}) is True\n"
+            f"_ephemeral_{i}()\n"
+            f"del _ephemeral_{i}, _Model{i}\n"
+        )
+    churn_lines.extend(
+        [
+            "gc.collect()",
+            "",
+            "def test_churn_warmup():",
+            "    assert is_positive(1) is True",
+            "    assert is_positive(0) is False",
+            "",
+        ]
+    )
+    (tests_dir / "test_01_churn.py").write_text("\n".join(churn_lines), encoding="utf-8")
+
+    after_tests = "\n".join(
+        f"def test_after_{i}():\n"
+        f"    v = {i + 1}\n"
+        f"    assert is_positive(v) is True\n"
+        for i in range(80)
+    )
+    (tests_dir / "test_02_after_churn.py").write_text(
+        "from sut import is_positive\n\n"
+        f"{after_tests}\n",
+        encoding="utf-8",
+    )
+
+    plan = _plan(
+        [_site(1, "sut.py", 2, "relational-flip", "x > 0", "x >= 0", symbol="is_positive")],
+        ["tests/test_01_churn.py", "tests/test_02_after_churn.py"],
+    )
+    out = _run_zygote(tmp_path, plan)
+    traces = {t["test_id"]: t for t in out["test_traces"]}
+    zero_assert_tests = [
+        tid
+        for tid, tr in sorted(traces.items())
+        if tid.startswith("tests/test_02_after_churn.py::") and tr["assertions_executed"] == 0
+    ]
+    assert zero_assert_tests == [], (
+        f"GC id(code) reuse dropped LINE assertion tracing on {len(zero_assert_tests)}/80 tests: "
+        f"{zero_assert_tests[:5]}"
+    )
+    res = _by_site(out)[1]
+    assert "Killed" in res["verdict"]
+    assert len(res["reached_tests"]) == 81

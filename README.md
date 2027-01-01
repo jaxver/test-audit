@@ -4,24 +4,41 @@
 
 Part of [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack).
 
-A fast, deterministic Rust CLI for structural and changelist-scoped test-quality auditing across **Python, C#, TypeScript/TSX, and Rust**. It provides two primary workflows:
+Tests often stay green while verifying nothing. AI coding agents and fast refactors introduce zero-assertion checks, stripped fault tests, and weak assertions that execute changed lines without failing when behavior breaks.
 
-- **`test-audit gate` (v4.0):** deterministic, changelist-scoped verification over diff hunks ($\Delta S \cup \Delta T$) without loading Stage-1 GBDT or neural weights. Combines arid-node filtering, 1-mutant-per-line site selection (`models/v32_site_ranker_bundle.json`), workspace dependency-cone analysis, single-build per-language schemata + warm `(S, A, C)` probing, two-class Claim-vs-Trace contract checks, anti-gaming rename guards, and `--format agent-compact` proof output.
-- **`test-audit triage` (v3.2.1):** cold, no-build repository backlog ranking combining AST static rules, intra-function taint and checked-coverage field slicing, `--suite-rollup` (default ON under `triage`), a packaged zero-Python Stage-1 GBDT bundle, optional dynamic micro-mutation verification (`--verify`), and optional `candle` neural scoring (`--model-tier cascade|deep`).
+`test-audit` is a deterministic Rust CLI for **Python, C#, TypeScript/TSX, and Rust** with two distinct modes:
 
-Static `triage` and default rule scans never import or run scanned tests unless you invoke `gate` or pass `--verify`.
+- **`test-audit gate` (v4.0 — PR & CI counterexample gate):** verifies only changed diff hunks ($\Delta S \cup \Delta T$) without loading ML weights. Filters arid boilerplate, selects at most one mutant per changed line, runs single-build warm runners (single-threaded Python 3.12+ PEP 669 `fork()` zygote, Rust `shm` + `posix_spawn`, direct `.NET 10/11` MTP worker with canary poison detection, warm Node/Vitest host), and checks Claim-vs-Trace fault contracts plus anti-gaming rename guards.
+- **`test-audit triage` (v3.2.1 — cold static backlog ranking):** scores untouched suites with zero builds using tree-sitter AST/taint analysis, `--suite-rollup` (default ON), a packaged pure-Rust GBDT bundle, optional dynamic `--verify`, and optional pure-Rust FP16 `candle` neural scoring (`--model-tier cascade|deep`).
 
-## Build & Run
+Example `test-audit gate --diff origin/main --format agent-compact` output:
 
-Build the Rust binary (Rust toolchain required; Git for tracked-file discovery):
+```text
+[FAIL] PSEUDO_TESTED_DIFF backend/services/pricing.py:256 `len(samples) < 2` -> `len(samples) <= 2` (outcome=survived, reached=33, probes=33, ms=412, tests=[test_exact_two_sample_spread,...])
+[FAIL] UNEXERCISED_CONTRACT tests/test_store.py:212 test_sidecar_writes_are_atomic (class=strict_fault, claim=atomic, traced_error_branches=0, fault_mocks=0)
+[FAIL] CANNOT_FAIL_NO_ASSERT tests/UiScaleTests.cs:48 CaptureVisualEvidence_MatchesConfiguredDirectory
+```
+
+Start in CI with `--fail-on deterministic` (blocks zero-assertion tests, deletions, assertion weakening, and unexercised fault contracts while reporting diff-site mutant survivors as `[WARN]`), then graduate to `--fail-on all`:
 
 ```sh
 cargo build --release
-./target/release/test-audit --root /path/to/project
+./target/release/test-audit gate --root /path/to/project --diff origin/main --fail-on deterministic --format agent-compact
+./target/release/test-audit triage --root /path/to/project --model-bundle auto --json
+```
+
+Static `triage` and `--no-exec` scans never import or run scanned tests.
+
+## Build & Run
+
+Build from source (Rust toolchain required; Git for tracked-file discovery), or install a wheel via `pip install .` (maturin):
+
+```sh
+cargo build --release
 ./target/release/test-audit --root /path/to/project --json
 ```
 
-Or build/install a wheel with `pip install .` (maturin, `bin` bindings) and invoke `test-audit`. The Python reference remains runnable with `python testaudit.py --root /path/to/project` (Python 3.11+, no runtime dependencies). Conformance is checked with:
+The Python reference remains runnable with `python testaudit.py --root /path/to/project` (Python 3.11+, no runtime dependencies). Conformance is checked with:
 
 ```sh
 python conformance/run.py -- "$PWD/target/release/test-audit"
@@ -86,7 +103,7 @@ Model directory resolution: `--neural-model-dir DIR` > `TEST_AUDIT_MODEL_CACHE` 
 
 ## Key Modes & CLI Flags
 
-- **`gate` / `triage` subcommands:** `test-audit gate` runs the v4.0 changelist-scoped verification engine (`--diff <ref|staged>`, `--diff-committed-only`, `--format agent-compact|json|text`, `--max-diff-mutants N`, `--gate-budget-ms MS`, `--strict-cone`, `--max-test-targets N`, `--exclude-e2e`, `--language LANG`, `--no-exec`). `test-audit triage` runs v3.2.1 static scoring with `--suite-rollup` enabled by default (`--no-suite-rollup` opts out).
+- **`gate` / `triage` subcommands:** `test-audit gate` runs the v4.0 changelist-scoped verification engine (`--diff <ref|staged>`, `--diff-committed-only`, `--format agent-compact|json|text`, `--fail-on all|deterministic|structural|contracts|none`, `--max-diff-mutants N`, `--gate-budget-ms MS`, `--strict-cone`, `--max-test-targets N`, `--exclude-e2e`, `--language LANG`, `--no-exec`). `test-audit triage` runs v3.2.1 static scoring with `--suite-rollup` enabled by default (`--no-suite-rollup` opts out).
 - **Default / `--json` / `--check`:** Static rules + JSON output (`path`, `test`, `line`, `rule`, `hint`, `category`). Exit codes: `0` success, `1` blocking finding / baseline violation, `2` tool error.
 - **`--dump-pairs [--repo-id ID]`:** Byte-identical JSONL extraction across Python, C#, TypeScript/TSX, and Rust (`BTreeMap`/`BTreeSet` deterministic ordering, `O(1)` tree-sitter line positions, intra-SUT backward field slices, Pinto assertion/mock metrics, raw `assertion_sites`).
 - **`--model-bundle <PATH|auto> [--explain]`:** Pure-Rust Stage-1 scoring (`direct_v32_mono_lang_bundle.json`, `direct_v221_mono_lang_bundle.json` fallback), emitting lazy TreeSHAP top reason tags on non-`ok` findings (`--explain` includes all rows).
@@ -123,6 +140,7 @@ Review and commit `.test-audit-baseline.json` (`--baseline PATH` overrides it). 
 
 ## Benchmarks
 
+- **v4.0 changelist-scoped gate (`gate` vs `triage`, 15-PR monorepo hardening, concurrency-neutral CPU metrics & dogfooding):** [docs/benchmarks_v4.md](docs/benchmarks_v4.md)
 - **v3.2 5-fold OOF, `candle` parity, sealed holdouts & Stage-3:** [docs/benchmarks_v32.md](docs/benchmarks_v32.md)
   - `v3.2 deep` beats `v2.2.1 student_lang` by `+0.0233` PR-AUC on repo-disjoint `holdout_v2` (`0.5321` vs `0.5088`), with `11/12` `tau_block` TP (`Py:5/5, TS:6/7`; the one FP is a TS `expect(sigs).toEqual([])` negative check); `v3.2 fast` alone blocks `9/9` (`100%`, `0` FP).
   - Pure-Rust `candle` parity vs PyTorch `fp16`: `0` pair-text/tier mismatches, `max_z_fp16 = 0.006435`, `max_p_exact = 2.220e-16`.

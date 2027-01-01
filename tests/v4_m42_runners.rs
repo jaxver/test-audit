@@ -54,6 +54,8 @@ fn gate_plan(
         language: language.to_string(),
         sites,
         trace_test_files,
+        stage_a_test_files: Vec::new(),
+        stage_b_test_files: Vec::new(),
         delta_s_files: Vec::new(),
         delta_test_ids: Vec::new(),
         cone: ConeCompleteness::Complete,

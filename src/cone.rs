@@ -278,12 +278,55 @@ fn parse_csharp_deps(
             .map(|s| (*s).clone())
             .collect()
     };
+    let prop_re =
+        regex::Regex::new(r"<([A-Za-z_][A-Za-z0-9_]*)>([^<\r\n]+)</([A-Za-z_][A-Za-z0-9_]*)>")
+            .unwrap();
     for (f, src) in texts {
         if !f.ends_with(".csproj") {
             continue;
         }
-        let proj_dir = Path::new(f.as_str()).parent().unwrap_or_else(|| Path::new("")).to_string_lossy().to_string();
+        let proj_dir = Path::new(f.as_str())
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_string_lossy()
+            .replace('\\', "/");
         let proj_dir = proj_dir.trim_matches('/').to_string();
+        let mut props: BTreeMap<String, String> = BTreeMap::new();
+        props.insert(
+            "MSBuildThisFileDirectory".to_string(),
+            if proj_dir.is_empty() {
+                String::new()
+            } else {
+                format!("{proj_dir}/")
+            },
+        );
+        props.insert("MSBuildProjectDirectory".to_string(), proj_dir.clone());
+        for cap in prop_re.captures_iter(src) {
+            if cap[1] == cap[3] {
+                let mut val = cap[2].trim().replace('\\', "/");
+                for (k, v) in &props {
+                    val = val.replace(&format!("$({k})"), v);
+                }
+                props.insert(cap[1].to_string(), val);
+            }
+        }
+        let expand = |raw: &str| -> String {
+            let mut s = raw.trim().replace('\\', "/");
+            for _ in 0..4 {
+                let mut changed = false;
+                for (k, v) in &props {
+                    let pat = format!("$({k})");
+                    if s.contains(&pat) {
+                        s = s.replace(&pat, v);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            s
+        };
         let this_files = project_files(&proj_dir);
         let mut search = 0;
         let mut refs: Vec<String> = Vec::new();
@@ -292,12 +335,17 @@ fn parse_csharp_deps(
             let end = src[start..].find('>').map(|x| start + x).unwrap_or(src.len());
             let tag = &src[start..end];
             if let Some(inc) = attr_value(tag, "Include") {
-                let dir = Path::new(&inc)
+                let inc_norm = expand(&inc);
+                let dir = Path::new(&inc_norm)
                     .parent()
                     .unwrap_or_else(|| Path::new(""))
                     .to_string_lossy()
                     .to_string();
-                let target_dir = normalize_rel(&format!("{proj_dir}/{dir}"));
+                let target_dir = if proj_dir.is_empty() {
+                    normalize_rel(&dir)
+                } else {
+                    normalize_rel(&format!("{proj_dir}/{dir}"))
+                };
                 refs.push(target_dir);
             }
             search = end.max(start + 1);
@@ -314,17 +362,46 @@ fn parse_csharp_deps(
                 add_edge(deps, &target_hub, &to);
             }
         }
-        // <Compile Include="..." /> linked files.
+        // <Compile Include="..." /> linked files and wildcard globs.
         let mut search = 0;
         while let Some(rel) = src[search..].find("<Compile") {
             let start = search + rel;
             let end = src[start..].find('>').map(|x| start + x).unwrap_or(src.len());
             let tag = &src[start..end];
             if let Some(inc) = attr_value(tag, "Include") {
-                let rel_path = normalize_rel(&format!("{proj_dir}/{inc}"));
-                if files.contains(&rel_path) {
-                    add_edge(deps, &proj_hub, &rel_path);
-                    add_edge(deps, &rel_path, &proj_hub);
+                for part in inc.split(';') {
+                    let expanded = expand(part);
+                    if expanded.is_empty() || expanded.contains("$(") {
+                        continue;
+                    }
+                    if let Some(star) = expanded.find('*') {
+                        let prefix_raw = expanded[..star].trim_end_matches('/');
+                        let dir_prefix = if proj_dir.is_empty()
+                            || prefix_raw.starts_with(&format!("{proj_dir}/"))
+                        {
+                            normalize_rel(prefix_raw)
+                        } else {
+                            normalize_rel(&format!("{proj_dir}/{prefix_raw}"))
+                        };
+                        if !dir_prefix.is_empty() {
+                            for linked in project_files(&dir_prefix) {
+                                add_edge(deps, &proj_hub, &linked);
+                                add_edge(deps, &linked, &proj_hub);
+                            }
+                        }
+                    } else {
+                        let rel_path = if proj_dir.is_empty()
+                            || expanded.starts_with(&format!("{proj_dir}/"))
+                        {
+                            normalize_rel(&expanded)
+                        } else {
+                            normalize_rel(&format!("{proj_dir}/{expanded}"))
+                        };
+                        if files.contains(&rel_path) {
+                            add_edge(deps, &proj_hub, &rel_path);
+                            add_edge(deps, &rel_path, &proj_hub);
+                        }
+                    }
                 }
             }
             search = end.max(start + 1);
@@ -796,7 +873,7 @@ pub fn analyze_workspace_cone(
     // prod_hunks only when no sites were selected), bounding ultra-high-fanout Python hubs
     // while recording skipped hub targets so ConeCompleteness::Partial remains sound.
     const PY_HUB_FANOUT_LIMIT: usize = 20;
-    const PY_CONE_NON_TOUCHED_CAP: usize = 12;
+    const PY_CONE_NON_TOUCHED_CAP: usize = 20;
     let mut reachable: BTreeMap<String, usize> = BTreeMap::new();
     let mut hub_skipped_tests: BTreeSet<String> = BTreeSet::new();
     let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
@@ -864,13 +941,16 @@ pub fn analyze_workspace_cone(
         }
     }
 
-    // Apply scope filters, always prioritizing PR-touched tests, then stem-matched & shallow
-    // unit tests, before integration/performance/e2e suites.
+    // Apply scope filters, partitioning targets into two concentric rings:
+    //   Stage A (tiers 0-1): PR-touched non-heavy test files + 1-hop stem/direct-import unit tests.
+    //   Stage B (tiers 2-4): PR-touched heavy/property suites + multi-hop outer reverse cone.
+    // Ordering by (tier, dist, file_size_bytes, path) keeps Stage A fast and ensures Stage B
+    // runs smallest/closest targets first within any remaining gate budget.
     let mut skipped: Vec<String> = hub_skipped_tests
         .into_iter()
         .filter(|t| !target_set.contains(t))
         .collect();
-    let mut prioritized: Vec<(u8, usize, String)> = Vec::new();
+    let mut prioritized: Vec<(u8, usize, u64, String)> = Vec::new();
     for t in &target_set {
         if let Some(lf) = &cfg.language_filter {
             if language_for_path(t) != Some(lf.as_str()) {
@@ -882,30 +962,55 @@ pub fn analyze_workspace_cone(
             skipped.push(t.clone());
             continue;
         }
-        let tier = if selection.partition.test_hunks.contains_key(t) {
-            0
-        } else if !is_heavy_suite_target(t) && stem_matches_seeds(t, &seed_stems) {
-            1
-        } else if !is_heavy_suite_target(t) {
-            2
-        } else {
-            3
-        };
+        let touched = selection.partition.test_hunks.contains_key(t);
+        let heavy = is_heavy_suite_target(t);
         let dist = reachable.get(t).copied().unwrap_or(0);
-        prioritized.push((tier, dist, t.clone()));
+        let tier = if touched && !heavy {
+            0
+        } else if !heavy && stem_matches_seeds(t, &seed_stems) {
+            1
+        } else if !heavy && reachable.contains_key(t) && dist <= 1 {
+            2
+        } else if touched && heavy {
+            3
+        } else if !heavy {
+            4
+        } else {
+            5
+        };
+        let fsize = fs::metadata(root.join(t)).map(|m| m.len()).unwrap_or(u64::MAX);
+        prioritized.push((tier, dist, fsize, t.clone()));
     }
     prioritized.sort();
     let mut kept: BTreeSet<String> = BTreeSet::new();
+    let mut kept_stage_a_ordered: Vec<String> = Vec::new();
+    let mut kept_stage_b_ordered: Vec<String> = Vec::new();
     let mut py_cone_kept = 0usize;
-    for (tier, _, t) in prioritized {
-        let over_py_cone = tier > 0
-            && language_for_path(&t) == Some("python")
+    let mut stage_a_by_lang: BTreeMap<&'static str, usize> = BTreeMap::new();
+    const STAGE_A_DIRECT_IMPORT_SOFT_CAP: usize = 8;
+    for (tier, _, _, t) in prioritized {
+        let is_touched = selection.partition.test_hunks.contains_key(&t);
+        let lang_opt = language_for_path(&t);
+        let over_py_cone = !is_touched
+            && lang_opt == Some("python")
             && py_cone_kept >= PY_CONE_NON_TOUCHED_CAP;
         if kept.len() < cfg.max_test_targets && !over_py_cone {
-            if tier > 0 && language_for_path(&t) == Some("python") {
+            if !is_touched && lang_opt == Some("python") {
                 py_cone_kept += 1;
             }
-            kept.insert(t);
+            kept.insert(t.clone());
+            let cur_a = lang_opt
+                .and_then(|l| stage_a_by_lang.get(l).copied())
+                .unwrap_or(0);
+            let in_stage_a = tier <= 1 || (tier == 2 && cur_a < STAGE_A_DIRECT_IMPORT_SOFT_CAP);
+            if in_stage_a {
+                if let Some(l) = lang_opt {
+                    *stage_a_by_lang.entry(l).or_insert(0) += 1;
+                }
+                kept_stage_a_ordered.push(t);
+            } else {
+                kept_stage_b_ordered.push(t);
+            }
         } else {
             skipped.push(t);
         }
@@ -942,11 +1047,25 @@ pub fn analyze_workspace_cone(
     let mut completeness_by_language: BTreeMap<String, ConeCompleteness> = BTreeMap::new();
     for (lang, mut sites) in by_lang {
         sites.sort_by_key(|s| s.site_id);
-        let lang_traces: Vec<String> = trace_test_files
+        let mut lang_stage_a: Vec<String> = kept_stage_a_ordered
             .iter()
             .filter(|t| language_for_path(t) == Some(lang.as_str()))
             .cloned()
             .collect();
+        let mut lang_stage_b: Vec<String> = kept_stage_b_ordered
+            .iter()
+            .filter(|t| language_for_path(t) == Some(lang.as_str()))
+            .cloned()
+            .collect();
+        // If Stage A is empty (e.g. prod-only PR with no direct stem match), promote up to 6
+        // closest/smallest Stage B targets so Stage A still produces fast initial kills.
+        if lang_stage_a.is_empty() && !lang_stage_b.is_empty() {
+            let take = lang_stage_b.len().min(6);
+            lang_stage_a.extend(lang_stage_b.drain(..take));
+        }
+        let mut lang_traces: Vec<String> = Vec::with_capacity(lang_stage_a.len() + lang_stage_b.len());
+        lang_traces.extend(lang_stage_a.iter().cloned());
+        lang_traces.extend(lang_stage_b.iter().cloned());
         let lang_skipped: Vec<String> = skipped
             .iter()
             .filter(|t| language_for_path(t) == Some(lang.as_str()))
@@ -983,6 +1102,8 @@ pub fn analyze_workspace_cone(
             language: lang,
             sites,
             trace_test_files: lang_traces,
+            stage_a_test_files: lang_stage_a,
+            stage_b_test_files: lang_stage_b,
             delta_s_files: lang_delta_s,
             delta_test_ids: ids.into_iter().collect(),
             cone: completeness,

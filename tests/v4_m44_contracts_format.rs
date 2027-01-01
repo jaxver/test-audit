@@ -7,7 +7,7 @@ use test_audit::contracts::{
 };
 use test_audit::diff::{AssertionDelta, DeletedTestFinding};
 use test_audit::dump::{DumpRecord, StaticSignals, TaintSignals};
-use test_audit::gate_report::{DeltaTestGateResult, GateReport, OutputFormat};
+use test_audit::gate_report::{DeltaTestGateResult, FailOnPolicy, GateReport, OutputFormat};
 use test_audit::verdict::{
     CellOutcome, DeltaTestVerdict, DiffSiteVerdict, InconclusiveReason, ProbeRecord,
     SelectedDiffSite, SiteGateResult, SiteRole, TestTraceRecord,
@@ -103,6 +103,7 @@ fn empty_report() -> GateReport {
         arid_suppressed: 0,
         wall_ms: 0,
         strict_cone: false,
+        fail_on: Default::default(),
         diagnostics: vec![],
     }
 }
@@ -448,6 +449,7 @@ fn agent_compact_formats_every_finding_kind() {
         arid_suppressed: 2,
         wall_ms: 123,
         strict_cone: false,
+        fail_on: Default::default(),
         diagnostics: vec!["diag".into()],
     };
     let out = report.format_agent_compact();
@@ -535,6 +537,98 @@ fn output_format_parse_accepts_known_formats_and_rejects_unknown() {
         OutputFormat::AgentCompact
     );
     assert!(OutputFormat::parse("yaml").is_err());
+}
+
+#[test]
+fn fail_on_policy_downgrades_non_selected_tiers_to_warn_and_exit_zero() {
+    assert_eq!(FailOnPolicy::parse("all").unwrap(), FailOnPolicy::all());
+    assert_eq!(
+        FailOnPolicy::parse("deterministic").unwrap(),
+        FailOnPolicy::deterministic()
+    );
+    assert_eq!(
+        FailOnPolicy::parse("structural,contracts").unwrap(),
+        FailOnPolicy::deterministic()
+    );
+    assert_eq!(FailOnPolicy::parse("none").unwrap(), FailOnPolicy::none());
+    assert!(FailOnPolicy::parse("").is_err());
+    assert!(FailOnPolicy::parse("bogus").is_err());
+
+    let report_survived_only = GateReport {
+        site_results: vec![site_result(
+            site("src/a.py", 10, "a + 1", "a - 1", "f"),
+            DiffSiteVerdict::PseudoTestedSurvived {
+                reached_count: 1,
+                probes_run: 1,
+            },
+            &["test_a"],
+            vec![],
+            12,
+        )],
+        fail_on: FailOnPolicy::deterministic(),
+        ..empty_report()
+    };
+    assert!(!report_survived_only.has_blocking_failures());
+    assert_eq!(report_survived_only.exit_code(), 0);
+    let compact = report_survived_only.format_agent_compact();
+    assert!(compact.contains("[WARN] PSEUDO_TESTED_DIFF"), "compact={compact}");
+    assert!(compact.contains("[PASS] gate ok:"), "compact={compact}");
+
+    let report_contract_fail = GateReport {
+        contract_violations: vec![test_audit::contracts::ContractViolation {
+            file_path: "tests/t.py".into(),
+            test_id: F33_ID.into(),
+            line: 12,
+            class: ContractClass::StrictFault,
+            matched_claim: "atomic".into(),
+            traced_error_branches: 0,
+            fault_mocks: 0,
+        }],
+        fail_on: FailOnPolicy::deterministic(),
+        ..empty_report()
+    };
+    assert!(report_contract_fail.has_blocking_failures());
+    assert_eq!(report_contract_fail.exit_code(), 1);
+    assert!(report_contract_fail
+        .format_agent_compact()
+        .contains("[FAIL] UNEXERCISED_CONTRACT"));
+
+    // format_text respects FailOnPolicy::structural == false without duplicating WARN lines.
+    let report_warn_structural = GateReport {
+        assertion_weakening: vec![test_audit::diff::AssertionDelta {
+            file_path: "tests/test_a.py".into(),
+            test_id: "test_a".into(),
+            reasons: vec!["assertions_deleted".into()],
+            base_assertions: 2,
+            head_assertions: 1,
+            base_sut_ret_value: 2,
+            head_sut_ret_value: 1,
+            base_sut_ret_smoke: 0,
+            head_sut_ret_smoke: 0,
+            base_mock_verifies: 0,
+            head_mock_verifies: 0,
+            base_mock_passthrough_ratio: 0.0,
+            head_mock_passthrough_ratio: 0.0,
+            base_exc_specs: vec![],
+            head_exc_specs: vec![],
+        }],
+        deleted_tests: vec![test_audit::diff::DeletedTestFinding {
+            file_path: "tests/test_a.py".into(),
+            test_id: "test_gone".into(),
+            base_assertions: 1,
+            acknowledged: false,
+            acknowledgement: None,
+        }],
+        fail_on: FailOnPolicy::none(),
+        ..empty_report()
+    };
+    assert_eq!(report_warn_structural.exit_code(), 0);
+    let text = report_warn_structural.format_text();
+    assert!(text.contains("WARN test-audit - tests/test_a.py [diff-assertion-weakened]"), "text={text}");
+    assert!(text.contains("WARN test-audit - tests/test_a.py [diff-test-deleted]"), "text={text}");
+    assert!(!text.contains("FAIL test-audit -"), "text={text}");
+    assert!(!text.contains("[WARN] ASSERTION_WEAKENED "), "text={text}");
+    assert!(!text.contains("[WARN] TEST_DELETED "), "text={text}");
 }
 
 #[test]

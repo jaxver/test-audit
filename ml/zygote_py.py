@@ -22,6 +22,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -389,7 +390,7 @@ def _mutate_ast(tree: ast.AST, site: dict[str, Any]) -> tuple[bool, ast.AST]:
         parent = parent_map.get(id(target_stmt))
         if parent is None:
             return False, tree
-        for field, value in ast.iter_fields(parent):
+        for _field, value in ast.iter_fields(parent):
             if isinstance(value, list):
                 for idx, item in enumerate(value):
                     if item is target_stmt:
@@ -516,7 +517,43 @@ class _MutatingFinder(importlib.abc.MetaPathFinder):
 def _install_import_hook(sources: dict[str, str]) -> None:
     if not sources:
         return
-    sys.meta_path.insert(0, _MutatingFinder(sources))
+    norm_sources = {os.path.abspath(k): v for k, v in sources.items()}
+    sys.meta_path.insert(0, _MutatingFinder(norm_sources))
+    # Also intercept importlib.util.spec_from_file_location (used by script/validator tests
+    # that load production modules directly by path, bypassing sys.meta_path).
+    orig_spec_from_file = importlib.util.spec_from_file_location
+    _sentinel = object()
+
+    def _patched_spec_from_file_location(
+        name: str,
+        location: Any = None,
+        *,
+        loader: Any = None,
+        submodule_search_locations: Any = _sentinel,
+    ) -> Any:
+        if location is not None:
+            try:
+                abs_loc = os.path.abspath(os.fspath(location))
+            except TypeError:
+                abs_loc = ""
+            src = norm_sources.get(abs_loc)
+            if src is not None:
+                loader = _MemLoader(abs_loc, src)
+        if submodule_search_locations is _sentinel:
+            return orig_spec_from_file(name, location, loader=loader)
+        return orig_spec_from_file(
+            name,
+            location,
+            loader=loader,
+            submodule_search_locations=submodule_search_locations,
+        )
+
+    importlib.util.spec_from_file_location = _patched_spec_from_file_location  # type: ignore[assignment]
+    # Evict any pre-loaded module matching a mutated path so the hook takes effect.
+    for mod_name, mod in list(sys.modules.items()):
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file and os.path.abspath(str(mod_file)) in norm_sources:
+            sys.modules.pop(mod_name, None)
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +612,12 @@ def _site_file_abs(root: Path, site: dict[str, Any]) -> Path:
 # Baseline trace child
 
 
-def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
+def _make_trace_plugin(
+    pytest: Any,
+    root: Path,
+    plan: dict[str, Any],
+    stream_path: Path | None = None,
+) -> Any:
     prod_files = _production_files(root)
     site_lines: dict[str, dict[int, list[int]]] = {}
     for site in plan.get("sites") or []:
@@ -602,7 +644,7 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
     assert_lines_cache: dict[str, set[int]] = {}
     src_line_cache: dict[str, list[str]] = {}
     file_kind_cache: dict[str, tuple[str, str]] = {}
-    retry_code_cache: dict[int, bool] = {}
+    retry_code_cache: dict[Any, bool] = {}
     root_prefix = str(root.resolve()) + os.sep
     RETRY_TOKENS = frozenset(
         {"retry", "retries", "attempt", "attempts", "backoff", "reconnect", "rollback"}
@@ -615,12 +657,12 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
             self.reached: set[int] = set()
             self.prod_hits: set[tuple[str, int]] = set()
             self.assert_count = 0
-            self.assert_hits: set[tuple[int, int]] = set()
-            self.error_branches: set[tuple[int, int]] = set()
+            self.assert_hits: set[tuple[str, int, int]] = set()
+            self.error_branches: set[tuple[str, int, int]] = set()
             self.neg_returns: set[tuple[str, int]] = set()
             self.saved: dict[str, dict[str, Any]] = {}
             self.tool_id: int | None = None
-            self.local_codes: set[int] = set()
+            self.local_codes: set[Any] = set()
 
         def start(self, nodeid: str) -> None:
             self.current_node = nodeid
@@ -672,13 +714,12 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
             return ""
 
         def _is_retry_code(self, code: Any) -> bool:
-            cid = id(code)
-            cached = retry_code_cache.get(cid)
+            cached = retry_code_cache.get(code)
             if cached is not None:
                 return cached
             kind, abs_fn = self._file_kind(code.co_filename)
             if kind != "prod" or abs_fn not in contract_prod_files:
-                retry_code_cache[cid] = False
+                retry_code_cache[code] = False
                 return False
             names = [str(code.co_name or "")]
             names.extend(str(v) for v in getattr(code, "co_varnames", ()))
@@ -689,7 +730,7 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
                 if any(tok in RETRY_TOKENS for tok in parts if tok):
                     matched = True
                     break
-            retry_code_cache[cid] = matched
+            retry_code_cache[code] = matched
             return matched
 
         def on_py_start(self, code: Any, offset: int) -> Any:
@@ -698,9 +739,8 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
             kind, abs_fn = self._file_kind(code.co_filename)
             if kind == "ignore":
                 return sys.monitoring.DISABLE
-            cid = id(code)
-            if cid not in self.local_codes:
-                self.local_codes.add(cid)
+            if code not in self.local_codes:
+                self.local_codes.add(code)
                 mon = sys.monitoring
                 if kind == "prod":
                     ev = mon.events.LINE
@@ -740,7 +780,7 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
                 elif kind == "test":
                     alines = assert_lines_cache.get(abs_fn)
                     if alines and int(lineno) in alines:
-                        key = (id(code), int(lineno))
+                        key = (abs_fn, int(code.co_firstlineno), int(lineno))
                         if key not in self.assert_hits:
                             self.assert_hits.add(key)
                             self.assert_count += 1
@@ -752,14 +792,14 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
             if not self.active:
                 return None
             if dest < offset and self._is_retry_code(code):
-                self.error_branches.add((id(code), int(offset)))
+                self.error_branches.add((code.co_filename, int(code.co_firstlineno), int(offset)))
             return None
 
         def on_jump(self, code: Any, offset: int, dest: int) -> Any:
             if not self.active:
                 return None
             if dest < offset and self._is_retry_code(code):
-                self.error_branches.add((id(code), int(offset)))
+                self.error_branches.add((code.co_filename, int(code.co_firstlineno), int(offset)))
             return None
 
         def on_raise(self, code: Any, offset: int, exc: Any) -> Any:
@@ -770,7 +810,7 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
             try:
                 kind, abs_fn = self._file_kind(code.co_filename)
                 if kind == "prod" and abs_fn in contract_prod_files:
-                    self.error_branches.add((id(code), int(offset)))
+                    self.error_branches.add((abs_fn, int(code.co_firstlineno), int(offset)))
             except Exception:
                 pass
             return None
@@ -862,23 +902,29 @@ def _make_trace_plugin(pytest: Any, root: Path, plan: dict[str, Any]) -> Any:
             )
             canonical_id = self._canonical_nodeid(item)
             file_path = canonical_id.split("::", 1)[0]
-            self.records.append(
-                {
-                    "test_id": canonical_id,
-                    "file_path": file_path,
-                    "was_skipped": bool(skipped),
-                    "passed": bool(passed),
-                    "baseline_ms": int(elapsed_ms),
-                    "reached_site_ids": list(stats["reached_site_ids"]),
-                    "prod_frames_hit": int(stats["prod_frames_hit"]),
-                    "assertions_executed": int(stats["assertions_executed"]),
-                    "traced_error_branches": int(stats["traced_error_branches"]),
-                    "traced_negative_return_branches": int(
-                        stats["traced_negative_return_branches"]
-                    ),
-                    "has_static_sut_ref": canonical_id in delta_ids or str(item.nodeid) in delta_ids,
-                }
-            )
+            rec = {
+                "test_id": canonical_id,
+                "file_path": file_path,
+                "was_skipped": bool(skipped),
+                "passed": bool(passed),
+                "baseline_ms": int(elapsed_ms),
+                "reached_site_ids": list(stats["reached_site_ids"]),
+                "prod_frames_hit": int(stats["prod_frames_hit"]),
+                "assertions_executed": int(stats["assertions_executed"]),
+                "traced_error_branches": int(stats["traced_error_branches"]),
+                "traced_negative_return_branches": int(
+                    stats["traced_negative_return_branches"]
+                ),
+                "has_static_sut_ref": canonical_id in delta_ids or str(item.nodeid) in delta_ids,
+            }
+            self.records.append(rec)
+            if stream_path is not None:
+                try:
+                    with open(stream_path, "a", encoding="utf-8") as sf:
+                        sf.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                        sf.flush()
+                except OSError:
+                    pass
 
     return TracePlugin()
 
@@ -945,7 +991,10 @@ def _pytest_config_for(root: Path, rel_target: str) -> tuple[Path, Path | None]:
 
 
 def _run_baseline_task(
-    root: Path, plan: dict[str, Any], targets: list[str]
+    root: Path,
+    plan: dict[str, Any],
+    targets: list[str],
+    stream_path: Path | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     env_vals = _thread_env(0)
     os.environ.update(env_vals)
@@ -967,7 +1016,7 @@ def _run_baseline_task(
     all_records: list[dict[str, Any]] = []
     last_rc = 0
     for cfg_dir, cfg_file in group_order:
-        plugin = _make_trace_plugin(pytest, root, plan)
+        plugin = _make_trace_plugin(pytest, root, plan, stream_path=stream_path)
         args = [*PYTEST_BASE_ARGS]
         if cfg_file is not None:
             args.extend(["-c", str(cfg_file), f"--rootdir={cfg_dir}"])
@@ -1561,137 +1610,109 @@ def _finalize_site_result(
     }
 
 
+def _read_streamed_records(stream_path: Path) -> list[dict[str, Any]]:
+    recs: list[dict[str, Any]] = []
+    try:
+        with open(stream_path, encoding="utf-8", errors="replace") as sf:
+            for line in sf:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) and obj.get("test_id"):
+                        recs.append(obj)
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return recs
+
+
 def _baseline_records_fork(
     ipc: SharedIpc, root: Path, plan: dict[str, Any], targets: list[str], timeout_s: float
 ) -> tuple[list[dict[str, Any]], int, bool]:
     ipc.clear()
+    fd, tmp_name = tempfile.mkstemp(prefix="ta_py_trace_", suffix=".jsonl")
+    os.close(fd)
+    stream_path = Path(tmp_name)
 
     def child() -> None:
-        records, rc = _run_baseline_task(root, plan, targets)
+        records, rc = _run_baseline_task(root, plan, targets, stream_path=stream_path)
         ipc.write_json({"records": records, "rc": rc})
 
-    timed_out = _fork_run(child, timeout_s)
-    if timed_out:
-        return [], 1, True
-    result = ipc.read_json()
-    if isinstance(result, dict):
-        recs = result.get("records")
-        rc = int(result.get("rc") or 0)
-        if isinstance(recs, list):
-            return recs, rc, False
-    return [], 1, False
+    try:
+        timed_out = _fork_run(child, timeout_s)
+        if timed_out:
+            partial = _read_streamed_records(stream_path)
+            return partial, (0 if partial else 1), True
+        result = ipc.read_json()
+        if isinstance(result, dict):
+            recs = result.get("records")
+            rc = int(result.get("rc") or 0)
+            if isinstance(recs, list):
+                return recs, rc, False
+        partial = _read_streamed_records(stream_path)
+        if partial:
+            return partial, 0, False
+        return [], 1, False
+    finally:
+        try:
+            stream_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def run_gate(root: Path, plan: dict[str, Any]) -> dict[str, Any]:
-    root = root.resolve()
-    os.environ.update(THREAD_ENV)
-    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-    diagnostics: list[str] = []
-    # Import pytest before measuring threads / forking so children inherit it.
-    import pytest  # noqa: F401
-
-    threads = read_proc_threads()
-    diagnostics.append(f"Threads={threads}")
-    pool: PrewarmedSpawnPool | None = None
-    ipc: SharedIpc | None = None
-    if threads >= 2:
-        pool = PrewarmedSpawnPool(root, {**os.environ, **_thread_env(0)})
-        diagnostics.append("fallback: PrewarmedSpawnPool")
-    else:
-        ipc = SharedIpc()
-
-    trace_files = [str(x) for x in (plan.get("trace_test_files") or [])]
-
-    build_ms = 0
-    trace_start = time.monotonic()
-    baseline_timeout = max(30.0, float(plan.get("gate_budget_ms") or 60000) / 1000.0)
-    records: list[dict[str, Any]] = []
-    baseline_rc = 0
-    baseline_timed_out = False
+def _run_baseline_batch(
+    root: Path,
+    plan: dict[str, Any],
+    targets: list[str],
+    timeout_s: float,
+    pool: PrewarmedSpawnPool | None,
+    ipc: SharedIpc | None,
+    diagnostics: list[str],
+) -> tuple[list[dict[str, Any]], int, bool]:
+    if not targets:
+        return [], 0, False
     if pool is not None:
         resp = pool.run(
             {
                 "kind": "baseline",
                 "root": str(root),
                 "plan": plan,
-                "targets": trace_files,
+                "targets": targets,
             },
-            baseline_timeout,
+            timeout_s,
         )
         if isinstance(resp, dict) and resp.get("ok"):
-            records = list(resp.get("records") or [])
-            baseline_rc = int(resp.get("rc") or 0)
-        else:
-            baseline_rc = 1
-            diagnostics.append("baseline trace failed in spawn fallback")
-    elif ipc is not None:
-        records, baseline_rc, baseline_timed_out = _baseline_records_fork(
-            ipc, root, plan, trace_files, baseline_timeout
-        )
-    if baseline_timed_out:
-        diagnostics.append(f"baseline trace timed out after {baseline_timeout:.1f}s")
-    collection_failed = bool(
-        baseline_timed_out or (trace_files and not records and baseline_rc != 0)
-    )
-    if collection_failed:
-        diagnostics.append(
-            f"baseline trace produced 0 records (rc={baseline_rc}, targets={len(trace_files)})"
-        )
-    trace_ms = int((time.monotonic() - trace_start) * 1000)
+            return list(resp.get("records") or []), int(resp.get("rc") or 0), False
+        diagnostics.append("baseline trace failed in spawn fallback")
+        return [], 1, True
+    if ipc is not None:
+        return _baseline_records_fork(ipc, root, plan, targets, timeout_s)
+    return [], 1, False
 
-    plan_sites = list(plan.get("sites") or [])
-    sites_sorted = sorted(
-        plan_sites,
-        key=lambda s: float(s.get("survival_score") or 0.0),
-        reverse=True,
-    )
-    delta_ids = [str(x) for x in (plan.get("delta_test_ids") or [])]
-    cone = plan.get("cone", "Complete")
 
-    probe_start = time.monotonic()
-    budget_raw = plan.get("gate_budget_ms", 60000)
-    budget_ms = int(budget_raw) if budget_raw is not None else 60000
-    probe_deadline = probe_start + max(0.0, budget_ms / 1000.0)
-    results_by_site: dict[int, dict[str, Any]] = {}
+def _probe_sites_batch(
+    root: Path,
+    plan: dict[str, Any],
+    runnable: list[tuple[dict[str, Any], str, list[str], dict[str, float]]],
+    cone: Any,
+    pool: PrewarmedSpawnPool | None,
+    budget_ms: int,
+    probe_deadline: float,
+    diagnostics: list[str],
+) -> tuple[dict[int, dict[str, Any]], int]:
+    results: dict[int, dict[str, Any]] = {}
     probe_ms_total = 0
-    base_record_by_id = {str(r.get("test_id")): r for r in records}
-
-    # Partition sites into uncovered (immediate) vs runnable (probed in parallel fork pool).
-    runnable: list[tuple[dict[str, Any], str, list[str], dict[str, float]]] = []
-    for site in sites_sorted:
-        sid = int(site.get("site_id") or 0)
-        role = _role_str(site.get("role"))
-        reach = _order_reach_tests(site, records, root, delta_ids)
-        if not reach:
-            if baseline_timed_out:
-                verdict = _inconclusive("GateBudgetExceeded")
-            elif collection_failed:
-                verdict = _inconclusive("BaselineTestFailed")
-            else:
-                verdict = _verdict_uncovered(cone)
-            results_by_site[sid] = {
-                "site": site,
-                "verdict": verdict,
-                "reached_tests": [],
-                "probes": [],
-                "elapsed_ms": 0,
-            }
-            continue
-        timeouts_by_id = {
-            tid: max(
-                0.250,
-                3.0 * int((base_record_by_id.get(tid) or {}).get("baseline_ms") or 0) / 1000.0,
-            )
-            for tid in reach
-        }
-        runnable.append((site, role, reach, timeouts_by_id))
-
+    if not runnable:
+        return results, probe_ms_total
     if pool is not None:
         for site, role, reach, timeouts_by_id in runnable:
             sid = int(site.get("site_id") or 0)
             now = time.monotonic()
             if budget_ms <= 0 or now >= probe_deadline:
-                results_by_site[sid] = {
+                results[sid] = {
                     "site": site,
                     "verdict": _inconclusive("GateBudgetExceeded"),
                     "reached_tests": reach,
@@ -1717,7 +1738,7 @@ def run_gate(root: Path, plan: dict[str, Any]) -> dict[str, Any]:
             p_elapsed = int((time.monotonic() - p0) * 1000)
             probe_ms_total += p_elapsed
             site_res = resp.get("result") if isinstance(resp, dict) and resp.get("ok") else None
-            results_by_site[sid] = _finalize_site_result(
+            results[sid] = _finalize_site_result(
                 site,
                 role,
                 reach,
@@ -1727,88 +1748,362 @@ def run_gate(root: Path, plan: dict[str, Any]) -> dict[str, Any]:
                 time.monotonic() >= probe_deadline,
                 diagnostics,
             )
-    else:
-        max_workers = max(1, min(4, os.cpu_count() or 1, len(runnable) or 1))
-        queue = list(runnable)
-        # active: pid -> (site, role, reach, child_ipc, start_t, child_deadline)
-        active: dict[int, tuple[dict[str, Any], str, list[str], SharedIpc, float, float]] = {}
-        while queue or active:
+        return results, probe_ms_total
+
+    max_workers = max(1, min(4, os.cpu_count() or 1, len(runnable) or 1))
+    queue = list(runnable)
+    active: dict[int, tuple[dict[str, Any], str, list[str], SharedIpc, float, float]] = {}
+    while queue or active:
+        now = time.monotonic()
+        while queue and len(active) < max_workers and budget_ms > 0 and now < probe_deadline:
+            site, role, reach, timeouts_by_id = queue.pop(0)
+            remaining_s = max(0.5, probe_deadline - now)
+            pid, child_ipc = _spawn_site_probe_fork(
+                root, plan, site, reach, timeouts_by_id, remaining_s
+            )
+            child_deadline = min(probe_deadline + 2.0, now + max(12.0, remaining_s + 2.0))
+            active[pid] = (site, role, reach, child_ipc, now, child_deadline)
             now = time.monotonic()
-            while queue and len(active) < max_workers and budget_ms > 0 and now < probe_deadline:
-                site, role, reach, timeouts_by_id = queue.pop(0)
-                remaining_s = max(0.5, probe_deadline - now)
-                pid, child_ipc = _spawn_site_probe_fork(
-                    root, plan, site, reach, timeouts_by_id, remaining_s
+        if not active:
+            for site, _role, reach, _to in queue:
+                sid = int(site.get("site_id") or 0)
+                results[sid] = {
+                    "site": site,
+                    "verdict": _inconclusive("GateBudgetExceeded"),
+                    "reached_tests": reach,
+                    "probes": [],
+                    "elapsed_ms": 0,
+                }
+            queue.clear()
+            break
+        finished_pids: list[int] = []
+        now = time.monotonic()
+        for pid, (site, role, reach, child_ipc, t0, cdeadline) in list(active.items()):
+            wpid, _status = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                p_elapsed = int((time.monotonic() - t0) * 1000)
+                probe_ms_total += p_elapsed
+                raw_obj = child_ipc.read_json()
+                site_res = raw_obj if isinstance(raw_obj, dict) else None
+                try:
+                    child_ipc.mm.close()
+                except Exception:
+                    pass
+                sid = int(site.get("site_id") or 0)
+                results[sid] = _finalize_site_result(
+                    site,
+                    role,
+                    reach,
+                    cone,
+                    site_res,
+                    p_elapsed,
+                    time.monotonic() >= probe_deadline,
+                    diagnostics,
                 )
-                child_deadline = min(probe_deadline + 2.0, now + max(12.0, remaining_s + 2.0))
-                active[pid] = (site, role, reach, child_ipc, now, child_deadline)
-                now = time.monotonic()
-            if not active:
-                for site, _role, reach, _to in queue:
-                    sid = int(site.get("site_id") or 0)
-                    results_by_site[sid] = {
-                        "site": site,
-                        "verdict": _inconclusive("GateBudgetExceeded"),
-                        "reached_tests": reach,
-                        "probes": [],
-                        "elapsed_ms": 0,
-                    }
-                queue.clear()
+                finished_pids.append(pid)
+            elif now >= cdeadline:
+                _kill_child_group(pid)
+                p_elapsed = int((time.monotonic() - t0) * 1000)
+                probe_ms_total += p_elapsed
+                try:
+                    child_ipc.mm.close()
+                except Exception:
+                    pass
+                sid = int(site.get("site_id") or 0)
+                results[sid] = _finalize_site_result(
+                    site,
+                    role,
+                    reach,
+                    cone,
+                    None,
+                    p_elapsed,
+                    True,
+                    diagnostics,
+                )
+                finished_pids.append(pid)
+        for pid in finished_pids:
+            active.pop(pid, None)
+        if active and not finished_pids:
+            time.sleep(0.005)
+    return results, probe_ms_total
+
+
+def _is_killed_verdict(verdict: Any) -> bool:
+    return isinstance(verdict, dict) and "Killed" in verdict
+
+
+def run_gate(root: Path, plan: dict[str, Any]) -> dict[str, Any]:
+    root = root.resolve()
+    os.environ.update(THREAD_ENV)
+    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    diagnostics: list[str] = []
+    # Import pytest before measuring threads / forking so children inherit it.
+    import pytest  # noqa: F401
+
+    threads = read_proc_threads()
+    diagnostics.append(f"Threads={threads}")
+    pool: PrewarmedSpawnPool | None = None
+    ipc: SharedIpc | None = None
+    if threads >= 2:
+        pool = PrewarmedSpawnPool(root, {**os.environ, **_thread_env(0)})
+        diagnostics.append("fallback: PrewarmedSpawnPool")
+    else:
+        ipc = SharedIpc()
+
+    trace_files = [str(x) for x in (plan.get("trace_test_files") or [])]
+    stage_a_files = [str(x) for x in (plan.get("stage_a_test_files") or [])]
+    stage_b_files = [str(x) for x in (plan.get("stage_b_test_files") or [])]
+    if not stage_a_files and not stage_b_files:
+        stage_a_files = list(trace_files)
+    else:
+        seen_a = set(stage_a_files)
+        stage_b_files = [f for f in stage_b_files if f not in seen_a]
+
+    plan_sites = list(plan.get("sites") or [])
+    sites_sorted = sorted(
+        plan_sites,
+        key=lambda s: float(s.get("survival_score") or 0.0),
+        reverse=True,
+    )
+    delta_ids = [str(x) for x in (plan.get("delta_test_ids") or [])]
+    cone = plan.get("cone", "Complete")
+    budget_raw = plan.get("gate_budget_ms", 60000)
+    budget_ms = int(budget_raw) if budget_raw is not None else 60000
+    overall_start = time.monotonic()
+    overall_deadline = overall_start + max(0.0, budget_ms / 1000.0)
+
+    build_ms = 0
+    trace_ms = 0
+    probe_ms_total = 0
+
+    records: list[dict[str, Any]] = []
+    seen_record_ids: set[str] = set()
+
+    def _merge_records(new_recs: list[dict[str, Any]]) -> None:
+        for r in new_recs:
+            tid = str(r.get("test_id") or "")
+            if tid and tid not in seen_record_ids:
+                seen_record_ids.add(tid)
+                records.append(r)
+
+    # -----------------------------------------------------------------------
+    # Stage A: Direct Fast Ring (PR-touched non-heavy + stem/direct unit tests)
+    # Cap Stage A tracing at 45% (when Stage B exists) or 60% of gate_budget_ms,
+    # reserving at least 40% strictly for mutant probing.
+    # -----------------------------------------------------------------------
+    budget_s = max(0.0, budget_ms / 1000.0)
+    trace_ceiling_deadline = overall_start + budget_s * 0.60
+    trace_a_start = time.monotonic()
+    stage_a_budget_s = budget_s * (0.45 if stage_b_files else 0.60)
+    stage_a_deadline = overall_start + stage_a_budget_s
+    stage_a_timed_out = False
+    stage_a_rc = 0
+    batch_size_a = 4
+    for idx in range(0, len(stage_a_files), batch_size_a):
+        batch = stage_a_files[idx : idx + batch_size_a]
+        rem = stage_a_deadline - time.monotonic()
+        if idx > 0 and rem < 1.5:
+            stage_a_timed_out = True
+            diagnostics.append(
+                f"stage_a_budget_exceeded: skipped {len(stage_a_files) - idx}/{len(stage_a_files)} targets"
+            )
+            break
+        rem_batches = max(1, (len(stage_a_files) - idx + batch_size_a - 1) // batch_size_a)
+        if rem <= 0:
+            batch_timeout = 2.0
+        elif rem_batches == 1:
+            batch_timeout = max(2.0, rem)
+        else:
+            batch_timeout = max(10.0, min(rem, (rem / rem_batches) * 1.5))
+        recs, rc, timed_out = _run_baseline_batch(
+            root, plan, batch, batch_timeout, pool, ipc, diagnostics
+        )
+        _merge_records(recs)
+        if timed_out:
+            stage_a_timed_out = True
+            diagnostics.append(
+                f"stage_a trace timed out on batch {idx // batch_size_a + 1} (kept {len(recs)} partial records)"
+            )
+            if stage_a_deadline - time.monotonic() < 3.0:
                 break
-            finished_pids: list[int] = []
-            now = time.monotonic()
-            for pid, (site, role, reach, child_ipc, t0, cdeadline) in list(active.items()):
-                wpid, _status = os.waitpid(pid, os.WNOHANG)
-                if wpid == pid:
-                    p_elapsed = int((time.monotonic() - t0) * 1000)
-                    probe_ms_total += p_elapsed
-                    raw_obj = child_ipc.read_json()
-                    site_res = raw_obj if isinstance(raw_obj, dict) else None
-                    try:
-                        child_ipc.mm.close()
-                    except Exception:
-                        pass
-                    sid = int(site.get("site_id") or 0)
-                    results_by_site[sid] = _finalize_site_result(
-                        site,
-                        role,
-                        reach,
-                        cone,
-                        site_res,
-                        p_elapsed,
-                        time.monotonic() >= probe_deadline,
-                        diagnostics,
+        if rc != 0:
+            stage_a_rc = rc
+    trace_ms += int((time.monotonic() - trace_a_start) * 1000)
+
+    stage_a_collection_failed = bool(
+        stage_a_timed_out or (stage_a_files and not records and stage_a_rc != 0)
+    )
+    if stage_a_collection_failed and not records:
+        diagnostics.append(
+            f"baseline trace produced 0 records (rc={stage_a_rc}, targets={len(stage_a_files)})"
+        )
+
+    results_by_site: dict[int, dict[str, Any]] = {}
+    base_record_by_id = {str(r.get("test_id")): r for r in records}
+
+    # Probe all sites reached in Stage A right away so Stage A kills finalize immediately.
+    stage_a_runnable: list[tuple[dict[str, Any], str, list[str], dict[str, float]]] = []
+    probed_tests_by_site: dict[int, set[str]] = {}
+    for site in sites_sorted:
+        sid = int(site.get("site_id") or 0)
+        role = _role_str(site.get("role"))
+        reach = _order_reach_tests(site, records, root, delta_ids)
+        if not reach:
+            continue
+        timeouts_by_id = {
+            tid: max(
+                0.250,
+                3.0 * int((base_record_by_id.get(tid) or {}).get("baseline_ms") or 0) / 1000.0,
+            )
+            for tid in reach
+        }
+        stage_a_runnable.append((site, role, reach, timeouts_by_id))
+        probed_tests_by_site[sid] = set(reach)
+
+    stage_a_results, p_ms = _probe_sites_batch(
+        root, plan, stage_a_runnable, cone, pool, budget_ms, overall_deadline, diagnostics
+    )
+    probe_ms_total += p_ms
+    results_by_site.update(stage_a_results)
+
+    # -----------------------------------------------------------------------
+    # Stage B: Outer Reverse Cone (only if sites remain unkilled & trace ceiling allows)
+    # -----------------------------------------------------------------------
+    open_sites = [
+        s
+        for s in sites_sorted
+        if not _is_killed_verdict((results_by_site.get(int(s.get("site_id") or 0)) or {}).get("verdict"))
+    ]
+    stage_b_incomplete = False
+    stage_b_executed_files = 0
+    if stage_b_files and open_sites:
+        trace_b_start = time.monotonic()
+        batch_size_b = 4
+        for idx in range(0, len(stage_b_files), batch_size_b):
+            rem = trace_ceiling_deadline - time.monotonic()
+            if budget_ms <= 0 or rem < 1.5:
+                stage_b_incomplete = True
+                diagnostics.append(
+                    f"stage_b_budget_exceeded: skipped {len(stage_b_files) - idx}/{len(stage_b_files)} outer targets"
+                )
+                break
+            batch = stage_b_files[idx : idx + batch_size_b]
+            rem_batches = max(1, (len(stage_b_files) - idx + batch_size_b - 1) // batch_size_b)
+            batch_timeout = rem if rem_batches == 1 else max(10.0, min(rem, (rem / rem_batches) * 1.5))
+            recs, _rc, timed_out = _run_baseline_batch(
+                root, plan, batch, batch_timeout, pool, ipc, diagnostics
+            )
+            _merge_records(recs)
+            if timed_out:
+                stage_b_incomplete = True
+                diagnostics.append(
+                    f"stage_b trace timed out after {stage_b_executed_files}/{len(stage_b_files)} outer targets (kept {len(recs)} partial records)"
+                )
+                if trace_ceiling_deadline - time.monotonic() < 3.0:
+                    break
+            else:
+                stage_b_executed_files += len(batch)
+        trace_ms += int((time.monotonic() - trace_b_start) * 1000)
+
+        if records:
+            base_record_by_id = {str(r.get("test_id")): r for r in records}
+            stage_b_runnable: list[tuple[dict[str, Any], str, list[str], dict[str, float]]] = []
+            for site in open_sites:
+                sid = int(site.get("site_id") or 0)
+                role = _role_str(site.get("role"))
+                all_reach = _order_reach_tests(site, records, root, delta_ids)
+                prev_tested = probed_tests_by_site.get(sid, set())
+                new_reach = [tid for tid in all_reach if tid not in prev_tested]
+                if not new_reach:
+                    continue
+                timeouts_by_id = {
+                    tid: max(
+                        0.250,
+                        3.0
+                        * int((base_record_by_id.get(tid) or {}).get("baseline_ms") or 0)
+                        / 1000.0,
                     )
-                    finished_pids.append(pid)
-                elif now >= cdeadline:
-                    _kill_child_group(pid)
-                    p_elapsed = int((time.monotonic() - t0) * 1000)
-                    probe_ms_total += p_elapsed
-                    try:
-                        child_ipc.mm.close()
-                    except Exception:
-                        pass
-                    sid = int(site.get("site_id") or 0)
-                    results_by_site[sid] = _finalize_site_result(
-                        site,
-                        role,
-                        reach,
-                        cone,
-                        None,
-                        p_elapsed,
-                        True,
-                        diagnostics,
-                    )
-                    finished_pids.append(pid)
-            for pid in finished_pids:
-                active.pop(pid, None)
-            if active and not finished_pids:
-                time.sleep(0.005)
+                    for tid in new_reach
+                }
+                stage_b_runnable.append((site, role, new_reach, timeouts_by_id))
+
+            if stage_b_runnable:
+                stage_b_results, p_ms_b = _probe_sites_batch(
+                    root,
+                    plan,
+                    stage_b_runnable,
+                    cone,
+                    pool,
+                    budget_ms,
+                    overall_deadline,
+                    diagnostics,
+                )
+                probe_ms_total += p_ms_b
+                for sid, new_res in stage_b_results.items():
+                    prev = results_by_site.get(sid)
+                    if prev is None:
+                        results_by_site[sid] = new_res
+                    else:
+                        merged_reach = list(prev.get("reached_tests") or [])
+                        for t in new_res.get("reached_tests") or []:
+                            if t not in merged_reach:
+                                merged_reach.append(t)
+                        merged_probes = list(prev.get("probes") or []) + list(
+                            new_res.get("probes") or []
+                        )
+                        role = _role_str(new_res["site"].get("role"))
+                        if _is_killed_verdict(new_res.get("verdict")) or (
+                            isinstance(new_res.get("verdict"), dict)
+                            and "VerificationInconclusive" in new_res["verdict"]
+                            and not merged_probes
+                        ):
+                            verdict = new_res["verdict"]
+                        else:
+                            verdict = _rollup(role, len(merged_reach), merged_probes, cone)
+                        results_by_site[sid] = {
+                            "site": new_res["site"],
+                            "verdict": verdict,
+                            "reached_tests": merged_reach,
+                            "probes": merged_probes,
+                            "elapsed_ms": int(prev.get("elapsed_ms") or 0)
+                            + int(new_res.get("elapsed_ms") or 0),
+                        }
+
+    if stage_b_files:
+        diagnostics.append(
+            f"staged_cone: stage_a={len(stage_a_files)} stage_b={stage_b_executed_files}/{len(stage_b_files)}"
+        )
+
+    # Finalize any site still without a result (0 reaching tests).
+    # Priority 1 soundness: if baseline tracing was truncated by GateBudgetExceeded in Stage A
+    # OR Stage B, never emit UncoveredInScopedSuite; downgrade to advisory GateBudgetExceeded.
+    trace_budget_truncated = stage_a_timed_out or stage_b_incomplete
+    for site in sites_sorted:
+        sid = int(site.get("site_id") or 0)
+        if sid in results_by_site:
+            continue
+        if trace_budget_truncated:
+            verdict = _inconclusive("GateBudgetExceeded")
+        elif stage_a_collection_failed:
+            verdict = _inconclusive("BaselineTestFailed")
+        else:
+            verdict = _verdict_uncovered(cone)
+        results_by_site[sid] = {
+            "site": site,
+            "verdict": verdict,
+            "reached_tests": [],
+            "probes": [],
+            "elapsed_ms": 0,
+        }
 
     if pool is not None:
         pool.close()
 
-    site_results = [results_by_site[int(s["site_id"])] for s in plan_sites if int(s["site_id"]) in results_by_site]
+    site_results = [
+        results_by_site[int(s["site_id"])]
+        for s in plan_sites
+        if int(s["site_id"]) in results_by_site
+    ]
     return {
         "language": str(plan.get("language") or "python"),
         "site_results": site_results,

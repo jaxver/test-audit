@@ -22,7 +22,7 @@ use crate::diff_hunks::{
 };
 use crate::discover::discover_all_files;
 use crate::dump::{self, DumpRecord, SutEntry};
-use crate::gate_report::{DeltaTestGateResult, GateReport};
+use crate::gate_report::{DeltaTestGateResult, FailOnPolicy, GateReport};
 use crate::no_assert_cs::find_cs_no_assert;
 use crate::no_assert_rs_ts::find_rs_ts_no_assert;
 use crate::rules::{is_blocking_rule, Scanner, ToolError};
@@ -44,6 +44,7 @@ pub struct GateConfig {
     pub max_diff_mutants: usize,
     pub gate_budget_ms: u64,
     pub strict_cone: bool,
+    pub fail_on: FailOnPolicy,
     pub max_test_targets: usize,
     pub exclude_e2e: bool,
     pub language_filter: Option<String>,
@@ -61,6 +62,7 @@ impl Default for GateConfig {
             max_diff_mutants: 25,
             gate_budget_ms: 60_000,
             strict_cone: false,
+            fail_on: FailOnPolicy::all(),
             max_test_targets: 64,
             exclude_e2e: false,
             language_filter: None,
@@ -527,6 +529,7 @@ pub fn run_gate(root: &Path, cfg: &GateConfig) -> Result<GateReport, ToolError> 
         arid_suppressed: selection.arid_suppressed,
         wall_ms: started.elapsed().as_millis() as u64,
         strict_cone: cfg.strict_cone,
+        fail_on: cfg.fail_on,
         diagnostics,
     })
 }

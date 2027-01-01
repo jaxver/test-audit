@@ -90,6 +90,118 @@ fn arid_filter_and_guard_classifier() {
         classify_arid("csharp", "if (_cache.TryGetValue(key, out var v)) return v;", "", "", "f", ""),
         Some(AridReason::ReadThroughCache)
     );
+    assert_eq!(
+        classify_arid(
+            "python",
+            "rule_path = Path(__file__).resolve().parents[2] / '.cfg' / 'rule.json'",
+            "Path(__file__).resolve().parents[2] / '.cfg' / 'rule.json'",
+            "Path(__file__).resolve().parents[2] * '.cfg' / 'rule.json'",
+            "f",
+            ""
+        ),
+        Some(AridReason::PathCompositionOperator)
+    );
+    // Numeric division in Python is NOT suppressed as PathCompositionOperator.
+    assert_eq!(
+        classify_arid("python", "ratio = total / count", "total / count", "total * count", "f", ""),
+        None
+    );
+    // Floating-point epsilon strictness flip IS suppressed; arithmetic shift is NOT.
+    assert_eq!(
+        classify_arid(
+            "csharp",
+            "return Math.Abs(x - y) <= Epsilon;",
+            "Math.Abs(x - y) <= Epsilon",
+            "Math.Abs(x - y) < Epsilon",
+            "f",
+            ""
+        ),
+        Some(AridReason::FloatEpsilonBoundary)
+    );
+    assert_eq!(
+        classify_arid(
+            "csharp",
+            "return x < Max - 1e-6;",
+            "Max - 1e-6",
+            "Max + 1e-6",
+            "f",
+            ""
+        ),
+        None
+    );
+    assert_eq!(
+        classify_arid(
+            "csharp",
+            "services.AddSingleton<IFoo, Foo>();",
+            "",
+            "",
+            "Configure",
+            ""
+        ),
+        Some(AridReason::DeclarativeWiringOrUiLayout)
+    );
+    // Python f-string Path composition and string concatenation `+` -> `-` are suppressed.
+    assert_eq!(
+        classify_arid(
+            "python",
+            "p = worker_directory() / f\"{module_name}.py\"",
+            "worker_directory() / f\"{module_name}.py\"",
+            "worker_directory() * f\"{module_name}.py\"",
+            "load",
+            ""
+        ),
+        Some(AridReason::PathCompositionOperator)
+    );
+    assert_eq!(
+        classify_arid(
+            "python",
+            "text = json.dumps(payload, indent=2) + \"\\n\"",
+            "json.dumps(payload, indent=2) + \"\\n\"",
+            "json.dumps(payload, indent=2) - \"\\n\"",
+            "write_baseline",
+            ""
+        ),
+        Some(AridReason::StringConcatOperator)
+    );
+    // Numeric `+` -> `-` is NOT suppressed as StringConcatOperator.
+    assert_eq!(
+        classify_arid("python", "total = a + b", "a + b", "a - b", "f", ""),
+        None
+    );
+    // Avalonia declarative property wiring and C# setter no-op guards without PropertyChanged tests.
+    assert_eq!(
+        classify_arid(
+            "csharp",
+            "public static readonly StyledProperty<double> ScaleProperty = AvaloniaProperty.Register<View, double>(nameof(Scale));",
+            "",
+            "",
+            "",
+            ""
+        ),
+        Some(AridReason::DeclarativeWiringOrUiLayout)
+    );
+    assert_eq!(
+        classify_arid(
+            "csharp",
+            "if (EqualityComparer<int>.Default.Equals(_x, value)) return;",
+            "EqualityComparer<int>.Default.Equals(_x, value)",
+            "!EqualityComparer<int>.Default.Equals(_x, value)",
+            "set",
+            "Assert.Equal(5, vm.X);"
+        ),
+        Some(AridReason::DeclarativeWiringOrUiLayout)
+    );
+    assert_eq!(
+        classify_arid(
+            "csharp",
+            "if (EqualityComparer<int>.Default.Equals(_x, value)) return;",
+            "EqualityComparer<int>.Default.Equals(_x, value)",
+            "!EqualityComparer<int>.Default.Equals(_x, value)",
+            "set",
+            "vm.PropertyChanged += (_, _) => raised++;"
+        ),
+        None
+    );
     assert_eq!(classify_arid("rust", "let y = x * 2;", "", "", "f", ""), None);
 
     assert_eq!(
