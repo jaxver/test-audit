@@ -1088,10 +1088,20 @@ fn check_mode(
             .cloned()
             .collect()
     });
+    let diff_touched_keys: Option<HashSet<(String, String)>> = diff_state.map(diff_touched_test_keys);
     let mut model_results: Vec<ModelFinding> = Vec::new();
     let mut model_records: Vec<dump::DumpRecord> = Vec::new();
     if tier2_active {
-        let (recs, mfs) = model_findings_for(root, &candidates, model_endpoint, native_model, tier_rt, diff_eligible.as_deref(), explain)?;
+        let (recs, mfs) = model_findings_for(
+            root,
+            &candidates,
+            model_endpoint,
+            native_model,
+            tier_rt,
+            diff_eligible.as_deref(),
+            diff_touched_keys.as_ref(),
+            explain,
+        )?;
         model_records = recs;
         model_results = mfs;
         if let Some(ds) = diff_state {
@@ -1966,6 +1976,31 @@ struct TierRuntime<'a> {
     cascade_cfg: CascadeConfig,
 }
 
+fn cascade_route_indices(
+    eligible: &[dump::DumpRecord],
+    fast: &[ModelFinding],
+    tau_route: f64,
+    neural_allow_keys: Option<&HashSet<(String, String)>>,
+) -> Vec<usize> {
+    fast.iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let allowed = neural_allow_keys
+                .is_none_or(|allow| allow.contains(&(eligible[i].file_path.clone(), eligible[i].test_id.clone())));
+            (f.defect_probability >= tau_route && allowed).then_some(i)
+        })
+        .collect()
+}
+
+fn diff_touched_test_keys(ds: &DiffState) -> HashSet<(String, String)> {
+    ds.records
+        .iter()
+        .filter(|r| r.diff_reason.as_deref() == Some("test_modified"))
+        .map(|r| (r.file_path.clone(), r.test_id.clone()))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn model_findings_for(
     root: &Path,
     candidates: &[String],
@@ -1973,6 +2008,7 @@ fn model_findings_for(
     native: Option<&test_audit::native_xgb::NativeModel>,
     tier_rt: Option<&TierRuntime<'_>>,
     override_recs: Option<&[dump::DumpRecord]>,
+    neural_allow_keys: Option<&HashSet<(String, String)>>,
     explain: bool,
 ) -> Result<(Vec<dump::DumpRecord>, Vec<ModelFinding>), ToolError> {
     let eligible = match override_recs {
@@ -1994,11 +2030,7 @@ fn model_findings_for(
                 .ok_or_else(|| ToolError("neural model directory not resolved for --model-tier cascade".into()))?;
             let tau_route = tier_rt.map(|rt| rt.cascade_cfg.tau_route_audit).unwrap_or(neural::DEFAULT_TAU_ROUTE_AUDIT);
             let mut fast = model.evaluate_with_options(&eligible, explain, 2);
-            let routed_idx: Vec<usize> = fast
-                .iter()
-                .enumerate()
-                .filter_map(|(i, f)| (f.defect_probability >= tau_route).then_some(i))
-                .collect();
+            let routed_idx = cascade_route_indices(&eligible, &fast, tau_route, neural_allow_keys);
             if !routed_idx.is_empty() {
                 let routed_recs: Vec<dump::DumpRecord> = routed_idx.iter().map(|&i| eligible[i].clone()).collect();
                 let neural_out = neural::evaluate_neural(root, model_dir, &routed_recs)?;
@@ -2058,9 +2090,19 @@ fn run_report_with_model(
             .map(|r| (r.file_path.clone(), r.test_id.clone()))
             .collect()
     });
+    let diff_touched_keys: Option<HashSet<(String, String)>> = diff_state.map(diff_touched_test_keys);
     let deep_active = tier_rt.is_some_and(|rt| rt.tier == ModelTier::Deep);
     let (records, results) = if url.is_some() || native.is_some() || deep_active {
-        model_findings_for(root, &candidates, url, native, tier_rt, diff_override.as_deref(), explain)?
+        model_findings_for(
+            root,
+            &candidates,
+            url,
+            native,
+            tier_rt,
+            diff_override.as_deref(),
+            diff_touched_keys.as_ref(),
+            explain,
+        )?
     } else if let Some(ov) = diff_override {
         (ov, Vec::new())
     } else {
@@ -2257,4 +2299,68 @@ fn run_report_with_model(
 
 fn main() -> ExitCode {
     ExitCode::from(run() as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_rec(path: &str, test_id: &str) -> dump::DumpRecord {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "repo_id": "demo",
+            "test_id": test_id,
+            "test_selector": format!("{path}::{test_id}"),
+            "language": "python",
+            "file_path": path,
+            "span": [1, 5],
+            "test_code_normalized": "def test_x(): assert True",
+            "inlined_helpers": [],
+            "resolved_sut": [],
+            "resolved_sut_callees": [],
+            "module_ids": [],
+            "module_id": "",
+            "module_resolved": false,
+            "sut_file_path": null,
+            "sut_line_span": null,
+            "static_signals": {"assertions": 1, "mock_setups": 0, "mock_verifies": 0, "cannot_fail": false, "rules": []},
+            "taint_signals": dump::TaintSignals::default(),
+            "assertion_sites": []
+        }))
+        .unwrap()
+    }
+
+    fn mk_finding(path: &str, test_id: &str, p: f64) -> ModelFinding {
+        ModelFinding {
+            file_path: path.to_string(),
+            test_id: test_id.to_string(),
+            defect_probability: p,
+            category: "model-audit".to_string(),
+            tier: "audit".to_string(),
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cascade_route_indices_respects_diff_touched_allowlist() {
+        let eligible = vec![
+            mk_rec("tests/a.py", "test_touched_high"),
+            mk_rec("tests/a.py", "test_touched_low"),
+            mk_rec("tests/b.py", "test_revdep_high"),
+            mk_rec("tests/a.py", "test_sibling_high"),
+        ];
+        let fast = vec![
+            mk_finding("tests/a.py", "test_touched_high", 0.50),
+            mk_finding("tests/a.py", "test_touched_low", 0.10),
+            mk_finding("tests/b.py", "test_revdep_high", 0.80),
+            mk_finding("tests/a.py", "test_sibling_high", 0.70),
+        ];
+        // Without allowlist (non-diff cascade), all records >= tau_route route.
+        assert_eq!(cascade_route_indices(&eligible, &fast, 0.20, None), vec![0, 2, 3]);
+        // With diff_touched_keys allowlist, only touched records >= tau_route route.
+        let mut allow = HashSet::new();
+        allow.insert(("tests/a.py".to_string(), "test_touched_high".to_string()));
+        allow.insert(("tests/a.py".to_string(), "test_touched_low".to_string()));
+        assert_eq!(cascade_route_indices(&eligible, &fast, 0.20, Some(&allow)), vec![0]);
+    }
 }

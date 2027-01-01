@@ -67,6 +67,7 @@ OP_EMB_DIM = 16
 SPAN_HIDDEN = 128
 FUSION_MAX_BIN = 64
 FUSION_Z_JITTER_SIGMA = 0.008
+GUARDED_BLOCK_LANGUAGES = frozenset({"rust", "csharp"})
 
 _RE_CSHARP_USING = re.compile(r"^(?:global\s+)?using\s+(?:static\s+)?[A-Za-z0-9_.\s=]+;\s*$")
 _RE_RUST_USE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;\s*$")
@@ -1084,8 +1085,12 @@ def _fit_oof_fusion_bundle(
         ta_l = es.threshold_value(th_l.get("tau_audit"))
         fallback_guarded = False
         max_p_l = float(np.max(oof_p_cal[mask])) if mask.any() else 0.0
+        # Guard compiled languages to model-audit + --verify instead of hard static model-block.
+        if lang in GUARDED_BLOCK_LANGUAGES:
+            tb_l = 1.01
+            fallback_guarded = True
         # Fallback-block safety guard: tier_for falls back to global tau_block when lang tau_block is None.
-        if tb_l is None and tau_block is not None and max_p_l >= tau_block:
+        elif tb_l is None and tau_block is not None and max_p_l >= tau_block:
             fb_sel = oof_p_cal[mask] >= tau_block
             fb_n = int(fb_sel.sum())
             fb_tp = int(y[mask][fb_sel].sum())
