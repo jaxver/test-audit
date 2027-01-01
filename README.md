@@ -4,7 +4,7 @@
 
 Part of [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack).
 
-A fast, deterministic Rust CLI for structural test-quality auditing across **Python, C#, TypeScript/TSX, and Rust**. It combines AST static rules, intra-function taint and checked-coverage field slicing, a packaged zero-Python Stage-1 GBDT bundle, diff-scoped assertion-weakening checks, and optional dynamic micro-mutation verification (`--verify`) backed by a pure-Rust Stage-3 mutant ranker.
+A fast, deterministic Rust CLI for structural test-quality auditing across **Python, C#, TypeScript/TSX, and Rust**. It combines AST static rules, intra-function taint and checked-coverage field slicing, a packaged zero-Python v3.2 Stage-1 GBDT bundle, diff-scoped assertion-weakening checks, optional dynamic micro-mutation verification (`--verify`) backed by a pure-Rust Stage-3 mutant ranker, and optional `candle` neural scoring (`--model-tier cascade|deep`).
 
 It never reads test names, comments, or formatting, and neither imports nor runs scanned tests unless you explicitly pass `--verify`.
 
@@ -30,9 +30,12 @@ No external server, PyTorch runtime, or scratch directory is required:
 
 | Bundle | Size | Usage |
 | --- | ---: | --- |
-| `models/direct_v221_mono_lang_bundle.json` | `3.0 MiB` | Stage-1 native GBDT (`43` `v22_clean` features + empirical-Bayes per-language Platt offsets). Pass `--model-bundle auto` (or an explicit path; override via `TEST_AUDIT_MODEL_BUNDLE`). |
-| `models/v221_cascade_config.json` | `679 B` | Fixed `climb_cv`-only routing thresholds (`tau_route_block=0.55`, `tau_route_audit=0.20`, `tau_route_balanced=0.15`). |
-| `models/v3_site_ranker_bundle.json` | `202.7 KiB` | Stage-3 pure-Rust mutant ranker (`0.25 * site_gbdt_native + 0.75 * op_freq`, auto-loaded by `--verify`; disable via `TEST_AUDIT_SITE_BUNDLE=off`). |
+| `models/direct_v32_mono_lang_bundle.json` | `3.3 MiB` | Stage-1 v3.2 native GBDT (`51` `v3.2` features + empirical-Bayes per-language Platt offsets). Default for `--model-bundle auto` (or an explicit path; override via `TEST_AUDIT_MODEL_BUNDLE`). |
+| `models/direct_v221_mono_lang_bundle.json` | `3.0 MiB` | Legacy Stage-1 fallback (`43` `v22_clean` features), used only when the v3.2 bundle is absent. |
+| `models/v32_cascade_config.json` | `547 B` | v3.2 `climb_cv`-only cascade routing cutoffs (`tau_route_block=0.40`, `tau_route_audit=0.20`). |
+| `models/v221_cascade_config.json` | `679 B` | Legacy v2.2.1 routing cutoffs (`tau_route_block=0.55`, `tau_route_audit=0.20`, `tau_route_balanced=0.15`). |
+| `models/v32_site_ranker_bundle.json` | `225.9 KiB` | Stage-3 v3.2 pure-Rust mutant ranker (`53`-feature `site_gbdt_native` + hierarchical `(lang, op)` priors, loaded by `--verify`; disable via `TEST_AUDIT_SITE_BUNDLE=off`). |
+| `models/v3_site_ranker_bundle.json` | `202.7 KiB` | Legacy Stage-3 ranker fallback (`0.25 * site_gbdt_native + 0.75 * op_freq`). |
 
 ```sh
 # Zero-Python Stage-1 triage with lazy TreeSHAP reasons
@@ -49,14 +52,32 @@ test-audit --root /path/to/project --diff staged --check --allow-new
 test-audit --root /path/to/project --model-bundle auto --verify --harden-json harden.json --check
 ```
 
+## Model Tiers & Optional Neural Weights (`--model-tier fast|cascade|deep`)
+
+- **`fast` (default):** packaged Stage-1 `direct_v32` native GBDT only. Zero Python, no downloads.
+- **`cascade`:** scores with `fast`, then routes rows at or above `tau_route_audit` (`0.20` in `models/v32_cascade_config.json`; `57.08%` of `climb_cv` OOF rows at `98.68%` audit-TP retention) through the optional v3.2 neural student. Under `--diff`, only `test_modified` tests are routed; siblings stay on `fast` for full-suite context.
+- **`deep`:** scores every eligible row with the neural student.
+
+The neural weights are optional, MIT-licensed, and published separately at [huggingface.co/jaxver/test-audit](https://huggingface.co/jaxver/test-audit) (tag `v3.2.0`). C# and Rust guard `tau_block = 1.01`, routing compiled-language flags to `model-audit` + `--verify`.
+
+```sh
+cargo build --release --features neural  # or neural-cuda / neural-metal
+huggingface-cli download jaxver/test-audit --revision v3.2.0 --local-dir ~/.cache/test-audit/models/v3.2
+test-audit --root /path/to/project --model-tier cascade --check
+test-audit --root /path/to/project --model-tier deep --check
+```
+
+Model directory resolution: `--neural-model-dir DIR` > `TEST_AUDIT_MODEL_CACHE` > `$HOME/.cache/test-audit/models/v3.2` (falling back to `v2.2.1` when the v3.2 directory is absent). Without `--features neural`, `cascade`/`deep` shell out to `ml/v2/score_student_cli.py` (`TEST_AUDIT_PYTHON`, `TEST_AUDIT_NEURAL_SCRIPT`). `--model-tier` cannot be combined with `--model-endpoint` or `--dump-pairs`.
+
 ## Key Modes & CLI Flags
 
 - **Default / `--json` / `--check`:** Static rules + JSON output (`path`, `test`, `line`, `rule`, `hint`, `category`). Exit codes: `0` success, `1` blocking finding / baseline violation, `2` tool error.
 - **`--dump-pairs [--repo-id ID]`:** Byte-identical JSONL extraction across Python, C#, TypeScript/TSX, and Rust (`BTreeMap`/`BTreeSet` deterministic ordering, `O(1)` tree-sitter line positions, intra-SUT backward field slices, Pinto assertion/mock metrics, raw `assertion_sites`).
-- **`--model-bundle <PATH|auto> [--explain]`:** Pure-Rust Stage-1 scoring (`direct_v221_mono_lang_bundle.json`), emitting lazy TreeSHAP top reason tags on non-`ok` findings (`--explain` includes all rows).
+- **`--model-bundle <PATH|auto> [--explain]`:** Pure-Rust Stage-1 scoring (`direct_v32_mono_lang_bundle.json`, `direct_v221_mono_lang_bundle.json` fallback), emitting lazy TreeSHAP top reason tags on non-`ok` findings (`--explain` includes all rows).
+- **`--model-tier fast|cascade|deep [--neural-model-dir DIR]`:** Selects Stage-1-only, routed, or full neural scoring (see Model Tiers above).
 - **`--suite-rollup`:** Aggregates per-SUT checked field coverage and branch pressure across sibling tests; requires non-empty `sut_return_fields` (`field_cov_defined`) before suppressing focused-sibling audits.
 - **`--diff <base_ref|staged> [--diff-committed-only] [--diff-strict-sut]`:** Selects modified tests (including pure deletions), tests targeting modified SUTs, and flags 6 BASE→HEAD assertion-weakening transitions.
-- **`--verify [--verify-top-k N] [--verify-cache PATH] [--strict-unverified]`:** Runs isolated `(S, A, C)` micro-mutation refereeing over shortlisted flags using `models/v3_site_ranker_bundle.json` and `ml/mining/schemata_v3.py` (`redundancy_2kill` sound fault matrix).
+- **`--verify [--verify-top-k N] [--verify-cache PATH] [--strict-unverified] [--verified-only]`:** Runs isolated `(S, A, C)` micro-mutation refereeing over shortlisted flags using `models/v32_site_ranker_bundle.json` (`v3_site_ranker_bundle.json` fallback) and `ml/mining/schemata_v3.py` (`redundancy_2kill` sound fault matrix). `--verified-only` drops unverified `model-audit` findings once verification has run.
 - **`--harden-json PATH`:** Emits RIPR-guided hardening guidance (`add_boundary_input`, `verify_side_effect_or_triage_equivalent`, `strengthen_assertion`).
 - **`--model-endpoint URL [--model-threshold P]`:** Optional external scoring endpoint (mutually exclusive with `--model-bundle` and `--dump-pairs`).
 
@@ -86,6 +107,11 @@ Review and commit `.test-audit-baseline.json` (`--baseline PATH` overrides it). 
 
 ## Benchmarks
 
+- **v3.2 5-fold OOF, `candle` parity, sealed holdouts & Stage-3:** [docs/benchmarks_v32.md](docs/benchmarks_v32.md)
+  - `v3.2 deep` beats `v2.2.1 student_lang` by `+0.0233` PR-AUC on repo-disjoint `holdout_v2` (`0.5321` vs `0.5088`), with `11/12` `tau_block` TP (`Py:5/5, TS:6/7`; the one FP is a TS `expect(sigs).toEqual([])` negative check); `v3.2 fast` alone blocks `9/9` (`100%`, `0` FP).
+  - Pure-Rust `candle` parity vs PyTorch `fp16`: `0` pair-text/tier mismatches, `max_z_fp16 = 0.006435`, `max_p_exact = 2.220e-16`.
+  - Stage-3 `v32_site_ranker_bundle.json`: `0.7309` MRR / `2.007` probes vs XMT `3.351`; C# `0.7987` MRR.
+  - Human-audited production snapshot: `v3.2 cascade` lifts C# `DELETE` recall from `0.0%` to `45.5%` and cuts `--diff --suite-rollup` cascade wall time `4.5×–10.8×` when scoped to diff-touched tests.
 - **v2.2.1 sealed holdouts & `climb_cv` bake-off:** [docs/benchmarks_v221.md](docs/benchmarks_v221.md) (`holdout_v2` PR-AUC `0.2356 → 0.5008`, `0` false-positive blocks across `holdout_v2` and `v1_holdout`).
 - **v3.0 checked coverage, matrix soundness, honest 5-fold Stage-3 PMT & determinism:** [docs/benchmarks_v3.md](docs/benchmarks_v3.md)
   - `sut_return_fields` non-empty `+62.9%` (`100%` slice coverage); `field_cov_defined` halved masked `DELETE` regressions (`6 → 3` Arm 2, `2 → 1` Arm 1) while rescuing `44` `KEEP` FPs.
@@ -98,7 +124,7 @@ Review and commit `.test-audit-baseline.json` (`--baseline PATH` overrides it). 
 
 - Static rules are heuristic; unresolved assertion helpers can produce false positives.
 - Scan a trusted checkout. Nothing is uploaded unless you explicitly pass `--model-endpoint`.
-- Run Rust checks with `cargo test` and Python suites with `python -m unittest discover` across `ml/mining/tests`, `ml/v2/tests`, and `ml/v3/tests`.
+- Run Rust checks with `cargo test` and `cargo test --features neural`, and Python suites with `python -m unittest discover` across `ml/mining/tests`, `ml/v2/tests`, `ml/v3/tests`, and `ml/v32/tests`.
 
 ## Related
 
