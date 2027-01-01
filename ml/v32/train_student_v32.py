@@ -507,12 +507,14 @@ def build_multitask_param_groups(
     return groups
 
 
-def _autocast(device: torch.device, dtype_name: str):
+def _autocast(device: torch.device, dtype_name: str, *, for_train: bool = False):
     if device.type != "cuda":
         return contextlib.nullcontext()
     if dtype_name == "bf16":
         return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
     if dtype_name == "fp16":
+        if for_train and torch.cuda.is_bf16_supported():
+            return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
         return torch.autocast(device_type="cuda", dtype=torch.float16)
     return contextlib.nullcontext()
 
@@ -1011,7 +1013,7 @@ def _train_loop(
             wb = torch.tensor(row_weights[idxs], dtype=torch.float32, device=device)
 
             optimizer.zero_grad()
-            with _autocast(device, args.dtype):
+            with _autocast(device, args.dtype, for_train=True):
                 hidden = model.encode_hidden(**enc)
             z = model.score_head_a(hidden)
 
@@ -1029,7 +1031,7 @@ def _train_loop(
                 twin = valid_twins[pick]
                 pair_items = [enc_by_id[str(twin["parent_id"])], twin_enc_by_id[str(twin["id"])]]
                 pair_enc = _collate_items(pair_items, pad_id, pad_mult, args.max_len, device)
-                with _autocast(device, args.dtype):
+                with _autocast(device, args.dtype, for_train=True):
                     z_pair = model(**pair_enc)
                 loss_c = contrastive_loss.pairwise_margin_loss(z_pair[1:2], z_pair[0:1], margin=1.0)
                 total_loss = total_loss + float(args.margin_weight) * loss_c
@@ -1040,7 +1042,7 @@ def _train_loop(
                 site_row = site_list[site_cursor % len(site_list)]
                 site_cursor += 1
                 s_enc = _collate_items([site_row], pad_id, pad_mult, args.max_len, device)
-                with _autocast(device, args.dtype):
+                with _autocast(device, args.dtype, for_train=True):
                     s_hidden = model.encode_hidden(**s_enc)
                 spans = [
                     (0, s["tok_start"], s["tok_end"], s["op"], site_row["language"])
