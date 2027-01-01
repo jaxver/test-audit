@@ -1,6 +1,6 @@
 # Parity notes: Python reference and Rust port
 
-The Rust binary is a port of `testaudit.py` and uses tree-sitter for Python and C# parsing.
+The Rust binary is a port of `testaudit.py` and uses tree-sitter for Python, C#, TypeScript/TSX, and Rust parsing.
 This file records intentional parser/implementation differences.
 
 ## Python rules parity
@@ -42,7 +42,7 @@ This file records intentional parser/implementation differences.
 
 ## `--dump-pairs` and `--model-endpoint`
 
-The Python reference does not implement these two features; their contract is `SPEC.md`.
+The Python reference does not implement these two features; their contract is `SPEC.md`. `--model-tier` (`fast|cascade|deep`), `--neural-model-dir`, and `--suite-rollup` are likewise Rust-only extensions; the optional v3.2 neural weights are documented in `README.md`.
 
 - `test_id` uses the existing report naming (`func` or `Class::method` for Python,
   `Class::Method` for C#). C# spans start at the method declaration (including attributes);

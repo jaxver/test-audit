@@ -16,7 +16,14 @@ Run the test suite and linter before opening a pull request:
 
 ```sh
 pytest
-ruff check testaudit.py testaudit_evidence.py tests
+ruff check testaudit.py tools tests conformance
+python -m unittest discover -s ml/mining/tests
+python -m unittest discover -s ml/v2/tests
+python -m unittest discover -s ml/v3/tests
+python -m unittest discover -s ml/v32/tests
+cargo test
+cargo test --features neural
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## Pull Requests
