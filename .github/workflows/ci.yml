@@ -32,7 +32,9 @@ jobs:
         run: pytest
 
       - name: Lint
-        run: ruff check testaudit.py tools tests conformance
+        run: |
+          ruff check testaudit.py tools tests conformance ml/zygote_py.py ml/tests
+          python tools/static_guards.py
 
       - name: Conformance
         run: sha256sum -c conformance/SHA256SUMS && python conformance/run.py -- python "$PWD/testaudit.py"

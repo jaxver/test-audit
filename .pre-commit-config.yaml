@@ -1,0 +1,32 @@
+repos:
+  - repo: local
+    hooks:
+      - id: static-guards
+        name: test-audit static failure-pattern guards (TA001-TA005)
+        entry: python3 tools/static_guards.py
+        language: system
+        types: [text]
+      - id: ruff-check
+        name: ruff lint (core, tools, tests, ml zygote)
+        entry: ruff check
+        language: system
+        files: ^(testaudit\.py|(tools|tests|conformance)/.*\.py|ml/zygote_py\.py|ml/tests/.*\.py)$
+        exclude: ^conformance/cases/
+      - id: cargo-clippy
+        name: cargo clippy (-D warnings)
+        entry: cargo clippy --offline --all-targets -- -D warnings
+        language: system
+        files: (\.rs$|Cargo\.(toml|lock)$)
+        pass_filenames: false
+      - id: conformance-sha256
+        name: conformance fixture integrity
+        entry: sha256sum -c conformance/SHA256SUMS
+        language: system
+        files: ^conformance/
+        pass_filenames: false
+      - id: test-audit-staged
+        name: test-audit static gate (--no-exec) on staged tests
+        entry: bash -c 'if [ -x target/release/test-audit ]; then ./target/release/test-audit gate --diff staged --no-exec --fail-on deterministic; else python3 testaudit.py --diff staged --check; fi'
+        language: system
+        files: (^tests/|^ml/tests/|test_.*\.py$|_test\.rs$|Tests\.cs$|\.test\.ts$)
+        pass_filenames: false

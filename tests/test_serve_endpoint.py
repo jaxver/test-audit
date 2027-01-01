@@ -13,9 +13,9 @@ sys.path.insert(0, str(ROOT / "ml"))
 
 try:
     import numpy as np
+    import serve_endpoint as se
     import torch
     import xgboost  # noqa: F401
-    import serve_endpoint as se
     HAVE_DEPS = True
 except Exception:
     HAVE_DEPS = False

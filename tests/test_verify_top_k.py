@@ -367,7 +367,13 @@ def test_site_gbdt_loads_without_sklearn_or_numpy() -> None:
 
     # Compare against numpy-enabled path if available.
     sys.path.insert(0, str(REPO_ROOT / "ml"))
-    from ml.v3.site_gbdt import extract_site_features, _candidate_site, _sut_code_of, _lookup_op_prior, score_compact_bundle
+    from ml.v3.site_gbdt import (
+        _candidate_site,
+        _lookup_op_prior,
+        _sut_code_of,
+        extract_site_features,
+        score_compact_bundle,
+    )
     try:
         import numpy as np
     except ImportError:
