@@ -155,7 +155,7 @@ pub fn resolve_neural_model_dir(explicit: Option<&Path>, version: &str) -> Resul
     }
     Err(ToolError(format!(
         "neural model weights not found for version '{version}'. \
-         Download them with `huggingface-cli download jaxver/test-audit --revision v3.2.0 \
+         Download them with `huggingface-cli download jaxver/test-audit --revision v3.2.1 \
          --local-dir ~/.cache/test-audit/models/{version}`, or pass --neural-model-dir <DIR>, \
          set TEST_AUDIT_MODEL_CACHE, or use --model-tier fast."
     )))

@@ -59,11 +59,11 @@ test-audit --root /path/to/project --model-bundle auto --verify --harden-json ha
 - **`cascade`:** scores with `fast`, then routes rows at or above `tau_route_audit` (`0.20` in `models/v32_cascade_config.json`; `57.08%` of `climb_cv` OOF rows at `98.68%` audit-TP retention) through the optional v3.2 neural student. Under `--diff`, only `test_modified` tests are routed; siblings stay on `fast` for full-suite context.
 - **`deep`:** scores every eligible row with the neural student.
 
-The neural weights are optional, MIT-licensed, and published separately at [huggingface.co/jaxver/test-audit](https://huggingface.co/jaxver/test-audit) (tag `v3.2.0`). Python, C#, Rust, and TypeScript all guard `tau_block = 1.01`, routing ML flags to `model-audit` + `--verify`.
+The neural weights are optional, MIT-licensed, and published separately at [huggingface.co/jaxver/test-audit](https://huggingface.co/jaxver/test-audit) (tag `v3.2.1`). Python, C#, Rust, and TypeScript all guard `tau_block = 1.01`, routing ML flags to `model-audit` + `--verify`.
 
 ```sh
 cargo build --release --features neural  # or neural-cuda / neural-metal
-huggingface-cli download jaxver/test-audit --revision v3.2.0 --local-dir ~/.cache/test-audit/models/v3.2
+huggingface-cli download jaxver/test-audit --revision v3.2.1 --local-dir ~/.cache/test-audit/models/v3.2
 test-audit --root /path/to/project --model-tier cascade --check
 test-audit --root /path/to/project --model-tier deep --check
 ```
