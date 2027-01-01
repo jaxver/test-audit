@@ -579,6 +579,188 @@ fn spec_satisfies(base: &(Option<String>, bool), head: &(Option<String>, bool)) 
     }
 }
 
+fn extract_mock_patch_targets(test_code: &str, helpers: &[String]) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for src in std::iter::once(test_code).chain(helpers.iter().map(|s| s.as_str())) {
+        for raw in src.lines() {
+            let t = norm(raw);
+            if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
+                continue;
+            }
+            let is_mock_line = t.contains("monkeypatch.setattr(")
+                || t.contains("patch.object(")
+                || t.contains("@patch(")
+                || t.contains("with patch(")
+                || t.contains("mock.patch(")
+                || t.contains("unittest.mock.patch(")
+                || t.contains("mocker.patch(")
+                || t.contains("MagicMock(")
+                || t.contains("AsyncMock(")
+                || t.contains("Mock(")
+                || t.contains("jest.mock(")
+                || t.contains("jest.spyOn(")
+                || t.contains("vi.mock(")
+                || t.contains("vi.spyOn(")
+                || t.contains("new Mock<")
+                || t.contains(".Setup(")
+                || t.contains(".SetupSequence(");
+            if is_mock_line {
+                out.insert(t);
+            }
+        }
+    }
+    out
+}
+
+fn mock_target_added_or_retargeted(base: &DumpRecord, head: &DumpRecord) -> bool {
+    let base_mocks = extract_mock_patch_targets(&base.test_code_normalized, &base.inlined_helpers);
+    let head_mocks = extract_mock_patch_targets(&head.test_code_normalized, &head.inlined_helpers);
+    if head.static_signals.mock_setups > base.static_signals.mock_setups {
+        return true;
+    }
+    if base_mocks.is_empty() && head_mocks.is_empty() {
+        // Synthetic or unparsed mock flag transition without explicit mock lines.
+        return true;
+    }
+    head_mocks.iter().any(|m| !base_mocks.contains(m))
+}
+
+fn extract_assert_stmts(language: &str, code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_assert_line = |lang: &str, t: &str| -> bool {
+        match lang {
+            "python" | "py" => {
+                t.starts_with("assert ")
+                    || t.starts_with("assert(")
+                    || t.starts_with("self.assert")
+                    || t.contains("pytest.raises(")
+                    || t.contains("pytest.warns(")
+            }
+            "csharp" | "cs" => {
+                t.starts_with("Assert.")
+                    || t.starts_with("StringAssert.")
+                    || t.starts_with("CollectionAssert.")
+                    || t.contains(".Should()")
+                    || t.contains(".ShouldBe")
+                    || t.contains(".ShouldNotBe")
+                    || t.contains(".ShouldContain")
+                    || t.contains(".ShouldThrow")
+            }
+            "typescript" | "ts" | "tsx" => {
+                t.starts_with("expect(") || t.starts_with("assert.") || t.starts_with("assert(")
+            }
+            "rust" | "rs" => {
+                t.starts_with("assert!(")
+                    || t.starts_with("assert_eq!(")
+                    || t.starts_with("assert_ne!(")
+                    || t.starts_with("debug_assert!(")
+            }
+            _ => false,
+        }
+    };
+    for line in code.lines() {
+        let t = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if is_assert_line(language, &t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn is_existence_or_reflection_assert(language: &str, stmt: &str, full_code: &str) -> bool {
+    let s = stmt.trim();
+    // Compound assertions with && / and check more than pure existence.
+    if s.contains(" && ") || s.contains(" and ") {
+        return false;
+    }
+    let has_reflection_token = s.contains("GetProperty(")
+        || s.contains("GetMethod(")
+        || s.contains("GetField(")
+        || s.contains("GetMember(")
+        || s.contains("GetCustomAttribute")
+        || s.contains("typeof(")
+        || s.contains(".IsStatic")
+        || s.contains(".IsPublic")
+        || s.contains(".IsPrivate")
+        || s.contains("hasattr(")
+        || s.contains("inspect.");
+    if has_reflection_token {
+        return true;
+    }
+    // Check if the assertion only tests a variable assigned from reflection (e.g. `var property = typeof(...).GetProperty(...)`).
+    let is_null_existence = match language {
+        "csharp" | "cs" => {
+            s.starts_with("Assert.NotNull(")
+                || s.starts_with("Assert.IsNotNull(")
+                || s.contains(".Should().NotBeNull(")
+                || s.contains(".ShouldNotBeNull(")
+        }
+        "python" | "py" => {
+            (s.starts_with("assert ") && (s.ends_with(" is not None") || s.ends_with(" != None")))
+                || s.starts_with("self.assertIsNotNone(")
+        }
+        "typescript" | "ts" | "tsx" => {
+            s.contains(".toBeDefined()")
+                || s.contains(".not.toBeNull()")
+                || s.contains(".not.toBeUndefined()")
+        }
+        "rust" | "rs" => s.starts_with("assert!(") && s.contains(".is_some()"),
+        _ => false,
+    };
+    if is_null_existence {
+        return true;
+    }
+    let _ = full_code;
+    false
+}
+
+fn only_redundant_existence_or_reflection_deleted(base: &DumpRecord, head: &DumpRecord) -> bool {
+    if head.static_signals.assertions == 0 {
+        return false;
+    }
+    if head.static_signals.rules.iter().any(|r| r == "py-weak-only") {
+        return false;
+    }
+    let base_stmts = extract_assert_stmts(&base.language, &base.test_code_normalized);
+    let head_stmts = extract_assert_stmts(&head.language, &head.test_code_normalized);
+    if base_stmts.is_empty() || head_stmts.is_empty() {
+        return false;
+    }
+    let mut head_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for s in &head_stmts {
+        *head_counts.entry(s.as_str()).or_insert(0) += 1;
+    }
+    let mut removed: Vec<&str> = Vec::new();
+    for s in &base_stmts {
+        if let Some(c) = head_counts.get_mut(s.as_str()) {
+            if *c > 0 {
+                *c -= 1;
+                continue;
+            }
+        }
+        removed.push(s.as_str());
+    }
+    if removed.is_empty() {
+        return false;
+    }
+    if !removed
+        .iter()
+        .all(|s| is_existence_or_reflection_assert(&base.language, s, &base.test_code_normalized))
+    {
+        return false;
+    }
+    let base_behavioral = base_stmts
+        .iter()
+        .filter(|s| !is_existence_or_reflection_assert(&base.language, s, &base.test_code_normalized))
+        .count();
+    let head_behavioral = head_stmts
+        .iter()
+        .filter(|s| !is_existence_or_reflection_assert(&head.language, s, &head.test_code_normalized))
+        .count();
+    head_behavioral >= 1 && head_behavioral >= base_behavioral
+}
+
 pub fn detect_assertion_weakening(
     base_records: &[DumpRecord],
     head_records: &[DumpRecord],
@@ -634,7 +816,10 @@ pub fn detect_assertion_weakening(
         {
             reasons.push("value_to_mock_verify".to_string());
         }
-        if (!base.taint_signals.mock_targets_resolved_sut && head.taint_signals.mock_targets_resolved_sut)
+        let mock_bypass_newly_targets_sut = !base.taint_signals.mock_targets_resolved_sut
+            && head.taint_signals.mock_targets_resolved_sut
+            && mock_target_added_or_retargeted(base, head);
+        if mock_bypass_newly_targets_sut
             || (base.taint_signals.test_distinct_sut_calls > 0
                 && head.taint_signals.test_distinct_sut_calls == 0)
             || (head_mp - base_mp >= 0.25)
@@ -760,7 +945,8 @@ pub fn detect_assertion_weakening_with_context(
                     .sum();
                 let deficit = d.base_assertions.saturating_sub(d.head_assertions);
                 let cross_file_ok = cross_file_new_asserts >= deficit && cross_file_new_asserts > 0;
-                if new_asserting_helper || file_net_ok || cross_file_ok {
+                let redundant_precheck_ok = only_redundant_existence_or_reflection_deleted(b, h);
+                if new_asserting_helper || file_net_ok || cross_file_ok || redundant_precheck_ok {
                     continue;
                 }
             }
@@ -1170,6 +1356,55 @@ mod tests {
         assert!(detect_assertion_weakening(&[base.clone()], &[head_strong]).is_empty());
         let head_new = rec("new_test", 1, "def test_fn():\n    assert go() == 1\n");
         assert!(detect_assertion_weakening(&[base], &[head_new]).is_empty());
+    }
+
+    #[test]
+    fn prod_to_mock_bypass_suppressed_when_mock_targets_unchanged() {
+        let helper = "def route_counts(monkeypatch):\n    monkeypatch.setattr(store, 'validate', spy)\n";
+        let mut b = rec("t_route", 1, "def test_fn(route_counts):\n    assert dict(route_counts) == {'v': 1}\n");
+        let mut h = b.clone();
+        b.inlined_helpers = vec![helper.to_string()];
+        h.inlined_helpers = vec![helper.to_string()];
+        b.taint_signals.mock_targets_resolved_sut = false;
+        h.taint_signals.mock_targets_resolved_sut = true;
+        assert!(
+            detect_assertion_weakening(&[b.clone()], &[h.clone()]).is_empty(),
+            "unchanged fixture mock should not trigger prod_to_mock_bypass"
+        );
+        // Adding a genuinely new mock target still triggers prod_to_mock_bypass.
+        h.test_code_normalized = "def test_fn(route_counts, monkeypatch):\n    monkeypatch.setattr(store, 'save', lambda *a: None)\n    assert dict(route_counts) == {'v': 1}\n".into();
+        let d = detect_assertion_weakening(&[b], &[h]);
+        assert!(d.len() == 1 && d[0].reasons.contains(&"prod_to_mock_bypass".to_string()), "{:?}", d);
+    }
+
+    #[test]
+    fn redundant_null_and_reflection_cleanup_suppressed_while_value_deletion_still_flags() {
+        let mut b = rec("ResetWorks", 2, "public void ResetWorks() {\n    Assert.NotNull(vm.ResetCommand);\n    Assert.Equal(30, vm.Value);\n}\n");
+        b.language = "csharp".into();
+        let mut h = rec("ResetWorks", 1, "public void ResetWorks() {\n    Assert.Equal(30, vm.Value);\n}\n");
+        h.language = "csharp".into();
+        assert!(
+            detect_assertion_weakening_with_context(&[b.clone()], &[h.clone()], &[h], &[]).is_empty(),
+            "deleting redundant Assert.NotNull with behavioral assert intact should suppress"
+        );
+
+        let mut b_ref = rec("ChoiceWorks", 3, "public void ChoiceWorks() {\n    Assert.NotNull(property);\n    Assert.False(property.GetMethod!.IsStatic);\n    Assert.Contains(\"default\", vm.Options);\n}\n");
+        b_ref.language = "csharp".into();
+        let mut h_ref = rec("ChoiceWorks", 1, "public void ChoiceWorks() {\n    Assert.Contains(\"default\", vm.Options);\n}\n");
+        h_ref.language = "csharp".into();
+        assert!(
+            detect_assertion_weakening_with_context(&[b_ref], &[h_ref.clone()], &[h_ref], &[]).is_empty(),
+            "deleting reflection prechecks while behavioral Assert.Contains remains should suppress"
+        );
+
+        // Deleting a real value assertion must still flag.
+        let mut b_val = rec("ValWorks", 2, "public void ValWorks() {\n    Assert.Equal(1, vm.A);\n    Assert.Equal(2, vm.B);\n}\n");
+        b_val.language = "csharp".into();
+        let mut h_val = rec("ValWorks", 1, "public void ValWorks() {\n    Assert.Equal(1, vm.A);\n}\n");
+        h_val.language = "csharp".into();
+        let d = detect_assertion_weakening_with_context(&[b_val], &[h_val.clone()], &[h_val], &[]);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].reasons.contains(&"assertions_deleted".to_string()), "{:?}", d);
     }
 }
 

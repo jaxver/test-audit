@@ -164,13 +164,23 @@ fn diff_sut_modified_advisory_then_strict() {
     .unwrap();
     commit_all(&dir, "base");
     fs::write(dir.join("src/calc.py"), "def compute(x):\n    return x + 2\n").unwrap();
-    let out = Command::new(bin())
+    // Default --diff scopes to PR-touched tests only (skips transitive reverse-dep fan-out).
+    let out_default = Command::new(bin())
         .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .output()
+        .unwrap();
+    let stdout_default = String::from_utf8_lossy(&out_default.stdout);
+    assert_eq!(out_default.status.code(), Some(0), "stdout={stdout_default} stderr={}", String::from_utf8_lossy(&out_default.stderr));
+    assert!(stdout_default.contains("0 impacted tests"), "stdout={stdout_default}");
+    // Opting in with --include-reverse-deps surfaces advisory sut-modified warning.
+    let out = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--include-reverse-deps", "--check"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("sut-modified-weak-oracle"), "stdout={stdout}");
+    // --diff-strict-sut implies reverse-dep scanning and escalates via --verify.
     let mock = mock_verify_script(&dir);
     let out2 = Command::new(bin())
         .env("TEST_AUDIT_VERIFY_SCRIPT", &mock)
@@ -180,6 +190,38 @@ fn diff_sut_modified_advisory_then_strict() {
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert_eq!(out2.status.code(), Some(1), "stdout={stdout2} stderr={}", String::from_utf8_lossy(&out2.stderr));
     assert!(stdout2.contains("verified-defect"), "stdout={stdout2}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_include_reverse_deps_respects_max_reverse_dep_files() {
+    let dir = git_repo("rev-cap");
+    fs::write(dir.join("src/calc.py"), "def compute_total(x):\n    return x + 1\n").unwrap();
+    for idx in 1..=3 {
+        fs::write(
+            dir.join(format!("tests/test_calc_{idx}.py")),
+            format!("from calc import compute_total\n\ndef test_c{idx}():\n    assert compute_total({idx}) == {}\n", idx + 1),
+        )
+        .unwrap();
+    }
+    commit_all(&dir, "base");
+    fs::write(dir.join("src/calc.py"), "def compute_total(x):\n    return x + 2\n").unwrap();
+    let out = Command::new(bin())
+        .args([
+            "--root", dir.to_str().unwrap(),
+            "--diff", "HEAD",
+            "--include-reverse-deps",
+            "--max-reverse-dep-files", "1",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("test_calc_1.py"), "stdout={stdout}");
+    assert!(!stdout.contains("test_calc_2.py"), "stdout={stdout}");
+    assert!(!stdout.contains("test_calc_3.py"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
 

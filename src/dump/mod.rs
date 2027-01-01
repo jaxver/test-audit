@@ -1261,13 +1261,64 @@ mod tests {
         assert!(!rec.test_code_normalized.contains("docstring should vanish"));
         assert!(rec.test_code_normalized.contains("def test_fn"));
         assert!(rec.inlined_helpers.iter().any(|h| h.contains("_assert_ok") && !h.contains("helper comment") && !h.contains("test_original_name")));
-        assert!(rec.resolved_sut.iter().any(|s| s.path == "pkg/service.py" && s.symbol == "Calc"));
+        assert!(!rec.resolved_sut.iter().any(|s| s.path == "pkg/service.py" && s.symbol == "Calc"), "should slice to method, not whole class: {:?}", rec.resolved_sut);
         assert!(rec.resolved_sut.iter().any(|s| s.path == "pkg/service.py" && s.symbol == "Calc.add" && !s.code.contains("internal comment")));
         assert!(rec.resolved_sut.iter().any(|s| s.path == "pkg/service.py" && s.symbol == "run"));
         assert_eq!(rec.module_id, "pkg/service.py");
         assert_eq!(rec.module_ids, vec!["pkg/service.py".to_string()]);
         assert!(rec.module_resolved);
         assert!(!rec.static_signals.rules.contains(&"py-no-assert".to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dump_pairs_python_slices_class_to_init_methods_properties_and_private_callees() {
+        let root = temp_repo("py-class-slice");
+        write_file(
+            &root,
+            "pkg/store.py",
+            "class Store:\n    def __init__(self, path):\n        self.path = path\n    @property\n    def version(self):\n        return 2\n    def save(self, x):\n        return self._write_atomic(x)\n    def _write_atomic(self, x):\n        return x + 1\n    def huge_uncalled_method(self):\n        a = 1\n        b = 2\n        return a + b\n",
+        );
+        write_file(
+            &root,
+            "pkg/tests/test_store.py",
+            "import pytest\nfrom pkg.store import Store\n\n@pytest.fixture\ndef store_fixture():\n    return Store('/tmp/x')\n\ndef _make_store_pair():\n    return Store('/tmp/y'), 'meta'\n\ndef test_direct_and_fixture(store_fixture):\n    assert store_fixture.save(1) == 2\n    assert store_fixture.version == 2\n\ndef test_tuple_factory():\n    st, meta = _make_store_pair()\n    assert st.save(3) == 4\n    assert meta == 'meta'\n",
+        );
+        let records = build_records(&root, "my-repo").unwrap();
+        for tid in ["test_direct_and_fixture", "test_tuple_factory"] {
+            let rec = records.iter().find(|r| r.test_id == tid).expect(tid);
+            assert!(
+                !rec.resolved_sut.iter().any(|s| s.symbol == "Store"),
+                "{tid} should not attach whole Store class: {:?}",
+                rec.resolved_sut
+            );
+            assert!(
+                rec.resolved_sut.iter().any(|s| s.symbol == "Store.__init__"),
+                "{tid} missing Store.__init__: {:?}",
+                rec.resolved_sut
+            );
+            assert!(
+                rec.resolved_sut.iter().any(|s| s.symbol == "Store.save"),
+                "{tid} missing Store.save: {:?}",
+                rec.resolved_sut
+            );
+            assert!(
+                !rec.resolved_sut.iter().any(|s| s.symbol == "Store.huge_uncalled_method"),
+                "{tid} should not include uncalled method: {:?}",
+                rec.resolved_sut
+            );
+            assert!(
+                rec.resolved_sut_callees.iter().any(|s| s.symbol == "Store._write_atomic"),
+                "{tid} missing 1-hop private callee Store._write_atomic: {:?}",
+                rec.resolved_sut_callees
+            );
+        }
+        let rec_fix = records.iter().find(|r| r.test_id == "test_direct_and_fixture").unwrap();
+        assert!(
+            rec_fix.resolved_sut.iter().any(|s| s.symbol == "Store.version"),
+            "missing @property Store.version: {:?}",
+            rec_fix.resolved_sut
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2674,5 +2725,25 @@ mod w25b_review_tests {
         );
         assert_eq!(recs.len(), 1);
         assert!(recs[0].resolved_sut.is_empty(), "{:?}", recs[0].resolved_sut);
+    }
+
+    #[test]
+    fn dump_pairs_python_dataclass_with_helper_method_keeps_class_fallback() {
+        let root = temp_repo("py-dataclass-helper-fallback");
+        write_file(
+            &root,
+            "src/score.py",
+            "from dataclasses import dataclass\n\n@dataclass\nclass Score:\n    points: int\n    def label(self) -> str:\n        return str(self.points)\n",
+        );
+        write_file(
+            &root,
+            "tests/test_score.py",
+            "from score import Score\n\ndef test_fields_only():\n    s = Score(points=7)\n    assert s.points == 7\n",
+        );
+        let recs = build_records(&root, "py-dc").unwrap();
+        let rec = recs.iter().find(|r| r.test_id == "test_fields_only").expect("rec");
+        let syms: Vec<&str> = rec.resolved_sut.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(syms, vec!["Score"], "expected class fallback when no __init__/method resolved: {:?}", syms);
+        let _ = fs::remove_dir_all(&root);
     }
 }

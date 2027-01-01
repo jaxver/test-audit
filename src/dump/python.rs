@@ -745,10 +745,52 @@ fn py_var_key(target: &PyNode) -> Option<String> {
     }
 }
 
+fn infer_py_tuple_expr(
+    root: &Path,
+    from_path: &str,
+    expr: &PyNode,
+    bind: &HashMap<String, String>,
+    var_types: &HashMap<String, (String, String)>,
+    shared_tuple: &HashMap<String, Vec<Option<(String, String)>>>,
+    index: &PyProdIndex,
+) -> Option<Vec<Option<(String, String)>>> {
+    match &expr.kind {
+        PyKind::Tuple { elts } | PyKind::List { elts } => {
+            let inferred: Vec<Option<(String, String)>> = elts
+                .iter()
+                .map(|e| infer_py_class_expr(root, from_path, e, bind, var_types, index))
+                .collect();
+            if inferred.iter().any(|x| x.is_some()) {
+                Some(inferred)
+            } else {
+                None
+            }
+        }
+        PyKind::Call { func, .. } => {
+            if let PyKind::Name { id, .. } = &func.kind {
+                if let Some(v) = shared_tuple.get(id) {
+                    return Some(v.clone());
+                }
+            }
+            if let Some(name) = py_var_key(func).and_then(|key| key.strip_prefix("self.").map(str::to_string)) {
+                if let Some(v) = shared_tuple.get(&name) {
+                    return Some(v.clone());
+                }
+            }
+            None
+        }
+        PyKind::Name { id, .. } => shared_tuple.get(id).cloned(),
+        _ => None,
+    }
+}
+
 fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec<usize> {
     let mut resolved: Vec<usize> = Vec::new();
+    let mut instantiated_classes: Vec<usize> = Vec::new();
+    let mut resolved_method_classes: HashSet<(String, String)> = HashSet::new();
     // self.x attributes and the class each fixture or helper returns
     let mut shared: HashMap<String, (String, String)> = HashMap::new();
+    let mut shared_tuple: HashMap<String, Vec<Option<(String, String)>>> = HashMap::new();
     // first pass learns types (callees before callers), second records calls
     for record in [false, true] {
     for (sf, scope_node) in scopes.iter().rev() {
@@ -762,6 +804,16 @@ fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec
                         for t in targets {
                             if let Some(key) = py_var_key(t) {
                                 var_types.insert(key, cls.clone());
+                            }
+                        }
+                    } else if let Some(tup) = infer_py_tuple_expr(root, &sf.path, value, &bind, &var_types, &shared_tuple, index) {
+                        for t in targets {
+                            if let PyKind::Tuple { elts } | PyKind::List { elts } = &t.kind {
+                                for (elt, maybe_cls) in elts.iter().zip(tup.iter()) {
+                                    if let (Some(key), Some(cls)) = (py_var_key(elt), maybe_cls) {
+                                        var_types.insert(key, cls.clone());
+                                    }
+                                }
                             }
                         }
                     }
@@ -800,19 +852,33 @@ fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec
             if key.starts_with("self.") { shared.insert(key.clone(), cls.clone()); }
         }
         if let Some(name) = py_fn_name(scope_node) {
-            let returned = walk_bfs(scope_node.as_ref()).into_iter().find_map(|sub| {
+            let mut ret_cls: Option<(String, String)> = None;
+            let mut ret_tup: Option<Vec<Option<(String, String)>>> = None;
+            for sub in walk_bfs(scope_node.as_ref()) {
                 let value = match &sub.kind {
-                    PyKind::Return { value } => value.as_ref()?,
+                    PyKind::Return { value } => match value.as_ref() {
+                        Some(v) => v,
+                        None => continue,
+                    },
                     // a yield statement
                     PyKind::ExprStmt { value } => match &value.kind {
                         PyKind::Other { children } if children.len() == 1 => &children[0],
-                        _ => return None,
+                        _ => continue,
                     },
-                    _ => return None,
+                    _ => continue,
                 };
-                infer_py_class_expr(root, &sf.path, value, &bind, &var_types, index)
-            });
-            if let Some(cls) = returned { shared.insert(name.to_string(), cls); }
+                if ret_cls.is_none() {
+                    ret_cls = infer_py_class_expr(root, &sf.path, value, &bind, &var_types, index);
+                }
+                if ret_tup.is_none() {
+                    ret_tup = infer_py_tuple_expr(root, &sf.path, value, &bind, &var_types, &shared_tuple, index);
+                }
+                if ret_cls.is_some() && ret_tup.is_some() {
+                    break;
+                }
+            }
+            if let Some(cls) = ret_cls { shared.insert(name.to_string(), cls); }
+            if let Some(tup) = ret_tup { shared_tuple.insert(name.to_string(), tup); }
         }
         if !record { continue; }
         for sub in walk_bfs(scope_node.as_ref()) {
@@ -840,14 +906,32 @@ fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec
                 }
                 for id in ids {
                     if let Some(sym) = index.symbols.get(id) {
-                        if !is_non_production_py(&sym.path) {
+                        if is_non_production_py(&sym.path) {
+                            continue;
+                        }
+                        if sym.is_class {
+                            // Slice class instantiations to __init__ (or __new__) rather than the
+                            // full class body; track for pure field-only dataclass fallback below.
+                            instantiated_classes.push(id);
+                            if let Some(cls_name) = sym.class_name.as_deref() {
+                                if let Some(cs) = index.modules.get(&sym.path).and_then(|ms| ms.classes.get(cls_name)) {
+                                    if let Some(&init_id) = cs.methods.get("__init__").or_else(|| cs.methods.get("__new__")) {
+                                        resolved.push(init_id);
+                                        resolved_method_classes.insert((sym.path.clone(), cls_name.to_string()));
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some(cls_name) = &sym.class_name {
+                                resolved_method_classes.insert((sym.path.clone(), cls_name.clone()));
+                            }
                             resolved.push(id);
                         }
                     }
                 }
             }
         }
-        // Resolve module-level constants / config objects referenced directly (not called).
+        // Resolve module-level constants / config objects and instance @property accesses (not called).
         let mut local_names: HashSet<String> = HashSet::new();
         for p in py_all_params(scope_node.as_ref()) {
             local_names.insert(p);
@@ -885,8 +969,22 @@ fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec
                         candidates.push(expand_dotted_imports(id, &bind).unwrap_or_else(|| id.clone()));
                     }
                 }
-                PyKind::Attribute { .. } => {
+                PyKind::Attribute { value, attr } => {
                     if !call_func_starts.contains(&sub.start_byte) {
+                        // Tracked instance property access (e.g. `store.revision` -> `@property def revision`).
+                        if let Some((path, cls)) = infer_py_class_expr(root, &sf.path, value, &bind, &var_types, index) {
+                            if !is_non_production_py(&path) {
+                                if let Some(&mid) = index
+                                    .modules
+                                    .get(&path)
+                                    .and_then(|ms| ms.classes.get(&cls))
+                                    .and_then(|cs| cs.methods.get(attr))
+                                {
+                                    resolved_method_classes.insert((path, cls));
+                                    resolved.push(mid);
+                                }
+                            }
+                        }
                         let d = py_dotted(sub);
                         if !d.is_empty() {
                             candidates.push(expand_dotted_imports(&d, &bind).unwrap_or(d));
@@ -899,6 +997,9 @@ fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec
                 for id in index.resolve_dotted(root, &sf.path, &cand) {
                     if let Some(sym) = index.symbols.get(id) {
                         if !sym.is_class && !is_non_production_py(&sym.path) {
+                            if let Some(cls_name) = &sym.class_name {
+                                resolved_method_classes.insert((sym.path.clone(), cls_name.clone()));
+                            }
                             resolved.push(id);
                         }
                     }
@@ -906,6 +1007,18 @@ fn py_call_analysis(root: &Path, scopes: &[PyScope], index: &PyProdIndex) -> Vec
             }
         }
     }
+    }
+    // Fall back to the class symbol when no member (__init__, method, or property) resolved
+    // for the instantiated class, matching C# class_ids fallback so dataclasses with helper
+    // methods or dunder-only usage never drop to an empty SUT.
+    for class_id in instantiated_classes {
+        if let Some(sym) = index.symbols.get(class_id) {
+            if let Some(cls_name) = sym.class_name.as_deref() {
+                if !resolved_method_classes.contains(&(sym.path.clone(), cls_name.to_string())) {
+                    resolved.push(class_id);
+                }
+            }
+        }
     }
     resolved
 }
@@ -1260,36 +1373,76 @@ pub(super) fn collect_records_filtered(
             let (mut resolved_sut, sut_counts) = build_sut_entries(&py_index, &resolved_ids);
             let mut raw_callees: Vec<SutEntry> = Vec::new();
             for entry in &resolved_sut {
-                if !is_thin_wrapper(&entry.code) {
-                    continue;
-                }
                 let Some(ms) = py_index.modules.get(&entry.path) else { continue };
                 let owner_cls = entry.symbol.split_once('.').map(|(c, _)| c);
-                for tok in extract_callee_tokens(&entry.code) {
-                    if entry.symbol == tok || entry.symbol.ends_with(&format!(".{tok}")) {
-                        continue;
-                    }
-                    let mut hit_id: Option<usize> = None;
-                    if let Some(cls) = owner_cls {
-                        hit_id = ms.classes.get(cls).and_then(|c| c.methods.get(&tok).copied());
-                    }
-                    if hit_id.is_none() {
-                        hit_id = ms.top.get(&tok).copied();
-                    }
-                    if hit_id.is_none() {
-                        if let Some(target) = ms.imports.get(&tok) {
-                            hit_id = py_index.resolve_dotted(root, &entry.path, target).into_iter().next();
+                let thin = is_thin_wrapper(&entry.code);
+                if thin {
+                    for tok in extract_callee_tokens(&entry.code) {
+                        if entry.symbol == tok || entry.symbol.ends_with(&format!(".{tok}")) {
+                            continue;
+                        }
+                        let mut hit_id: Option<usize> = None;
+                        if let Some(cls) = owner_cls {
+                            hit_id = ms.classes.get(cls).and_then(|c| c.methods.get(&tok).copied());
+                        }
+                        if hit_id.is_none() {
+                            hit_id = ms.top.get(&tok).copied();
+                        }
+                        if hit_id.is_none() {
+                            if let Some(target) = ms.imports.get(&tok) {
+                                hit_id = py_index.resolve_dotted(root, &entry.path, target).into_iter().next();
+                            }
+                        }
+                        if let Some(cid) = hit_id {
+                            let sym = &py_index.symbols[cid];
+                            if !sym.is_class && !is_non_production_py(&sym.path) {
+                                raw_callees.push(SutEntry {
+                                    path: sym.path.clone(),
+                                    symbol: sym.symbol.clone(),
+                                    code: sym.code.clone(),
+                                    line_span: sym.line_span,
+                                });
+                            }
                         }
                     }
-                    if let Some(cid) = hit_id {
-                        let sym = &py_index.symbols[cid];
-                        if !sym.is_class && !is_non_production_py(&sym.path) {
-                            raw_callees.push(SutEntry {
-                                path: sym.path.clone(),
-                                symbol: sym.symbol.clone(),
-                                code: sym.code.clone(),
-                                line_span: sym.line_span,
-                            });
+                }
+                // 1-hop intra-class private callees (e.g. `self._helper(...)`) for sliced class methods.
+                if let Some(cls) = owner_cls {
+                    if let Some(cs) = ms.classes.get(cls) {
+                        let mut priv_tokens: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                        let bytes = entry.code.as_bytes();
+                        let mut idx = 0usize;
+                        while idx + 6 < bytes.len() {
+                            if bytes[idx..].starts_with(b"self._") || bytes[idx..].starts_with(b"cls._") {
+                                let start = if bytes[idx..].starts_with(b"self._") { idx + 5 } else { idx + 4 };
+                                let mut end = start;
+                                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                                    end += 1;
+                                }
+                                let tok = &entry.code[start..end];
+                                if tok.starts_with('_') && !tok.starts_with("__") {
+                                    priv_tokens.insert(tok.to_string());
+                                }
+                                idx = end;
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        for tok in priv_tokens {
+                            if entry.symbol.ends_with(&format!(".{tok}")) {
+                                continue;
+                            }
+                            if let Some(&cid) = cs.methods.get(&tok) {
+                                let sym = &py_index.symbols[cid];
+                                if !sym.is_class && !is_non_production_py(&sym.path) {
+                                    raw_callees.push(SutEntry {
+                                        path: sym.path.clone(),
+                                        symbol: sym.symbol.clone(),
+                                        code: sym.code.clone(),
+                                        line_span: sym.line_span,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1414,12 +1567,26 @@ pub(super) fn extract_records_from_str(file_path: &str, src: &str, repo_id: &str
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut q: VecDeque<String> = VecDeque::new();
         for c in py_call_names(&fn_node) { q.push_back(c); }
+        for p in py_all_params(&fn_node) {
+            if let Some(d) = local_defs.map.get(&p) {
+                if is_fixture_node(d) {
+                    q.push_back(p);
+                }
+            }
+        }
         while let Some(cn) = q.pop_front() {
             if !seen_names.insert(cn.clone()) { continue; }
             if let Some(d) = local_defs.map.get(&cn) {
                 if is_cand.contains(&cn) {
                     helper_nodes.push(d.clone());
                     for c2 in py_call_names(d) { q.push_back(c2); }
+                    for p2 in py_all_params(d) {
+                        if let Some(d2) = local_defs.map.get(&p2) {
+                            if is_fixture_node(d2) {
+                                q.push_back(p2);
+                            }
+                        }
+                    }
                 }
             }
         }

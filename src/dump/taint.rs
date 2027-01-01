@@ -2235,15 +2235,71 @@ fn rust_assert_has_logical_or(t: &str) -> bool {
     false
 }
 
+fn python_assert_has_logical_or(node: tree_sitter::Node<'_>, src: &str) -> bool {
+    // Only inspect the assertion condition (first named child), never the optional message
+    // or string literals like `assert "payment or credit error" in text`.
+    let Some(cond) = node.named_child(0) else {
+        return false;
+    };
+    let mut stack = vec![cond];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "string" | "concatenated_string" | "comment") {
+            continue;
+        }
+        if n.kind() == "boolean_operator" {
+            if let Some(op) = n.child_by_field_name("operator") {
+                if ntext(op, src).trim() == "or" {
+                    return true;
+                }
+            }
+        }
+        let mut cursor = n.walk();
+        for c in n.children(&mut cursor) {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+fn ast_has_binary_or(node: tree_sitter::Node<'_>, src: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if matches!(
+            n.kind(),
+            "string"
+                | "string_literal"
+                | "verbatim_string_literal"
+                | "raw_string_literal"
+                | "interpolated_string_expression"
+                | "template_string"
+                | "comment"
+        ) {
+            continue;
+        }
+        if n.kind() == "binary_expression" {
+            if let Some(op) = n.child_by_field_name("operator") {
+                if ntext(op, src).trim() == "||" {
+                    return true;
+                }
+            }
+        }
+        let mut cursor = n.walk();
+        for c in n.children(&mut cursor) {
+            stack.push(c);
+        }
+    }
+    false
+}
+
 fn is_boolean_implication_assertion(language: &str, node: tree_sitter::Node<'_>, src: &str) -> bool {
     if !is_phantom_assert_node(language, node, src) {
         return false;
     }
     let t = ntext(node, src);
     match language {
-        "python" => node.kind() == "assert_statement" && t.contains(" or "),
-        "csharp" => t.starts_with("Assert.True(") && t.contains("||"),
-        "typescript" => t.starts_with("expect(") && t.contains("||") && t.contains(".toBe(true)"),
+        "python" => node.kind() == "assert_statement" && python_assert_has_logical_or(node, src),
+        "csharp" => t.starts_with("Assert.True(") && ast_has_binary_or(node, src),
+        "typescript" => t.starts_with("expect(") && t.contains(".toBe(true)") && ast_has_binary_or(node, src),
         "rust" => t.starts_with("assert!(") && rust_assert_has_logical_or(&t),
         _ => false,
     }
@@ -5570,5 +5626,25 @@ fn test_snaps() {
         assert_eq!(ts_bare.broad_exception_assert_count, 1, "{:?}", ts_bare);
         assert_eq!(ts_bare.presence_only_assert_count, 1, "{:?}", ts_bare);
         assert_eq!(ts_bare.sut_ret_smoke_assert_count, 1, "{:?}", ts_bare);
+    }
+
+    #[test]
+    fn python_or_in_string_literal_is_not_guarded_assert() {
+        let benign = r#"
+def test_fn():
+    text = render()
+    assert "::warning::payment or credit error" in text
+    assert "::error::payment or credit error" not in text
+"#;
+        let ts_ok = taint_with("python", benign, "render", "def render(): return 'ok'", &[]);
+        assert_eq!(ts_ok.guarded_or_unawaited_assert_count, 0, "{:?}", ts_ok);
+
+        let disj = r#"
+def test_fn():
+    val = render()
+    assert val == "a" or val == "b"
+"#;
+        let ts_or = taint_with("python", disj, "render", "def render(): return 'a'", &[]);
+        assert_eq!(ts_or.guarded_or_unawaited_assert_count, 1, "{:?}", ts_or);
     }
 }

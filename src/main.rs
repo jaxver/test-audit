@@ -46,6 +46,8 @@ struct Args {
     diff: Option<String>,
     diff_committed_only: bool,
     diff_strict_sut: bool,
+    include_reverse_deps: bool,
+    max_reverse_dep_files: usize,
     suite_rollup: bool,
     rollup_min_siblings: usize,
     rollup_min_field_cov: f64,
@@ -57,7 +59,7 @@ struct Args {
 }
 
 fn usage_error(msg: &str) -> ! {
-    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup] [--diff REF|staged] [--verify] [--harden-json PATH] [files ...]");
+    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup] [--diff REF|staged] [--include-reverse-deps] [--max-reverse-dep-files N] [--verify] [--harden-json PATH] [files ...]");
     eprintln!("error: {}", msg);
     std::process::exit(2);
 }
@@ -120,6 +122,7 @@ fn parse_args() -> Args {
         verify_timeout: 60,
         verify_max_mutants: 5,
         verify_max_blocks: 32,
+        max_reverse_dep_files: 25,
         rollup_min_siblings: 2,
         rollup_min_field_cov: 0.75,
         rollup_min_branch_pressure: 0.50,
@@ -275,6 +278,13 @@ fn parse_args() -> Args {
             args.diff_committed_only = true;
         } else if a == "--diff-strict-sut" {
             args.diff_strict_sut = true;
+        } else if a == "--include-reverse-deps" {
+            args.include_reverse_deps = true;
+        } else if a == "--max-reverse-dep-files" {
+            let v = take_val("--max-reverse-dep-files");
+            args.max_reverse_dep_files = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --max-reverse-dep-files"));
+        } else if let Some(v) = a.strip_prefix("--max-reverse-dep-files=") {
+            args.max_reverse_dep_files = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --max-reverse-dep-files"));
         } else if a.starts_with('-') {
             usage_error(&format!("unrecognized arguments: {}", a));
         } else {
@@ -707,9 +717,12 @@ fn compute_diff_select(
     changed: &BTreeMap<String, Vec<[u32; 2]>>,
     deleted_files: &[String],
     strict_sut: bool,
+    include_reverse_deps: bool,
+    max_reverse_dep_files: usize,
     base_ref: &str,
 ) -> Result<Option<DiffState>, ToolError> {
     use std::collections::HashSet;
+    let effective_reverse_deps = include_reverse_deps || strict_sut;
     // Phase A: classify changed paths and extract modified symbols.
     let changed_test_files: HashSet<String> = changed
         .keys()
@@ -730,12 +743,17 @@ fn compute_diff_select(
     let mut changed_cross_helpers: Vec<String> = Vec::new();
     let mut scan_langs: HashSet<&'static str> = HashSet::new();
     for p in &changed_non_test {
-        if let Some(lb) = lang_bucket(p) {
-            scan_langs.insert(lb);
-        }
         if is_cross_helper_source(p) {
+            if let Some(lb) = lang_bucket(p) {
+                scan_langs.insert(lb);
+            }
             changed_cross_helpers.push(p.clone());
         } else {
+            if effective_reverse_deps {
+                if let Some(lb) = lang_bucket(p) {
+                    scan_langs.insert(lb);
+                }
+            }
             changed_prod.push(p.clone());
         }
     }
@@ -751,8 +769,16 @@ fn compute_diff_select(
             }
         }
     }
-    let prod_tokens = collect_meaningful_tokens(root, &changed_prod, changed);
-    let prod_filter_tokens = collect_filter_tokens(root, &changed_prod, changed);
+    let prod_tokens = if effective_reverse_deps {
+        collect_meaningful_tokens(root, &changed_prod, changed)
+    } else {
+        Vec::new()
+    };
+    let prod_filter_tokens = if effective_reverse_deps {
+        collect_filter_tokens(root, &changed_prod, changed)
+    } else {
+        Vec::new()
+    };
     let helper_filter_tokens = collect_filter_tokens(root, &changed_cross_helpers, changed);
     let deleted_test_files: Vec<String> = deleted_files
         .iter()
@@ -778,7 +804,8 @@ fn compute_diff_select(
             .filter_map(|p| {
                 let bytes = fs::read(root.join(p)).ok()?;
                 let text = std::str::from_utf8(&bytes).ok()?;
-                let prod_hit = !prod_filter_tokens.is_empty()
+                let prod_hit = effective_reverse_deps
+                    && !prod_filter_tokens.is_empty()
                     && prod_filter_tokens.iter().any(|t| contains_ident_word(text, t));
                 let helper_hit = !helper_filter_tokens.is_empty()
                     && helper_filter_tokens.iter().any(|t| contains_ident_word(text, t));
@@ -795,11 +822,24 @@ fn compute_diff_select(
 
     let mut cross_helper_hit_files: HashSet<String> = HashSet::new();
     let mut candidate_test_files: HashSet<String> = changed_test_files.clone();
-    for (p, _prod_hit, helper_hit) in prefilter_hits {
+    let mut prod_only_hits: Vec<String> = Vec::new();
+    for (p, prod_hit, helper_hit) in prefilter_hits {
         if helper_hit {
             cross_helper_hit_files.insert(p.clone());
+            candidate_test_files.insert(p);
+        } else if prod_hit && effective_reverse_deps {
+            prod_only_hits.push(p);
         }
-        candidate_test_files.insert(p);
+    }
+    if effective_reverse_deps && !prod_only_hits.is_empty() {
+        prod_only_hits.sort();
+        prod_only_hits.dedup();
+        if max_reverse_dep_files > 0 && prod_only_hits.len() > max_reverse_dep_files {
+            prod_only_hits.truncate(max_reverse_dep_files);
+        }
+        for p in prod_only_hits {
+            candidate_test_files.insert(p);
+        }
     }
 
     if candidate_test_files.is_empty() && deleted_test_files.is_empty() {
@@ -840,7 +880,7 @@ fn compute_diff_select(
                 reason = Some("helper_modified");
             }
         }
-        if reason.is_none() {
+        if reason.is_none() && effective_reverse_deps {
             if let (Some(sut), Some(sut_span)) = (rec.sut_file_path.as_deref(), rec.sut_line_span) {
                 if let Some(hunks) = changed.get(sut) {
                     if changed_prod_set.contains(sut)
@@ -1081,7 +1121,20 @@ fn check_mode(
         || native_model.is_some()
         || tier_rt.is_some_and(|rt| rt.tier == ModelTier::Deep)
         || force_tier2;
+    let selected_keys: Option<HashSet<(String, String)>> = diff_state.map(|ds| {
+        ds.records
+            .iter()
+            .map(|r| (r.file_path.clone(), r.test_id.clone()))
+            .collect()
+    });
     let diff_eligible: Option<Vec<dump::DumpRecord>> = diff_state.map(|ds| {
+        let src = if suite_rollup { &ds.file_sibling_records } else { &ds.records };
+        src.iter()
+            .filter(|r| r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule)))
+            .cloned()
+            .collect()
+    });
+    let diff_selected_eligible: Option<Vec<dump::DumpRecord>> = diff_state.map(|ds| {
         ds.records
             .iter()
             .filter(|r| r.static_signals.rules.iter().all(|rule| !is_blocking_rule(rule)))
@@ -1104,6 +1157,24 @@ fn check_mode(
         )?;
         model_records = recs;
         model_results = mfs;
+        if suite_rollup && !model_results.is_empty() {
+            let report = rollup_report_for(&model_records, &model_results, rollup_cfg);
+            let retained: HashSet<(String, String)> = report
+                .retained_findings
+                .iter()
+                .map(|f| (f.file_path.clone(), f.test_id.clone()))
+                .collect();
+            for f in &mut model_results {
+                if f.tier != "ok" && !retained.contains(&(f.file_path.clone(), f.test_id.clone())) {
+                    f.tier = "ok".into();
+                }
+            }
+            rollup_report = Some(report);
+        }
+        if let Some(sk) = &selected_keys {
+            model_results.retain(|f| sk.contains(&(f.file_path.clone(), f.test_id.clone())));
+            model_records.retain(|r| sk.contains(&(r.file_path.clone(), r.test_id.clone())));
+        }
         if let Some(ds) = diff_state {
             if force_tier2 {
                 for (f, t) in &ds.sut_modified_keys {
@@ -1234,7 +1305,7 @@ fn check_mode(
             }
         }
     } else if let Some(vcfg) = verify_cfg {
-        let recs = match &diff_eligible {
+        let recs = match &diff_selected_eligible {
             Some(r) => r.clone(),
             None => eligible_records_for(root, &candidates)?,
         };
@@ -1252,23 +1323,6 @@ fn check_mode(
             }
         }
         verify_resp = Some(resp);
-    }
-    if suite_rollup && !model_results.is_empty() {
-        let report = rollup_report_for(&model_records, &model_results, rollup_cfg);
-        let retained: HashSet<(String, String)> = report
-            .retained_findings
-            .iter()
-            .map(|f| (f.file_path.clone(), f.test_id.clone()))
-            .collect();
-        let input: HashSet<(String, String)> = model_results
-            .iter()
-            .map(|f| (f.file_path.clone(), f.test_id.clone()))
-            .collect();
-        audit.retain(|f| {
-            let key = (f.file_path.clone(), f.test_id.clone());
-            !input.contains(&key) || retained.contains(&key)
-        });
-        rollup_report = Some(report);
     }
     if tier2_active {
         if let Some(bf) = &baseline.model_findings {
@@ -1845,7 +1899,15 @@ fn run() -> i32 {
                 return 2;
             }
         };
-        match compute_diff_select(&root, &changed, &deleted_files, args.diff_strict_sut, &base_ref) {
+        match compute_diff_select(
+            &root,
+            &changed,
+            &deleted_files,
+            args.diff_strict_sut,
+            args.include_reverse_deps,
+            args.max_reverse_dep_files,
+            &base_ref,
+        ) {
             Ok(Some(ds)) => diff_state = Some(ds),
             Ok(None) => {
                 println!("0 impacted tests");
