@@ -29,10 +29,21 @@ jobs:
         run: pip install -e ".[test]" "ruff==0.17.8"
 
       - name: Run tests
-        run: pytest
+        run: pytest tests tools/validators/tests
 
       - name: Lint
-        run: ruff check testaudit.py tools tests conformance
+        run: |
+          ruff check testaudit.py tools tests conformance
+          ruff check --config ruff-ml.toml ml
+
+      - name: Static validation suite
+        run: |
+          python -m tools.validators.check_file_hygiene
+          python -m tools.validators.check_python_invariants
+          python -m tools.validators.check_rust_invariants
+          python -m tools.validators.check_repo_contracts
+          python -m tools.validators.check_oss_hygiene
+          python -m tools.validators.check_workflow_gates
 
       - name: Conformance
         run: sha256sum -c conformance/SHA256SUMS && python conformance/run.py -- python "$PWD/testaudit.py"

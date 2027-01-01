@@ -1,0 +1,37 @@
+{
+  "counts": {
+    "py-guarded-noqa": {
+      "ml/mining/ripr_schemata.py": 4,
+      "ml/v3/harvest_real_sites.py": 2
+    },
+    "py-subprocess-timeout": {
+      "conformance/run.py": 2,
+      "ml/mining/harvest_py_unseen.py": 1,
+      "ml/mining/holdout_guard.py": 1,
+      "ml/mining/py_mutator.py": 1,
+      "ml/mining/rust_mutator.py": 2,
+      "ml/mining/vitest_mutator.py": 1,
+      "ml/v2/contrastive_pairs.py": 1,
+      "ml/v2/deployment_bench.py": 1,
+      "ml/v2/eval_frozen_holdout_v2.py": 1,
+      "ml/v2/hillclimb.py": 1,
+      "ml/v2/reextract_v21.py": 1,
+      "ml/v2/run_v2_pipeline.py": 2,
+      "ml/v32/build_v32_pools.py": 1,
+      "ml/verify_top_k.py": 1
+    },
+    "py-swallowed-error": {
+      "ml/mining/aidev_bulk_harvest.py": 1,
+      "ml/mining/harvest_py_unseen.py": 1,
+      "ml/mining/py_fork_runner.py": 1,
+      "ml/mining/schemata_v3.py": 2,
+      "ml/v2/backbones/nomic_bert_fast.py": 2,
+      "ml/v2/consolidate_v2_pool.py": 1,
+      "ml/v2/deployment_bench.py": 1,
+      "ml/v2/run_v2_pipeline.py": 1,
+      "ml/v3/extract_site_pool.py": 1,
+      "ml/verify_top_k.py": 1
+    }
+  },
+  "version": 1
+}

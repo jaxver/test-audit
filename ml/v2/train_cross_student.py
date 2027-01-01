@@ -10,7 +10,7 @@ Stage B: 5-fold supervised fitting (StratifiedGroupKFold was fixed in the pool);
 Backbones: gte = Alibaba-NLP/gte-reranker-modernbert-base (149M, Apache 2.0);
            coderank = nomic-ai/CodeRankEmbed (137M, MIT).
 usage: train_cross_student.py --smoke --backbone {gte|coderank} | --pool v2_train_pool.jsonl --out DIR [--skipped PATH]"""
-import argparse, copy, glob, json, math, os, sys, time
+import argparse, copy, glob, json, math, os, sys, tempfile, time
 from pathlib import Path
 
 import numpy as np
@@ -839,7 +839,7 @@ def smoke(backbone):
           f"fusion_oof mean={p_oof.mean():.3f}", flush=True)
     out = {"backbone": backbone, "hidden": hidden, "fusion_dim": int(fus.shape[1]), "margins": margins.tolist(),
            "fusion_oof_mean": float(p_oof.mean())}
-    Path(f"/tmp/cross_smoke_{backbone}.json").write_text(json.dumps(out))
+    (Path(tempfile.gettempdir()) / f"cross_smoke_{backbone}.json").write_text(json.dumps(out))
     return out
 
 

@@ -127,7 +127,7 @@ def load_holdout_sets(args):
                 sets["v2_repos"].add(str(repo).lower())
             sets["sources"].append(f"v2 manifest {manifest}")
         except Exception as exc:
-            raise SystemExit(f"cannot read v2 manifest {manifest}: {exc}")
+            raise SystemExit(f"cannot read v2 manifest {manifest}: {exc}") from exc
     else:
         sets["sources"].append("v2 manifest not present yet")
     repo_list = _find_existing([args.v2_holdout_repos, Path(args.v3_root) / "aidev_holdout_repos_v2.txt",

@@ -32,5 +32,6 @@ extend-exclude = ["conformance/cases"]
 select = ["E", "F", "W", "I", "UP", "B", "FURB167", "PLW1510", "SIM114", "FLY", "EXE"]
 # E501: existing prose/regex lines exceed 88 cols; avoid formatting churn.
 # B905: existing equal-length zip() calls over internal AST/summary lists.
+# UP038: removed in ruff 0.13+; ignored so older local ruff matches CI ruff 0.17.
 # TRY004 and SIM102 are intentionally excluded to preserve ValueError API and readable nested guards.
-ignore = ["E501", "B905"]
+ignore = ["E501", "B905", "UP038"]

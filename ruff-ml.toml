@@ -1,0 +1,29 @@
+# Correctness-only Ruff ruleset for ml/ scripts.
+# Prevents missing imports (F821), duplicate dict keys (F601), unchained raises (B904),
+# and Python runtime footguns without style/import-order churn on research scripts.
+
+[lint]
+select = [
+    "E9",    # syntax / IO errors
+    "F601",  # repeated dict-literal keys
+    "F602",  # repeated dict variable keys
+    "F7",    # invalid control flow (return/break/continue outside loop/func)
+    "F811",  # redefinition of unused name
+    "F821",  # undefined name (e.g. missing import)
+    "F822",  # undefined name in __all__
+    "B006",  # mutable default argument
+    "B012",  # jump statement inside finally
+    "B015",  # useless comparison
+    "B018",  # useless expression
+    "B020",  # loop variable overrides iterable
+    "B025",  # duplicate exception handler
+    "B026",  # star-arg unpacking after keyword argument
+    "B035",  # static key in dict comprehension
+    "B904",  # raise without from inside except
+    "PLE",   # pylint errors
+    "E711",  # comparison to None with ==
+    "E712",  # comparison to True/False with ==
+    "E721",  # type comparison with ==
+    "E722",  # bare except
+    "S113",  # HTTP request without timeout
+]
