@@ -413,17 +413,30 @@ def _train_stage1(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, float], dict[str, dict[str, Any]]]:
     raw_rows = _load_jsonl(stage1_pool_path)
     pool_by_id: dict[str, dict[str, Any]] = {}
+    short_counts: dict[tuple[str, str], int] = defaultdict(int)
+    short_candidates: dict[tuple[str, str], dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     skipped_ambiguous = 0
     for idx, r in enumerate(raw_rows):
         rec = r.get("record") if isinstance(r.get("record"), dict) else r
         tid = str(r.get("test_id") or rec.get("test_id") or r.get("id") or f"row_{idx}")
         rid = str(r.get("id") or tid)
+        sel = str(rec.get("test_selector") or "")
         repo_id = str(r.get("repo_id") or rec.get("repo_id") or "")
-        pool_by_id[rid] = rec
-        pool_by_id[tid] = rec
+        repo_lo = repo_id.lower()
+        for key in (rid, tid, sel):
+            if key:
+                pool_by_id.setdefault(key, rec)
         if repo_id:
-            pool_by_id[f"{repo_id}::{tid}"] = rec
+            for key in (tid, sel):
+                if key:
+                    pool_by_id[f"{repo_id}::{key}"] = rec
+                    pool_by_id[f"{repo_lo}::{key}"] = rec
+        if repo_lo and sel:
+            short = sel.replace("/", ".").rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            if short:
+                short_counts[(repo_lo, short)] += 1
+                short_candidates[(repo_lo, short)] = rec
         y = _parse_binary_y(r)
         if y is None:
             skipped_ambiguous += 1
@@ -434,6 +447,7 @@ def _train_stage1(
             {
                 "id": rid,
                 "test_id": tid,
+                "test_selector": sel,
                 "repo_id": repo_id,
                 "language": language,
                 "lang_norm": _normalize_lang(language),
@@ -442,6 +456,9 @@ def _train_stage1(
                 "record": rec,
             }
         )
+    for (repo_lo, short), cnt in short_counts.items():
+        if cnt == 1:
+            pool_by_id.setdefault(f"{repo_lo}::__short__::{short}", short_candidates[(repo_lo, short)])
     if not rows:
         raise ValueError(f"no binary-labeled rows found in {stage1_pool_path}")
 
@@ -577,12 +594,66 @@ def _train_stage1(
     parity_path.write_text(json.dumps(parity_rows, separators=(",", ":")) + "\n", encoding="utf-8")
 
     oof_p_by_test: dict[str, float] = {}
+    short_p_counts: dict[tuple[str, str], int] = defaultdict(int)
+    short_p_vals: dict[tuple[str, str], float] = {}
     for i, r in enumerate(rows):
         pv = float(oof_p[i])
-        oof_p_by_test[r["id"]] = pv
-        oof_p_by_test[r["test_id"]] = pv
-        if r["repo_id"]:
-            oof_p_by_test[f"{r['repo_id']}::{r['test_id']}"] = pv
+        sel = r.get("test_selector") or ""
+        repo_id = r["repo_id"]
+        repo_lo = repo_id.lower()
+        for key in (r["id"], r["test_id"], sel):
+            if key:
+                oof_p_by_test[key] = pv
+        if repo_id:
+            for key in (r["test_id"], sel):
+                if key:
+                    oof_p_by_test[f"{repo_id}::{key}"] = pv
+                    oof_p_by_test[f"{repo_lo}::{key}"] = pv
+        if repo_lo and sel:
+            short = sel.replace("/", ".").rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            if short:
+                short_p_counts[(repo_lo, short)] += 1
+                short_p_vals[(repo_lo, short)] = pv
+    for (repo_lo, short), cnt in short_p_counts.items():
+        if cnt == 1:
+            oof_p_by_test.setdefault(f"{repo_lo}::__short__::{short}", short_p_vals[(repo_lo, short)])
+
+    # Save Stage-1 OOF for internal canary comparison vs neural student.
+    stage1_oof_path = out_dir / "stage1_oof.json"
+    stage1_oof_path.write_text(
+        json.dumps(
+            {
+                "ids": [r["id"] for r in rows],
+                "repo_ids": [r["repo_id"] for r in rows],
+                "languages": [r["lang_norm"] for r in rows],
+                "slices": [r["slice"] for r in rows],
+                "y": [int(v) for v in y],
+                "oof_p_raw": [float(v) for v in oof_p_raw],
+                "oof_p_cal": [float(v) for v in oof_p],
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Post-EB-offset reachability diagnostics at global and per-language thresholds.
+    reach_overall = {
+        "n_audit": int(np.sum(oof_p >= tau_audit)) if tau_audit is not None else 0,
+        "n_block": int(np.sum(oof_p >= tau_block)) if tau_block is not None else 0,
+    }
+    reach_by_lang: dict[str, dict[str, Any]] = {}
+    for lang in sorted({r["lang_norm"] for r in rows}):
+        mask = np.array([r["lang_norm"] == lang for r in rows], dtype=bool)
+        tl = tau_by_lang.get(lang) or {}
+        ta_l = tl.get("tau_audit")
+        tb_l = tl.get("tau_block")
+        reach_by_lang[lang] = {
+            "n": int(mask.sum()),
+            "n_audit": int(np.sum(oof_p[mask] >= ta_l)) if ta_l is not None else 0,
+            "n_block": int(np.sum(oof_p[mask] >= tb_l)) if tb_l is not None else 0,
+            "max_p": float(np.max(oof_p[mask])) if mask.any() else 0.0,
+        }
 
     elapsed = time.perf_counter() - t0
     metrics = {
@@ -597,6 +668,7 @@ def _train_stage1(
         "tau_block": tau_block,
         "tau_audit": tau_audit,
         "tau_by_language": tau_by_lang,
+        "post_eb_reachability": {"overall": reach_overall, "by_language": reach_by_lang},
         "per_language_offsets": offsets,
         "per_language_offsets_detail": offsets_detail,
         "eb_prior_strength": EB_PRIOR_STRENGTH,
@@ -604,6 +676,7 @@ def _train_stage1(
         "parity_rows": len(parity_rows),
         "bundle_path": str(bundle_path),
         "parity_path": str(parity_path),
+        "oof_path": str(stage1_oof_path),
         "train_seconds": round(elapsed, 3),
     }
     return bundle, metrics, oof_p_by_test, pool_by_id
@@ -1210,58 +1283,116 @@ def evaluate_sapient_ordering(
     *,
     stage1_bundle: dict[str, Any] | None = None,
     pool_by_id: dict[str, dict[str, Any]] | None = None,
+    min_match_coverage: float = 0.0,
 ) -> dict[str, Any]:
     """Benchmark SAPIENT sibling-test kill ordering using ascending p_defect(T_i)."""
     p_cache = dict(p_defect_by_test)
     n_scored_by_bundle = 0
     n_missing_default = 0
+    n_matched_lookups = 0
+    n_total_lookups = 0
+    seen_selectors: set[tuple[str, str]] = set()
+    matched_selectors: set[tuple[str, str]] = set()
+
+    def _candidate_keys(tid: str, repo_id: str) -> list[str]:
+        repo_lo = repo_id.lower()
+        norm_tid = tid.replace("\\", "/").lstrip("./")
+        keys: list[str] = []
+        if repo_id:
+            keys.append(f"{repo_id}::{tid}")
+            keys.append(f"{repo_lo}::{tid}")
+            if norm_tid != tid:
+                keys.append(f"{repo_lo}::{norm_tid}")
+        keys.append(tid)
+        if norm_tid != tid:
+            keys.append(norm_tid)
+        # Fallback for C# Namespace.Class.Method vs path::Method and Rust module paths.
+        short = norm_tid.replace("/", ".").rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+        if repo_lo and short:
+            keys.append(f"{repo_lo}::__short__::{short}")
+        return keys
 
     def _resolve_p(tid: str, repo_id: str) -> float:
-        nonlocal n_scored_by_bundle, n_missing_default
-        for key in (f"{repo_id}::{tid}" if repo_id else "", tid):
+        nonlocal n_scored_by_bundle, n_missing_default, n_matched_lookups, n_total_lookups
+        n_total_lookups += 1
+        sel_key = (repo_id.lower(), tid)
+        seen_selectors.add(sel_key)
+        cands = _candidate_keys(tid, repo_id)
+        for key in cands:
             if key and key in p_cache:
+                n_matched_lookups += 1
+                matched_selectors.add(sel_key)
                 return float(p_cache[key])
         if stage1_bundle is not None and pool_by_id is not None:
-            rec = pool_by_id.get(f"{repo_id}::{tid}") if repo_id else None
-            if rec is None:
-                rec = pool_by_id.get(tid)
+            rec = None
+            for key in cands:
+                if key and key in pool_by_id:
+                    rec = pool_by_id[key]
+                    break
             if rec is not None:
                 x32 = v2_features.v32_clean_vector(rec)
                 pv = _score_stage1_bundle_row(stage1_bundle, x32, str(rec.get("language") or ""))
                 p_cache[tid] = pv
                 if repo_id:
                     p_cache[f"{repo_id}::{tid}"] = pv
+                    p_cache[f"{repo_id.lower()}::{tid}"] = pv
                 n_scored_by_bundle += 1
+                n_matched_lookups += 1
+                matched_selectors.add(sel_key)
                 return pv
         n_missing_default += 1
         return 0.5
 
+    # Build lookup of which matrix entries are strictly mixed SUTs.
     all_rows: list[dict[str, float]] = []
+    mixed_rows: list[dict[str, float]] = []
     by_lang: dict[str, list[dict[str, float]]] = {}
-    for lang, _mid, cells, repo_id in _iter_matrix_mutants(matrices):
-        covering = sorted(cells)
-        n = len(covering)
-        k = sum(1 for tid in covering if cells[tid] == "ASSERT_KILL")
-        if n < 2 or k < 1:
-            continue
-        p_map = {tid: _resolve_p(tid, repo_id) for tid in covering}
-        sapient_order = sorted(covering, key=lambda t: (p_map[t], t))
-        alpha_order = covering
-        row = {
-            "n_tests": float(n),
-            "n_assert_kills": float(k),
-            "sapient_probes": float(_first_assert_kill_probe(sapient_order, cells)),
-            "alpha_probes": float(_first_assert_kill_probe(alpha_order, cells)),
-            "random_expected": float((n + 1.0) / (k + 1.0)),
-        }
-        all_rows.append(row)
-        by_lang.setdefault(lang, []).append(row)
+    mixed_by_lang: dict[str, list[dict[str, float]]] = {}
+    for entry in matrices:
+        entry_is_mixed = bool(entry.get("is_mixed_sut"))
+        for lang, _mid, cells, repo_id in _iter_matrix_mutants([entry]):
+            covering = sorted(cells)
+            n = len(covering)
+            k = sum(1 for tid in covering if cells[tid] == "ASSERT_KILL")
+            if n < 2 or k < 1:
+                continue
+            p_map = {tid: _resolve_p(tid, repo_id) for tid in covering}
+            sapient_order = sorted(covering, key=lambda t: (p_map[t], t))
+            alpha_order = covering
+            row = {
+                "n_tests": float(n),
+                "n_assert_kills": float(k),
+                "sapient_probes": float(_first_assert_kill_probe(sapient_order, cells)),
+                "alpha_probes": float(_first_assert_kill_probe(alpha_order, cells)),
+                "random_expected": float((n + 1.0) / (k + 1.0)),
+            }
+            all_rows.append(row)
+            by_lang.setdefault(lang, []).append(row)
+            if entry_is_mixed or k < n:
+                mixed_rows.append(row)
+                mixed_by_lang.setdefault(lang, []).append(row)
+
+    match_coverage = (n_matched_lookups / n_total_lookups) if n_total_lookups > 0 else 1.0
+    selector_coverage = (len(matched_selectors) / len(seen_selectors)) if seen_selectors else 1.0
+    if min_match_coverage > 0.0 and n_total_lookups > 0 and match_coverage < min_match_coverage:
+        raise RuntimeError(
+            f"SAPIENT selector match coverage {match_coverage:.4f} ({n_matched_lookups}/{n_total_lookups}) "
+            f"< required {min_match_coverage:.2f}"
+        )
 
     return {
         "overall": _summarize_sapient(all_rows),
+        "mixed_matrices_only": _summarize_sapient(mixed_rows),
         "by_language": {lang: _summarize_sapient(rows) for lang, rows in sorted(by_lang.items())},
+        "mixed_by_language": {lang: _summarize_sapient(rows) for lang, rows in sorted(mixed_by_lang.items())},
         "n_scored_by_bundle": n_scored_by_bundle,
         "n_missing_default": n_missing_default,
+        "n_matched_lookups": n_matched_lookups,
+        "n_total_lookups": n_total_lookups,
+        "match_coverage": round(match_coverage, 6),
+        "n_matched_selectors": len(matched_selectors),
+        "n_total_selectors": len(seen_selectors),
+        "selector_coverage": round(selector_coverage, 6),
     }
 
 
@@ -1330,11 +1461,21 @@ def main(argv: list[str] | None = None) -> int:
             oof_p_by_test,
             stage1_bundle=stage1_bundle,
             pool_by_id=pool_by_id,
+            min_match_coverage=0.0 if args.smoke else 0.80,
+        )
+        print(
+            f"sapient selectors={sapient_metrics['n_matched_selectors']}/{sapient_metrics['n_total_selectors']} "
+            f"({sapient_metrics['selector_coverage']:.3f}) "
+            f"lookups={sapient_metrics['n_matched_lookups']}/{sapient_metrics['n_total_lookups']} "
+            f"({sapient_metrics['match_coverage']:.3f})",
+            flush=True,
         )
         print(
             f"sapient done: mutants={sapient_metrics['overall']['n_mutants']} "
             f"sapient_probes={sapient_metrics['overall']['sapient_mean_probes']:.3f} "
-            f"vs_random={sapient_metrics['overall']['pct_reduction_vs_random']:.1f}%",
+            f"vs_random={sapient_metrics['overall']['pct_reduction_vs_random']:.1f}% | "
+            f"mixed_only mutants={sapient_metrics['mixed_matrices_only']['n_mutants']} "
+            f"vs_random={sapient_metrics['mixed_matrices_only']['pct_reduction_vs_random']:.1f}%",
             flush=True,
         )
 

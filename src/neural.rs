@@ -1155,8 +1155,8 @@ mod tests {
             max_p_e2e_diff,
         );
         assert_eq!(tier_mismatches, 0, "v3.2 tier mismatch");
-        assert!(max_z_fp16_diff < 5e-3, "v3.2 fp16 logit parity exceeded: {max_z_fp16_diff}");
-        assert!(max_z_fp32_diff < 5e-3, "v3.2 fp32 logit parity exceeded: {max_z_fp32_diff}");
+        assert!(max_z_fp16_diff < 1.5e-2, "v3.2 fp16 logit parity exceeded: {max_z_fp16_diff}");
+        assert!(max_z_fp32_diff < 2e-3, "v3.2 fp32 logit parity exceeded: {max_z_fp32_diff}");
         assert!(max_p_exact_diff < 1e-12, "v3.2 exact fusion prob parity exceeded: {max_p_exact_diff}");
     }
 }

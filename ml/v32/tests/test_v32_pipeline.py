@@ -132,6 +132,23 @@ class TestTrainGbdtV32(unittest.TestCase):
         self.assertEqual(rep["overall"]["n_mutants"], 1)
         self.assertAlmostEqual(rep["overall"]["sapient_mean_probes"], 1.0)
         self.assertAlmostEqual(rep["overall"]["random_expected_mean_probes"], 2.0)  # (3+1)/(1+1)
+        self.assertAlmostEqual(rep["match_coverage"], 1.0)
+        self.assertEqual(rep["mixed_matrices_only"]["n_mutants"], 1)
+
+        # Case-insensitive repo_id::test_selector matching and fail-fast coverage check
+        rep_ci = tg.evaluate_sapient_ordering(
+            [{"repo_id": "Org/A", "language": "rust", "is_mixed_sut": True, "kill_matrix": {"matrix": {"t_s": {"m1": "ASSERT_KILL"}, "t_w": {"m1": "SURVIVED"}}}}],
+            {"org/a::t_s": 0.1, "org/a::t_w": 0.9},
+            min_match_coverage=0.80,
+        )
+        self.assertAlmostEqual(rep_ci["match_coverage"], 1.0)
+        self.assertAlmostEqual(rep_ci["mixed_matrices_only"]["sapient_mean_probes"], 1.0)
+        with self.assertRaises(RuntimeError):
+            tg.evaluate_sapient_ordering(
+                [{"repo_id": "Org/Z", "language": "rust", "kill_matrix": {"matrix": {"u1": {"m1": "ASSERT_KILL"}, "u2": {"m1": "SURVIVED"}}}}],
+                {},
+                min_match_coverage=0.80,
+            )
 
 
 class TestTrainStudentV32(unittest.TestCase):
@@ -186,6 +203,98 @@ class TestTrainStudentV32(unittest.TestCase):
         self.assertIsNotNone(m.op_embedding.weight.grad)
         self.assertEqual(len(m.head_a_state_dict()), len(ess.expected_tensor_keys(2)))
         self.assertEqual(len(ess.expected_tensor_keys(12)), 114)
+
+    def test_build_site_dataset_groups_by_sut_and_joins_by_span(self) -> None:
+        self.assertAlmostEqual(ts.FUSION_Z_JITTER_SIGMA, 0.008)
+
+        class _DummyEnc(dict):
+            def __init__(self, data, seq_ids):
+                super().__init__(data)
+                self._seq_ids = seq_ids
+
+            def sequence_ids(self, _batch_idx=0):
+                return self._seq_ids
+
+        class _DummyTok:
+            cls_token_id = 101
+            sep_token_id = 102
+            pad_token_id = 0
+
+            def __call__(self, first, second=None, **kwargs):
+                def _tok_offsets(s):
+                    toks = s.split()
+                    offs = []
+                    pos = 0
+                    for t in toks:
+                        idx = s.index(t, pos)
+                        offs.append((idx, idx + len(t)))
+                        pos = idx + len(t)
+                    return toks, offs
+
+                t1, o1 = _tok_offsets(first or "")
+                ids = [101] + [200 + i for i in range(len(t1))] + [102]
+                tt = [0] * len(ids)
+                offs = [(0, 0)] + o1 + [(0, 0)]
+                seq_ids = [None] + [0] * len(t1) + [None]
+                if second is not None:
+                    t2, o2 = _tok_offsets(second)
+                    ids += [500 + i for i in range(len(t2))] + [102]
+                    tt += [1] * (len(t2) + 1)
+                    offs += o2 + [(0, 0)]
+                    seq_ids += [1] * len(t2) + [None]
+                return _DummyEnc(
+                    {"input_ids": ids, "token_type_ids": tt, "offset_mapping": offs},
+                    seq_ids,
+                )
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "x" * len(ids)
+
+        sut_code = "public int Calc(int x) {\n    return x + 1;\n}\n"
+        rec = _dummy_rec("Org/Repo", "csharp", "t1", "Assert.Equal(2, Calc(1));", sut_code, "src/Calc.cs")
+        pool_rows = [{"id": "org/repo::1", "repo_id": "Org/Repo", "language": "csharp", "record": rec}]
+        site_rows = [
+            {
+                "repo_id": "org/repo",
+                "language": "csharp",
+                "row_id": "org/repo::OtherSelector::m_1",
+                "test_id": "OtherSelector",
+                "sut_file": "src/Calc.cs",
+                "sut_span": [1, 10],
+                "sut_group_id": "grp_calc",
+                "mut_line": 2,
+                "mut_rel_line": 1,
+                "mut_char_span": [29, 42],
+                "op": "arith-flip",
+                "verdict": "SURVIVED",
+                "y_survived": 1,
+                "provenance": "matrix_e1",
+            },
+            {
+                "repo_id": "org/repo",
+                "language": "csharp",
+                "row_id": "org/repo::OtherSelector::m_2",
+                "test_id": "OtherSelector",
+                "sut_file": "src/Calc.cs",
+                "sut_span": [1, 10],
+                "sut_group_id": "grp_calc",
+                "mut_line": 2,
+                "mut_rel_line": 1,
+                "mut_char_span": [29, 42],
+                "op": "return-default",
+                "verdict": "KILLED",
+                "y_survived": 0,
+                "provenance": "matrix_e1",
+            },
+        ]
+        stats = {}
+        ds = ts._build_site_dataset(_DummyTok(), site_rows, pool_rows, 256, 64, 128, 512, stats_out=stats)
+        self.assertEqual(len(ds), 1)
+        self.assertEqual(ds[0]["row_id"], "grp_calc")
+        self.assertEqual(stats["matched_sites_total"], 2)
+        self.assertEqual(stats["matched_sites_by_lang"], {"csharp": 2})
+        self.assertEqual(stats["mixed_groups"], 1)
+        self.assertEqual({s["y"] for s in ds[0]["sites"]}, {0, 1})
 
     def test_fusion_bundle_smoothing_max_bin_and_deterministic_jitter(self) -> None:
         rows = []

@@ -66,7 +66,7 @@ OP_VOCAB = list(sh.OP_VOCAB)
 OP_EMB_DIM = 16
 SPAN_HIDDEN = 128
 FUSION_MAX_BIN = 64
-FUSION_Z_JITTER_SIGMA = 0.003
+FUSION_Z_JITTER_SIGMA = 0.008
 
 _RE_CSHARP_USING = re.compile(r"^(?:global\s+)?using\s+(?:static\s+)?[A-Za-z0-9_.\s=]+;\s*$")
 _RE_RUST_USE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;\s*$")
@@ -571,7 +571,70 @@ def _encode_twins(tok, twins, max_len, test_cap, sut_anchor, max_positions):
     return out
 
 
-def _build_site_dataset(tok, site_rows, pool_by_id, max_len, test_cap, sut_anchor, max_positions):
+_RE_TRAILING_SITE_SUFFIX = re.compile(r"::m_\d+$")
+
+
+def _norm_rel_path(path: str | None) -> str:
+    return str(path or "").replace("\\", "/").lstrip("./")
+
+
+def _build_site_dataset(
+    tok,
+    site_rows,
+    pool_rows_or_by_id,
+    max_len,
+    test_cap,
+    sut_anchor,
+    max_positions,
+    *,
+    smoke: bool = False,
+    stats_out: dict[str, Any] | None = None,
+):
+    if isinstance(pool_rows_or_by_id, dict):
+        pool_rows = list(pool_rows_or_by_id.values())
+        by_id: dict[str, dict[str, Any]] = {str(k): v for k, v in pool_rows_or_by_id.items()}
+    else:
+        pool_rows = list(pool_rows_or_by_id)
+        by_id = {str(r["id"]): r for r in pool_rows if r.get("id") is not None}
+
+    by_repo_sel: dict[tuple[str, str], dict[str, Any]] = {}
+    by_repo_sut_span: dict[tuple[str, str, tuple[int, int]], dict[str, Any]] = {}
+    by_repo_sut_sym: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def _has_sut_code(r: dict[str, Any]) -> bool:
+        rec = r.get("record") or {}
+        return any(str(s.get("code") or "").strip() for s in (rec.get("resolved_sut") or []) if isinstance(s, dict))
+
+    def _prefer_put(table: dict, key, row: dict[str, Any]) -> None:
+        cur = table.get(key)
+        if cur is None or (not _has_sut_code(cur) and _has_sut_code(row)):
+            table[key] = row
+
+    for r in pool_rows:
+        rec = r.get("record") if isinstance(r.get("record"), dict) else {}
+        repo_lo = str(r.get("repo_id") or rec.get("repo_id") or "").lower()
+        if not repo_lo:
+            continue
+        for raw_k in (rec.get("test_selector"), rec.get("test_id"), r.get("test_id")):
+            ks = str(raw_k or "").strip()
+            if ks:
+                _prefer_put(by_repo_sel, (repo_lo, ks), r)
+        sut_file = _norm_rel_path(rec.get("sut_file_path"))
+        sp = rec.get("sut_line_span")
+        if sut_file and isinstance(sp, (list, tuple)) and len(sp) == 2:
+            span_key = (int(sp[0]), int(sp[1]))
+            _prefer_put(by_repo_sut_span, (repo_lo, sut_file, span_key), r)
+        for s_entry in rec.get("resolved_sut") or []:
+            if not isinstance(s_entry, dict):
+                continue
+            sp_path = _norm_rel_path(s_entry.get("path")) or sut_file
+            sp_s = s_entry.get("line_span")
+            if sp_path and isinstance(sp_s, (list, tuple)) and len(sp_s) == 2:
+                _prefer_put(by_repo_sut_span, (repo_lo, sp_path, (int(sp_s[0]), int(sp_s[1]))), r)
+            sym = str(s_entry.get("symbol") or "").strip()
+            if sp_path and sym:
+                _prefer_put(by_repo_sut_sym, (repo_lo, sp_path, sym), r)
+
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     keep_real = sh._is_real_e1_pool(site_rows)
     for site in site_rows:
@@ -580,13 +643,57 @@ def _build_site_dataset(tok, site_rows, pool_by_id, max_len, test_cap, sut_ancho
         verdict = str(site.get("verdict") or "").strip().upper()
         if verdict not in ("SURVIVED", "KILLED"):
             continue
-        grouped[str(site.get("row_id"))].append(site)
+        gid = str(site.get("sut_group_id") or site.get("row_id"))
+        grouped[gid].append(site)
 
     dataset: list[dict[str, Any]] = []
-    for row_id, sites in grouped.items():
-        if row_id not in pool_by_id:
+    matched_sites_by_lang: Counter[str] = Counter()
+    matched_groups = 0
+    mixed_groups = 0
+    for gid, sites in grouped.items():
+        pool_row = None
+        for site in sites:
+            raw_rid = str(site.get("row_id") or "")
+            if raw_rid in by_id:
+                pool_row = by_id[raw_rid]
+                break
+        if pool_row is None:
+            for site in sites:
+                repo_lo = str(site.get("repo_id") or "").lower()
+                if not repo_lo:
+                    continue
+                stripped_rid = _RE_TRAILING_SITE_SUFFIX.sub("", str(site.get("row_id") or ""))
+                for cand in (site.get("test_id"), stripped_rid):
+                    cs = str(cand or "").strip()
+                    if not cs:
+                        continue
+                    if (repo_lo, cs) in by_repo_sel:
+                        pool_row = by_repo_sel[(repo_lo, cs)]
+                        break
+                    if "::" in cs:
+                        tail = cs.split("::", 1)[1]
+                        if (repo_lo, tail) in by_repo_sel:
+                            pool_row = by_repo_sel[(repo_lo, tail)]
+                            break
+                if pool_row is not None:
+                    break
+        if pool_row is None:
+            for site in sites:
+                repo_lo = str(site.get("repo_id") or "").lower()
+                sf = _norm_rel_path(site.get("sut_file"))
+                sp = site.get("sut_span")
+                if repo_lo and sf and isinstance(sp, (list, tuple)) and len(sp) == 2:
+                    key = (repo_lo, sf, (int(sp[0]), int(sp[1])))
+                    if key in by_repo_sut_span:
+                        pool_row = by_repo_sut_span[key]
+                        break
+                sym = str(site.get("sut_symbol") or "").strip()
+                if repo_lo and sf and sym and (repo_lo, sf, sym) in by_repo_sut_sym:
+                    pool_row = by_repo_sut_sym[(repo_lo, sf, sym)]
+                    break
+        if pool_row is None:
             continue
-        pool_row = pool_by_id[row_id]
+
         rec = pool_row["record"]
         enc = encode_anchored_pair(
             tok,
@@ -609,16 +716,30 @@ def _build_site_dataset(tok, site_rows, pool_by_id, max_len, test_cap, sut_ancho
                 "op": str(site.get("op") or ""),
                 "y": y,
             })
+        lang = str(pool_row["language"]).lower()
+        ys = {m["y"] for m in mapped}
+        is_mixed = (0 in ys and 1 in ys)
+        matched_groups += 1
+        matched_sites_by_lang[lang] += len(mapped)
+        if is_mixed:
+            mixed_groups += 1
+        if not is_mixed and not (smoke and len(mapped) >= 2):
+            continue
         dataset.append({
-            "row_id": row_id,
+            "row_id": gid,
             "repo_id": pool_row["repo_id"],
-            "language": str(pool_row["language"]).lower(),
+            "language": lang,
             "input_ids": enc["input_ids"],
             "token_type_ids": enc["token_type_ids"],
             "position_ids": enc["position_ids"],
             "length": enc["length"],
             "sites": mapped,
         })
+    if stats_out is not None:
+        stats_out["matched_groups"] = matched_groups
+        stats_out["mixed_groups"] = mixed_groups
+        stats_out["matched_sites_total"] = int(sum(matched_sites_by_lang.values()))
+        stats_out["matched_sites_by_lang"] = dict(sorted(matched_sites_by_lang.items()))
     return dataset
 
 
@@ -874,9 +995,29 @@ def export_v32_bundle(
     tok_out = out_dir / "tokenizer.json"
     shutil.copyfile(hf_snap / "tokenizer.json", tok_out)
 
-    # 4. Score Head A in FP32 (CPU) and FP16 (CUDA if available else CPU) for fusion + parity
+    # 4. Reload quantized student.safetensors (exact exported weights) before fitting fusion & parity oracle.
+    from safetensors.torch import load_file as load_safetensors
+    orig_device = next(model.parameters()).device
+    orig_dtype = next(model.parameters()).dtype
+    q_state = load_safetensors(str(student_out), device="cpu")
+    q_model_cpu = MultiTaskStudentV32(
+        backbone=NomicBertModel(model.backbone.config),
+        op_vocab=model.op_vocab,
+        op_dim=model.op_dim,
+        span_hidden=model.span_hidden,
+        prior_table=model.prior_table,
+    )
+    missing_q, unexpected_q = q_model_cpu.load_state_dict(q_state, strict=False)
+    if unexpected_q:
+        raise RuntimeError(f"unexpected keys reloading student.safetensors: {unexpected_q}")
+    bad_missing = [k for k in missing_q if k.startswith(("backbone.", "head."))]
+    if bad_missing:
+        raise RuntimeError(f"missing Head-A keys reloading student.safetensors: {bad_missing}")
+
     pad_id = int(tok.pad_token_id or 0)
-    z_all = _score_head_a_items(model, fusion_encoded, device, args.dtype, args.batch, pad_id, args.max_len)
+    fp16_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    q_eval = q_model_cpu.to(device=fp16_dev, dtype=target_dtype).eval()
+    z_all = _score_head_a_items(q_eval, fusion_encoded, fp16_dev, args.dtype, args.batch, pad_id, args.max_len)
 
     cascade_cfg = None
     if args.cascade_config and Path(args.cascade_config).is_file():
@@ -907,18 +1048,14 @@ def export_v32_bundle(
     manifest_out = out_dir / "manifest.json"
     manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    # 6. Parity fixture
+    # 6. Parity fixture against the reloaded student.safetensors weights (separating cast rounding from runtime).
     parity_idxs = _select_parity_rows(fusion_rows, fusion_encoded, per_lang=2 if smoke else 8, max_total=8 if smoke else 32)
     parity_items = [fusion_encoded[i] for i in parity_idxs]
 
-    orig_device = next(model.parameters()).device
-    orig_dtype = next(model.parameters()).dtype
-    model_cpu = model.to(device=torch.device("cpu"), dtype=torch.float32).eval()
-    z_fp32 = _score_head_a_items(model_cpu, parity_items, torch.device("cpu"), "fp32", 4, pad_id, args.max_len)
-
-    fp16_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    model_fp16 = model.to(device=fp16_dev, dtype=torch.float16).eval()
-    z_fp16 = _score_head_a_items(model_fp16, parity_items, fp16_dev, "fp16", 4, pad_id, args.max_len)
+    q_fp16_scores = _score_head_a_items(q_eval, parity_items, fp16_dev, "fp16", 4, pad_id, args.max_len)
+    q_cpu_fp32 = q_model_cpu.to(device=torch.device("cpu"), dtype=torch.float32).eval()
+    z_fp32 = _score_head_a_items(q_cpu_fp32, parity_items, torch.device("cpu"), "fp32", 4, pad_id, args.max_len)
+    z_fp16 = q_fp16_scores
 
     model.to(device=orig_device, dtype=orig_dtype)
 
@@ -1214,10 +1351,45 @@ def main(argv: list[str] | None = None) -> int:
         twin_enc_by_id = _encode_twins(tok, twins_kept, args.max_len, args.test_cap, args.sut_anchor, max_pos)
 
     site_dataset: list[dict[str, Any]] = []
+    site_stats: dict[str, Any] = {}
     if args.site_pool:
         raw_sites = _load_jsonl(args.site_pool)
-        train_by_id = {str(r["id"]): r for r in train_rows}
-        site_dataset = _build_site_dataset(tok, raw_sites, train_by_id, args.max_len, args.test_cap, args.sut_anchor, max_pos)
+        train_repos = {str(r["repo_id"]).lower() for r in train_rows}
+        # Include MIXED (y=None) rows strictly from train_repos for full SUT-level Head-B matching (never canary_repos).
+        all_raw_stage1 = _load_jsonl(args.stage1_pool)
+        site_match_rows = [
+            {
+                "id": str(raw.get("id") or (raw.get("record") or {}).get("id") or ""),
+                "test_id": str(raw.get("test_id") or (raw.get("record") or {}).get("test_id") or ""),
+                "repo_id": str(raw.get("repo_id") or (raw.get("record") or {}).get("repo_id") or ""),
+                "language": str(raw.get("language") or (raw.get("record") or {}).get("language") or "").lower(),
+                "record": raw.get("record") if isinstance(raw.get("record"), dict) else raw,
+            }
+            for raw in all_raw_stage1
+            if str(raw.get("repo_id") or (raw.get("record") or {}).get("repo_id") or "").lower() in train_repos
+        ]
+        site_dataset = _build_site_dataset(
+            tok,
+            raw_sites,
+            site_match_rows,
+            args.max_len,
+            args.test_cap,
+            args.sut_anchor,
+            max_pos,
+            smoke=is_smoke,
+            stats_out=site_stats,
+        )
+        print(
+            f"[site-join] matched_sites={site_stats.get('matched_sites_total', 0)} "
+            f"by_lang={site_stats.get('matched_sites_by_lang', {})} "
+            f"matched_groups={site_stats.get('matched_groups', 0)} "
+            f"mixed_groups={site_stats.get('mixed_groups', 0)}",
+            flush=True,
+        )
+        if not is_smoke and site_stats.get("matched_sites_total", 0) < 3000:
+            raise SystemExit(
+                f"Head-B site join too low: matched_sites_total={site_stats.get('matched_sites_total', 0)} < 3000"
+            )
         if is_smoke:
             site_dataset = site_dataset[:2]
     elif is_smoke:
@@ -1267,6 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
         "canary_rows": len(canary_rows),
         "twins_used": len(twins_kept),
         "site_rows_used": len(site_dataset),
+        "site_join_stats": site_stats,
         "languages": lang_counts,
         "train": train_stats,
         "export": export_summary,
