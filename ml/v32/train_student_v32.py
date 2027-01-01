@@ -67,7 +67,7 @@ OP_EMB_DIM = 16
 SPAN_HIDDEN = 128
 FUSION_MAX_BIN = 64
 FUSION_Z_JITTER_SIGMA = 0.008
-GUARDED_BLOCK_LANGUAGES = frozenset({"rust", "csharp", "python"})
+GUARDED_BLOCK_LANGUAGES = frozenset({"rust", "csharp", "python", "typescript"})
 
 _RE_CSHARP_USING = re.compile(r"^(?:global\s+)?using\s+(?:static\s+)?[A-Za-z0-9_.\s=]+;\s*$")
 _RE_RUST_USE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;\s*$")

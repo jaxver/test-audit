@@ -1750,13 +1750,26 @@ fn report_mode_with_findings(
     0
 }
 
+fn non_python_no_assert_findings(root: &Path, records: &[dump::DumpRecord]) -> Result<Vec<Finding>, ToolError> {
+    if !records.iter().any(|r| r.language != "python") {
+        return Ok(Vec::new());
+    }
+    let all_files = test_audit::discover::discover_all_files(root)?;
+    let mut out = test_audit::no_assert_cs::find_cs_no_assert(root, records, &all_files);
+    out.extend(test_audit::no_assert_rs_ts::find_rs_ts_no_assert(root, records, &all_files));
+    Ok(out)
+}
+
 fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool, diff_state: Option<&DiffState>) -> Result<i32, ToolError> {
     let candidates: Vec<String> = if let Some(ps) = paths {
         ps.iter().filter(|p| in_scope(p)).cloned().collect()
     } else {
         discover(root)?
     };
-    let (found, tests) = scan_paths(root, &candidates)?;
+    let (mut found, tests) = scan_paths(root, &candidates)?;
+    if let Some(ds) = diff_state {
+        found.extend(non_python_no_assert_findings(root, &ds.records)?);
+    }
     let weakening = diff_state.map(|d| d.assertion_weakening.as_slice());
     let deleted = diff_state.map(|d| d.deleted_tests.as_slice());
     Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, 0, &HashMap::new(), None, None, false, weakening, deleted))
@@ -2248,6 +2261,15 @@ fn run_report_with_model(
     for r in &records {
         span_by_test.insert((r.file_path.clone(), r.test_id.clone()), r.span[0]);
     }
+    let no_assert_recs: Vec<dump::DumpRecord> = match &selected_keys {
+        Some(sk) => records
+            .iter()
+            .filter(|r| sk.contains(&(r.file_path.clone(), r.test_id.clone())))
+            .cloned()
+            .collect(),
+        None => records.clone(),
+    };
+    found.extend(non_python_no_assert_findings(root, &no_assert_recs)?);
     for r in &results {
         if let Some(sk) = &selected_keys {
             if !sk.contains(&(r.file_path.clone(), r.test_id.clone())) {

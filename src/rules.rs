@@ -14,6 +14,9 @@ pub const HINTS: &[(&str, &str)] = &[
     ("py-source-grep", "the test reads source text instead of running it; run the code and assert what it does"),
     ("py-xfail-non-strict", "set strict=True, or the marker passes whether or not the bug is fixed"),
     ("py-no-assert", "nothing can fail this test; assert the outcome, or delete it"),
+    ("cs-no-assert", "nothing can fail this test; assert the outcome, or delete it"),
+    ("rs-no-assert", "nothing can fail this test; assert the outcome, or delete it"),
+    ("ts-no-assert", "nothing can fail this test; assert the outcome, or delete it"),
     ("py-weak-only", "assert the exact value instead of non-null, type or non-empty, or delete the test"),
     ("model-defect", "the model flagged this test as likely defective"),
     ("verified-defect", "targeted mutation survived with zero assertion kills; assert the behavior that changed"),
@@ -25,7 +28,7 @@ pub fn hint_for(rule: &str) -> &'static str {
 
 pub fn category_for(rule: &str) -> Option<&'static str> {
     match rule {
-        "py-cannot-fail" | "py-source-grep" | "py-no-assert" => Some("no-outcome"),
+        "py-cannot-fail" | "py-source-grep" | "py-no-assert" | "cs-no-assert" | "rs-no-assert" | "ts-no-assert" => Some("no-outcome"),
         "py-weak-only" => Some("weak-assertion"),
         "py-xfail-non-strict" => Some("hygiene"),
         _ => None,
@@ -33,7 +36,10 @@ pub fn category_for(rule: &str) -> Option<&'static str> {
 }
 
 pub fn is_report_only(rule: &str) -> bool {
-    rule == "py-no-assert" || rule == "py-weak-only" || rule == "model-defect" || rule == "verified-defect"
+    matches!(
+        rule,
+        "py-no-assert" | "cs-no-assert" | "rs-no-assert" | "ts-no-assert" | "py-weak-only" | "model-defect" | "verified-defect"
+    )
 }
 
 pub fn is_blocking_rule(rule: &str) -> bool {

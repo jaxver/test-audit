@@ -677,7 +677,7 @@ class TestHarvestRealSites(unittest.TestCase):
                 summary = hrs.harvest_repos(
                     repos, "python",
                     out_path=out_path, done_file=done_file, work_root=work_root,
-                    clone_fn=clone_fn, mutator_fn=mutator_fn, workers=1,
+                    clone_fn=clone_fn, mutator_fn=mutator_fn, workers=1, min_free_gib=0.0,
                 )
             self.assertEqual(summary["rows_emitted"], 1)
             lines = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -1017,7 +1017,7 @@ class TestFinalBlockerFixes(unittest.TestCase):
             with mock.patch.object(hrs, "_resolve_py_venv", side_effect=fake_resolve):
                 summary = hrs.harvest_repos(
                     repos, "python", out_path=tmp_path / "o.jsonl", work_root=tmp_path / "w",
-                    workers=2, clone_fn=fake_clone, mutator_fn=fake_mut,
+                    workers=2, clone_fn=fake_clone, mutator_fn=fake_mut, min_free_gib=0.0,
                 )
             self.assertEqual(calls["n"], 1)
             self.assertEqual(summary["repos_done"], 2)

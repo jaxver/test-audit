@@ -346,6 +346,7 @@ class TestTrainStudentV32(unittest.TestCase):
         self.assertEqual(bundle["tau_by_language"]["csharp"]["tau_block"], 1.01)
         self.assertEqual(bundle["tau_by_language"]["rust"]["tau_block"], 1.01)
         self.assertEqual(bundle["tau_by_language"]["python"]["tau_block"], 1.01)
+        self.assertEqual(bundle["tau_by_language"]["typescript"]["tau_block"], 1.01)
 
 
 if __name__ == "__main__":
