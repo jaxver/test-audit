@@ -9,18 +9,35 @@ use test_audit::dump;
 use test_audit::model::{evaluate as evaluate_model_endpoint, ModelFinding, ReasonTag};
 use test_audit::rules::*;
 use test_audit::verify::{format_surviving_diffs, run_verify, summary_line, SacCounts, SurvivingDiff, VerifyConfig, VerifyItem, VerifyResponse};
+use test_audit::gate::{run_gate, GateConfig};
+use test_audit::gate_report::OutputFormat;
 use test_audit::harden::{build_harden_report, HardenReport};
 use test_audit::neural::{self, CascadeConfig, ModelTier, DEFAULT_NEURAL_VERSION};
 use test_audit::rollup::{RollupConfig, RollupReport};
 use rayon::prelude::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subcommand {
+    Default,
+    Gate,
+    Triage,
+}
+
+impl Default for Subcommand {
+    fn default() -> Self {
+        Subcommand::Default
+    }
+}
+
 #[derive(Default)]
 struct Args {
+    subcommand: Subcommand,
     files: Vec<String>,
     root: PathBuf,
     baseline: String,
     check: bool,
     json: bool,
+    format: Option<OutputFormat>,
     explain: bool,
     update_baseline: bool,
     allow_new: bool,
@@ -50,6 +67,7 @@ struct Args {
     include_reverse_deps: bool,
     max_reverse_dep_files: usize,
     suite_rollup: bool,
+    no_suite_rollup: bool,
     rollup_min_siblings: usize,
     rollup_min_field_cov: f64,
     rollup_min_branch_pressure: f64,
@@ -57,10 +75,17 @@ struct Args {
     matrix_mode: bool,
     base_ref: Option<String>,
     harden_json: Option<PathBuf>,
+    max_diff_mutants: usize,
+    gate_budget_ms: u64,
+    strict_cone: bool,
+    max_test_targets: usize,
+    exclude_e2e: bool,
+    language_filter: Option<String>,
+    no_exec: bool,
 }
 
 fn usage_error(msg: &str) -> ! {
-    eprintln!("usage: test-audit [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup] [--diff REF|staged] [--include-reverse-deps] [--max-reverse-dep-files N] [--verify] [--show-unverified-audit] [--harden-json PATH] [files ...]");
+    eprintln!("usage: test-audit [gate|triage] [-h] [--root ROOT] [--baseline BASELINE] [--check] [--json] [--format text|json|agent-compact] [--update-baseline] [--allow-new] [--model-bundle PATH|auto] [--model-tier fast|cascade|deep] [--neural-model-dir DIR] [--suite-rollup|--no-suite-rollup] [--diff REF|staged] [--max-diff-mutants N] [--gate-budget-ms MS] [--strict-cone] [--max-test-targets N] [--exclude-e2e] [--include-reverse-deps] [--max-reverse-dep-files N] [--verify] [--show-unverified-audit] [--harden-json PATH] [files ...]");
     eprintln!("error: {}", msg);
     std::process::exit(2);
 }
@@ -127,9 +152,21 @@ fn parse_args() -> Args {
         rollup_min_siblings: 2,
         rollup_min_field_cov: 0.75,
         rollup_min_branch_pressure: 0.50,
+        max_diff_mutants: 25,
+        gate_budget_ms: 60_000,
+        max_test_targets: 64,
         ..Default::default()
     };
     let mut i = 0;
+    if let Some(first) = raw.first() {
+        if first == "gate" {
+            args.subcommand = Subcommand::Gate;
+            i = 1;
+        } else if first == "triage" {
+            args.subcommand = Subcommand::Triage;
+            i = 1;
+        }
+    }
     while i < raw.len() {
         let a = &raw[i];
         let mut take_val = |name: &str| -> String {
@@ -236,6 +273,38 @@ fn parse_args() -> Args {
             args.verify_cache = Some(PathBuf::from(v));
         } else if a == "--suite-rollup" {
             args.suite_rollup = true;
+        } else if a == "--no-suite-rollup" {
+            args.no_suite_rollup = true;
+        } else if a == "--format" {
+            let v = take_val("--format");
+            args.format = Some(OutputFormat::parse(&v).unwrap_or_else(|e| usage_error(&e.0)));
+        } else if let Some(v) = a.strip_prefix("--format=") {
+            args.format = Some(OutputFormat::parse(v).unwrap_or_else(|e| usage_error(&e.0)));
+        } else if a == "--max-diff-mutants" {
+            let v = take_val("--max-diff-mutants");
+            args.max_diff_mutants = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --max-diff-mutants"));
+        } else if let Some(v) = a.strip_prefix("--max-diff-mutants=") {
+            args.max_diff_mutants = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --max-diff-mutants"));
+        } else if a == "--gate-budget-ms" {
+            let v = take_val("--gate-budget-ms");
+            args.gate_budget_ms = v.parse::<u64>().unwrap_or_else(|_| usage_error("invalid integer value for --gate-budget-ms"));
+        } else if let Some(v) = a.strip_prefix("--gate-budget-ms=") {
+            args.gate_budget_ms = v.parse::<u64>().unwrap_or_else(|_| usage_error("invalid integer value for --gate-budget-ms"));
+        } else if a == "--strict-cone" {
+            args.strict_cone = true;
+        } else if a == "--max-test-targets" {
+            let v = take_val("--max-test-targets");
+            args.max_test_targets = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --max-test-targets"));
+        } else if let Some(v) = a.strip_prefix("--max-test-targets=") {
+            args.max_test_targets = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --max-test-targets"));
+        } else if a == "--exclude-e2e" {
+            args.exclude_e2e = true;
+        } else if a == "--language" {
+            args.language_filter = Some(take_val("--language"));
+        } else if let Some(v) = a.strip_prefix("--language=") {
+            args.language_filter = Some(v.to_string());
+        } else if a == "--no-exec" {
+            args.no_exec = true;
         } else if a == "--rollup-min-siblings" {
             let v = take_val("--rollup-min-siblings");
             args.rollup_min_siblings = v.parse::<usize>().unwrap_or_else(|_| usage_error("invalid integer value for --rollup-min-siblings"));
@@ -1775,8 +1844,105 @@ fn report_mode(root: &Path, paths: Option<&[String]>, as_json: bool, diff_state:
     Ok(report_mode_with_findings(candidates.len(), tests, &found, as_json, None, 0, &HashMap::new(), None, None, false, weakening, deleted))
 }
 
+fn run_gate_cli(root: &Path, args: &Args) -> i32 {
+    let diff_ref = args
+        .diff
+        .as_deref()
+        .or(args.base_ref.as_deref())
+        .unwrap_or("HEAD");
+    if args.diff_committed_only && diff_ref == "staged" {
+        usage_error("--diff-committed-only cannot be combined with --diff staged");
+    }
+    let staged = diff_ref == "staged";
+    // Short-circuit cleanly when no supported source files changed (and still validate base ref!).
+    let changed = match test_audit::diff::collect_changed(root, diff_ref, staged, args.diff_committed_only) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR {}", e);
+            return 2;
+        }
+    };
+    let deleted_files = match test_audit::diff::collect_deleted_files(root, diff_ref, staged, args.diff_committed_only) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("ERROR {}", e);
+            return 2;
+        }
+    };
+    let fmt = match args.format {
+        Some(f) => f,
+        None if args.json => OutputFormat::Json,
+        None if args.subcommand == Subcommand::Gate => OutputFormat::AgentCompact,
+        None => OutputFormat::Text,
+    };
+    let any_source = changed
+        .keys()
+        .chain(deleted_files.iter())
+        .any(|p| in_scope(p) || test_audit::diff::is_source_file(p));
+    if !any_source {
+        match fmt {
+            OutputFormat::Text => println!("0 impacted tests"),
+            OutputFormat::AgentCompact => {
+                println!("[PASS] gate ok: diff_sites=0/0 killed (0 arid_suppressed, 0 out_of_scope_warn), delta_tests=0 ok, wall=0ms");
+            }
+            OutputFormat::Json => {
+                let empty = test_audit::gate_report::GateReport {
+                    site_results: Vec::new(),
+                    delta_test_results: Vec::new(),
+                    contract_violations: Vec::new(),
+                    contract_renames: Vec::new(),
+                    assertion_weakening: Vec::new(),
+                    deleted_tests: Vec::new(),
+                    arid_suppressed: 0,
+                    wall_ms: 0,
+                    strict_cone: args.strict_cone,
+                    diagnostics: Vec::new(),
+                };
+                if let Ok(s) = empty.to_json_pretty() {
+                    println!("{}", s);
+                }
+            }
+        }
+        return 0;
+    }
+    let cfg = GateConfig {
+        base_ref: diff_ref.to_string(),
+        staged,
+        committed_only: args.diff_committed_only,
+        max_diff_mutants: args.max_diff_mutants,
+        gate_budget_ms: args.gate_budget_ms,
+        strict_cone: args.strict_cone,
+        max_test_targets: args.max_test_targets,
+        exclude_e2e: args.exclude_e2e,
+        language_filter: args.language_filter.clone(),
+        site_ranker_path: args.site_model.clone(),
+        python_override: None,
+        no_exec: args.no_exec,
+    };
+    match run_gate(root, &cfg) {
+        Ok(report) => {
+            match fmt {
+                OutputFormat::AgentCompact => println!("{}", report.format_agent_compact()),
+                OutputFormat::Text => println!("{}", report.format_text()),
+                OutputFormat::Json => match report.to_json_pretty() {
+                    Ok(s) => println!("{}", s),
+                    Err(e) => {
+                        eprintln!("ERROR {}", e);
+                        return 2;
+                    }
+                },
+            }
+            report.exit_code()
+        }
+        Err(e) => {
+            eprintln!("ERROR {}", e);
+            2
+        }
+    }
+}
+
 fn run() -> i32 {
-    let args = parse_args();
+    let mut args = parse_args();
     if args.reextract_records {
         return match reextract_mode() {
             Ok(code) => code,
@@ -1793,6 +1959,34 @@ fn run() -> i32 {
         usage_error("--root must be an existing directory");
     }
     let root = fs::canonicalize(&args.root).unwrap_or_else(|_| args.root.clone());
+
+    // Milestone 4.4 CLI cutover:
+    // - `test-audit gate` always runs the deterministic changelist-scoped gate without loading ML weights.
+    // - `--diff` + `--check` (without `triage` or explicit v3 static/verify flags) invokes `gate` by default.
+    // - `test-audit triage` retains v3.2.1 static scoring with `--suite-rollup` ON by default (`--no-suite-rollup` opt-out).
+    let has_legacy_v3_flags = args.model_bundle.is_some()
+        || args.model_tier.is_some()
+        || args.model_endpoint.is_some()
+        || args.verify
+        || args.include_reverse_deps
+        || args.diff_strict_sut
+        || args.suite_rollup;
+    let invoke_gate = args.subcommand == Subcommand::Gate
+        || (args.subcommand == Subcommand::Default
+            && args.diff.is_some()
+            && args.check
+            && !has_legacy_v3_flags);
+    if invoke_gate {
+        return run_gate_cli(&root, &args);
+    }
+    if args.subcommand == Subcommand::Triage {
+        if !args.no_suite_rollup {
+            args.suite_rollup = true;
+        }
+        if args.model_bundle.is_none() && args.model_tier.is_none() && args.model_endpoint.is_none() {
+            args.model_bundle = Some(PathBuf::from("auto"));
+        }
+    }
     if Path::new(&args.baseline).is_absolute() {
         // join semantics handle this
     }

@@ -998,8 +998,13 @@ pub fn detect_assertion_weakening(
         {
             reasons.push("prod_to_mock_bypass".to_string());
         }
+        let base_uncond =
+            base_a.saturating_sub(base.taint_signals.guarded_or_unawaited_assert_count);
+        let head_uncond =
+            head_a.saturating_sub(head.taint_signals.guarded_or_unawaited_assert_count);
         if head.taint_signals.guarded_or_unawaited_assert_count
             > base.taint_signals.guarded_or_unawaited_assert_count
+            && head_uncond < base_uncond
         {
             reasons.push("assertion_guarded_or_unawaited".to_string());
         }
@@ -1517,6 +1522,13 @@ mod tests {
         h.taint_signals.guarded_or_unawaited_assert_count = 1;
         let d = detect_assertion_weakening(&[b], &[h]);
         assert!(d[0].reasons.contains(&"assertion_guarded_or_unawaited".to_string()), "{:?}", d);
+
+        // Adding new guarded assertions while keeping all existing unconditional assertions intact
+        // must not fire assertion_guarded_or_unawaited.
+        let b_grow = rec("t6_grow", 12, base_code);
+        let mut h_grow = rec("t6_grow", 29, base_code);
+        h_grow.taint_signals.guarded_or_unawaited_assert_count = 5;
+        assert!(detect_assertion_weakening(&[b_grow], &[h_grow]).is_empty());
     }
 
     #[test]

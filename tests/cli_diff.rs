@@ -164,9 +164,9 @@ fn diff_sut_modified_advisory_then_strict() {
     .unwrap();
     commit_all(&dir, "base");
     fs::write(dir.join("src/calc.py"), "def compute(x):\n    return x + 2\n").unwrap();
-    // Default --diff scopes to PR-touched tests only (skips transitive reverse-dep fan-out).
+    // Default triage --diff scopes to PR-touched tests only (skips transitive reverse-dep fan-out).
     let out_default = Command::new(bin())
-        .args(["--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
+        .args(["triage", "--root", dir.to_str().unwrap(), "--diff", "HEAD", "--check"])
         .output()
         .unwrap();
     let stdout_default = String::from_utf8_lossy(&out_default.stdout);

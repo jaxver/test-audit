@@ -4,9 +4,12 @@
 
 Part of [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack).
 
-A fast, deterministic Rust CLI for structural test-quality auditing across **Python, C#, TypeScript/TSX, and Rust**. It combines AST static rules, intra-function taint and checked-coverage field slicing, a packaged zero-Python v3.2 Stage-1 GBDT bundle, diff-scoped assertion-weakening checks, optional dynamic micro-mutation verification (`--verify`) backed by a pure-Rust Stage-3 mutant ranker, and optional `candle` neural scoring (`--model-tier cascade|deep`).
+A fast, deterministic Rust CLI for structural and changelist-scoped test-quality auditing across **Python, C#, TypeScript/TSX, and Rust**. It provides two primary workflows:
 
-It never reads test names, comments, or formatting, and neither imports nor runs scanned tests unless you explicitly pass `--verify`.
+- **`test-audit gate` (v4.0):** deterministic, changelist-scoped verification over diff hunks ($\Delta S \cup \Delta T$) without loading Stage-1 GBDT or neural weights. Combines arid-node filtering, 1-mutant-per-line site selection (`models/v32_site_ranker_bundle.json`), workspace dependency-cone analysis, single-build per-language schemata + warm `(S, A, C)` probing, two-class Claim-vs-Trace contract checks, anti-gaming rename guards, and `--format agent-compact` proof output.
+- **`test-audit triage` (v3.2.1):** cold, no-build repository backlog ranking combining AST static rules, intra-function taint and checked-coverage field slicing, `--suite-rollup` (default ON under `triage`), a packaged zero-Python Stage-1 GBDT bundle, optional dynamic micro-mutation verification (`--verify`), and optional `candle` neural scoring (`--model-tier cascade|deep`).
+
+Static `triage` and default rule scans never import or run scanned tests unless you invoke `gate` or pass `--verify`.
 
 ## Build & Run
 
@@ -38,20 +41,31 @@ No external server, PyTorch runtime, or scratch directory is required:
 | `models/v3_site_ranker_bundle.json` | `202.7 KiB` | Legacy Stage-3 ranker fallback (`0.25 * site_gbdt_native + 0.75 * op_freq`). |
 
 ```sh
-# Zero-Python Stage-1 triage with lazy TreeSHAP reasons
-test-audit --root /path/to/project --model-bundle auto --check --explain
+# v4.0 changelist-scoped deterministic gate (also default when --diff + --check are combined)
+test-audit gate --root /path/to/project --diff origin/main --format agent-compact
+test-audit gate --root /path/to/project --diff staged --max-diff-mutants 25 --gate-budget-ms 60000
 
-# Repo-wide static audit (recommended): --suite-rollup credits suite-level checked coverage
-# (field slices + field_cov_defined guard), cutting single-test false positives on real suites
-test-audit --root /path/to/project --model-bundle auto --suite-rollup --json
+# v3.2.1 cold static repository triage (--suite-rollup is ON by default; --no-suite-rollup opts out)
+test-audit triage --root /path/to/project --model-bundle auto --json
+test-audit triage --root /path/to/project --model-bundle auto --check --explain
 
-# Diff-scoped check: changed tests, impacted SUTs, and BASE->HEAD assertion weakening
-test-audit --root /path/to/project --diff origin/main --json
+# Diff-scoped static triage: changed tests, impacted SUTs, and BASE->HEAD assertion weakening
+test-audit triage --root /path/to/project --diff origin/main --json
 test-audit --root /path/to/project --diff staged --check --allow-new
 
 # Stage-3 dynamic micro-mutation referee + RIPR-guided hardening payload
-test-audit --root /path/to/project --model-bundle auto --verify --harden-json harden.json --check
+test-audit triage --root /path/to/project --model-bundle auto --verify --harden-json harden.json --check
 ```
+
+## Changelist-Scoped Verification Gate (`test-audit gate`)
+
+`test-audit gate` (also invoked automatically when `--diff` and `--check` are passed without `triage` or explicit v3 static/verify flags) verifies only changed production hunks ($\Delta S$) and touched tests/helpers ($\Delta T$) without loading Stage-1 GBDT or `student.safetensors` weights:
+
+1. **Bidirectional $\Delta S \cup \Delta T$ slicing & arid filtering:** extracts changed executable AST nodes in $\Delta S$, suppresses logging/telemetry, capacity hints, formatting plumbing, defensive tautologies, and clock/ID fallbacks, tags `DefensiveGuard` sites (crediting guarded exception fallthroughs as `AssertKill`), and picks at most one mutant per changed line ranked by `models/v32_site_ranker_bundle.json` (capped by `--max-diff-mutants`, default `25`).
+2. **Sibling-inclusive dependency cone:** traces untouched sibling tests inside touched test files plus reverse-dependent test targets (`--max-test-targets`, `--exclude-e2e`). Zero-reach sites block as `UNCOVERED_IN_SCOPED_SUITE` only when the cone is complete, and warn as `UNCOVERED_OUTSIDE_SCOPE` when targets were omitted (upgradeable via `--strict-cone`).
+3. **Single-build per-language runners:** pre-pool single-threaded Python 3.12+ fork zygote (`ml/zygote_py.py`, PEP 669 `sys.monitoring` trace + `PrewarmedSpawnPool` fallback), Rust `shm` bitmap + `posix_spawn`, direct `.NET 10/11` xunit.v3/MTP runner with two-tier CLR state isolation (`TA_MUTANT_ID=0` canary poison detection on stateless assemblies; isolated process execution on UI/stateful assemblies), and warm TypeScript/Vitest host. Bounded by `--gate-budget-ms` (default `60000` post-build); unprobed tail sites degrade to advisory `VERIFICATION_INCONCLUSIVE`.
+4. **Deterministic delta-T & contract checks:** enforces 4-language `CANNOT_FAIL_NO_ASSERT`, dynamic baseline `SILENT_EARLY_RETURN`, BASE→HEAD `ASSERTION_WEAKENED` and `TEST_DELETED`, two-class Claim-vs-Trace `UNEXERCISED_CONTRACT` (`strict_fault` vs `validation_claim`), and anti-gaming `CONTRACT_CLAIM_STRIPPED` rename detection (acknowledgable via `Contract-Renamed: <justification>` commit trailer).
+5. **Machine-readable proof output (`--format agent-compact|json|text`):** emits single-line verdict records (`PSEUDO_TESTED_DIFF`, `UNCOVERED_IN_SCOPED_SUITE`, `UNCOVERED_OUTSIDE_SCOPE`, `VERIFICATION_INCONCLUSIVE`, `CANNOT_FAIL_NO_ASSERT`, `SILENT_EARLY_RETURN`, `UNEXERCISED_CONTRACT`, `CONTRACT_CLAIM_STRIPPED`, `ASSERTION_WEAKENED`, `TEST_DELETED`, or `[PASS] gate ok: ...`). Pass `--no-exec` to run static slicing and diff checks without launching language runners.
 
 ## Model Tiers & Optional Neural Weights (`--model-tier fast|cascade|deep`)
 
@@ -72,11 +86,12 @@ Model directory resolution: `--neural-model-dir DIR` > `TEST_AUDIT_MODEL_CACHE` 
 
 ## Key Modes & CLI Flags
 
+- **`gate` / `triage` subcommands:** `test-audit gate` runs the v4.0 changelist-scoped verification engine (`--diff <ref|staged>`, `--diff-committed-only`, `--format agent-compact|json|text`, `--max-diff-mutants N`, `--gate-budget-ms MS`, `--strict-cone`, `--max-test-targets N`, `--exclude-e2e`, `--language LANG`, `--no-exec`). `test-audit triage` runs v3.2.1 static scoring with `--suite-rollup` enabled by default (`--no-suite-rollup` opts out).
 - **Default / `--json` / `--check`:** Static rules + JSON output (`path`, `test`, `line`, `rule`, `hint`, `category`). Exit codes: `0` success, `1` blocking finding / baseline violation, `2` tool error.
 - **`--dump-pairs [--repo-id ID]`:** Byte-identical JSONL extraction across Python, C#, TypeScript/TSX, and Rust (`BTreeMap`/`BTreeSet` deterministic ordering, `O(1)` tree-sitter line positions, intra-SUT backward field slices, Pinto assertion/mock metrics, raw `assertion_sites`).
 - **`--model-bundle <PATH|auto> [--explain]`:** Pure-Rust Stage-1 scoring (`direct_v32_mono_lang_bundle.json`, `direct_v221_mono_lang_bundle.json` fallback), emitting lazy TreeSHAP top reason tags on non-`ok` findings (`--explain` includes all rows).
 - **`--model-tier fast|cascade|deep [--neural-model-dir DIR]`:** Selects Stage-1-only, routed, or full neural scoring (see Model Tiers above).
-- **`--suite-rollup`:** Recommended for repo-wide static audits: aggregates per-SUT checked field coverage and branch pressure across sibling tests, cutting single-test false positives and raising signal on real suites; requires non-empty `sut_return_fields` (`field_cov_defined`) before suppressing focused-sibling audits.
+- **`--suite-rollup` / `--no-suite-rollup`:** Enabled by default under `test-audit triage`: aggregates per-SUT checked field coverage and branch pressure across sibling tests, cutting single-test false positives and raising signal on real suites; requires non-empty `sut_return_fields` (`field_cov_defined`) before suppressing focused-sibling audits.
 - **`--diff <base_ref|staged> [--diff-committed-only] [--diff-strict-sut] [--include-reverse-deps] [--max-reverse-dep-files N]`:** Defaults to PR-touched tests (`test_modified`, same-file `helper_modified`, and pure deletions) plus 6 BASE→HEAD assertion-weakening transitions (including asserting cross-file helpers). Pass `--include-reverse-deps` to opt into transitive `sut_modified` and cross-file helper fan-out (capped at `25` files by default).
 - **`--verify [--verify-top-k N] [--verify-cache PATH] [--strict-unverified] [--verified-only] [--show-unverified-audit]`:** Runs isolated `(S, A, C)` micro-mutation refereeing over shortlisted flags using `models/v32_site_ranker_bundle.json` (`v3_site_ranker_bundle.json` fallback) and `ml/mining/schemata_v3.py` (`redundancy_2kill` sound fault matrix). Requires `SURVIVED >= 1` for `verified-defect` (demoting crash-only kills to non-blocking `verify_crash_only`), and suppresses unverified/unprobed `model-audit` rows under `--verify` / `--check` unless `--show-unverified-audit` is passed.
 - **`--harden-json PATH`:** Emits RIPR-guided hardening guidance (`add_boundary_input`, `verify_side_effect_or_triage_equivalent`, `strengthen_assertion`).
@@ -125,7 +140,7 @@ Review and commit `.test-audit-baseline.json` (`--baseline PATH` overrides it). 
 
 - Static rules are heuristic; unresolved assertion helpers can produce false positives.
 - Scan a trusted checkout. Nothing is uploaded unless you explicitly pass `--model-endpoint`.
-- Run Rust checks with `cargo test` and `cargo test --features neural`, and Python suites with `python -m unittest discover` across `ml/mining/tests`, `ml/v2/tests`, `ml/v3/tests`, and `ml/v32/tests`.
+- Run Rust checks with `cargo test` and `cargo test --features neural`, and Python suites with `pytest ml/tests/test_zygote_py.py` plus `python -m unittest discover` across `ml/mining/tests`, `ml/v2/tests`, `ml/v3/tests`, and `ml/v32/tests`.
 
 ## Related
 

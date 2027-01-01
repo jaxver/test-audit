@@ -1510,6 +1510,7 @@ version = "0.1.0"
 dependencies = [
  "candle-core",
  "candle-nn",
+ "libc",
  "rayon",
  "regex",
  "safetensors",
