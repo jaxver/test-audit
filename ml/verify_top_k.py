@@ -467,15 +467,25 @@ def _copy_isolated(root: Path, prefix: str = "testaudit-verify-") -> Path:
     return tmp
 
 
+def _module_available(py: str, module: str) -> bool:
+    try:
+        probe = subprocess.run([py, "-c", f"import {module}"], capture_output=True, check=False, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
 def _python_bin(root: Path) -> str:
     for cand in (root / ".venv/bin/python", root / "venv/bin/python"):
         if cand.is_file():
             return str(cand)
     sys_py = shutil.which("python3")
-    if sys_py:
-        probe = subprocess.run([sys.executable, "-c", "import coverage"], capture_output=True, check=False)
-        if probe.returncode != 0:
-            return sys_py
+    candidates = [sys.executable]
+    if sys_py and sys_py != sys.executable:
+        candidates.append(sys_py)
+    for py in candidates:
+        if _module_available(py, "coverage") and _module_available(py, "pytest"):
+            return py
     return sys.executable
 
 
@@ -483,6 +493,10 @@ def _verify_python(rec: dict[str, Any], root: Path, work: Path, timeout_sec: int
     import py_mutator as pm
 
     py = _python_bin(root)
+    if not _module_available(py, "coverage"):
+        return "missing_tool:coverage"
+    if not _module_available(py, "pytest"):
+        return "missing_tool:pytest"
     rel_test = str(rec.get("file_path") or "")
     test_id = str(rec.get("test_id") or "")
     sut_file = str(rec.get("sut_file_path") or "")
