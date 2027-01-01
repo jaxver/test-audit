@@ -142,8 +142,12 @@ def _default_site_bundle_path() -> str | None:
         if val.lower() in ("", "none", "off", "0", "false"):
             return None
         return val if Path(val).is_file() else None
-    candidate = Path(__file__).resolve().parent.parent / "models" / "v3_site_ranker_bundle.json"
-    return str(candidate) if candidate.is_file() else None
+    models_dir = Path(__file__).resolve().parent.parent / "models"
+    for name in ("v32_site_ranker_bundle.json", "v3_site_ranker_bundle.json"):
+        candidate = models_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def _load_site_scorer(path: str | None) -> Any:

@@ -243,7 +243,10 @@ class EmittedJsonBackwardCompatTests(unittest.TestCase):
         try:
             default_path = vtk._default_site_bundle_path()
             self.assertIsNotNone(default_path)
-            self.assertTrue(str(default_path).endswith("models/v3_site_ranker_bundle.json"))
+            self.assertTrue(
+                str(default_path).endswith("models/v32_site_ranker_bundle.json")
+                or str(default_path).endswith("models/v3_site_ranker_bundle.json")
+            )
             scorer = vtk._load_site_scorer(default_path)
             self.assertIsNotNone(scorer)
             rec = {
