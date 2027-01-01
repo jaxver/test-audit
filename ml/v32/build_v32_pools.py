@@ -720,6 +720,8 @@ def build_pools(args: argparse.Namespace) -> dict[str, Any]:
     }
     candidates_by_lang: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in stage1_rows:
+        if bool(((row.get("record") or {}).get("static_signals") or {}).get("cannot_fail")):
+            continue
         sac = row.get("sac_counts") or {}
         if row.get("y") == 0 and int(sac.get("S", 0) or 0) == 0 and int(sac.get("A", 0) or 0) >= 1:
             candidates_by_lang[row["language"]].append(row)
