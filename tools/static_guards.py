@@ -69,6 +69,7 @@ def _load_extra_hygiene_patterns(cwd: Path) -> list[re.Pattern[str]]:
         ["git", "-C", str(cwd), "rev-parse", "--git-common-dir"],
         capture_output=True,
         text=True,
+        timeout=15,
         check=False,
     )
     if proc.returncode == 0 and proc.stdout.strip():
@@ -432,8 +433,8 @@ def check_file(
         return []
     try:
         raw = path.read_bytes()
-    except OSError:
-        return []
+    except OSError as exc:  # swallow: exempt unreadable files surface as tool error in main()
+        raise OSError(f"cannot read {path}: {exc}") from exc
     if b"\x00" in raw[:8192]:
         return []
     try:
@@ -466,6 +467,7 @@ def _default_tracked_files(cwd: Path) -> list[Path]:
         ["git", "-C", str(cwd), "ls-files"],
         capture_output=True,
         text=True,
+        timeout=15,
         check=False,
     )
     if proc.returncode != 0:
@@ -480,7 +482,11 @@ def main(argv: list[str] | None = None) -> int:
     extra_hygiene = _load_extra_hygiene_patterns(cwd)
     violations: list[Violation] = []
     for p in paths:
-        violations.extend(check_file(p, cwd, extra_hygiene))
+        try:
+            violations.extend(check_file(p, cwd, extra_hygiene))
+        except OSError as exc:
+            print(f"static-guards error: {exc}", file=sys.stderr)
+            return 2
     for v in violations:
         print(f"{v.path}:{v.line}: {v.rule} {v.message}")
     return 1 if violations else 0

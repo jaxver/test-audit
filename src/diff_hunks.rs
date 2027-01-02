@@ -400,13 +400,11 @@ fn transform_binary(op_token: &str, node_text: &str) -> Option<(String, String)>
         "/" => ("arith-flip", node_text.replacen("/", "*", 1)),
         "%" => ("arith-flip", node_text.replacen("%", "*", 1)),
         "??" => {
-            let pos = node_text.find("??")?;
-            let prefix = &node_text[..pos + 2];
-            let rest = node_text[pos + 2..].trim_start();
-            if rest == "default" {
+            let (lhs, rhs) = node_text.split_once("??")?;
+            if rhs.trim_start() == "default" {
                 return None;
             }
-            ("null-coalesce-default", format!("{prefix} default"))
+            ("null-coalesce-default", format!("{lhs}?? default"))
         }
         _ => return None,
     };

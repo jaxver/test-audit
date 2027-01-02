@@ -1,32 +1,144 @@
+# Git hooks for test-audit (install via `prek install --allow-missing-config -t pre-commit -t pre-push -t commit-msg`).
+# All hooks run offline with stdlib Python + local ruff/pytest/cargo (no external hook downloads).
+
 repos:
   - repo: local
     hooks:
+      - id: conventional-commit-subject
+        name: Conventional Commits subject
+        entry: python3 -m tools.validators.check_commit_message
+        language: system
+        stages: [commit-msg]
+
+      - id: file-hygiene
+        name: file hygiene (JSON/TOML syntax, merge conflicts, CRLF, large files)
+        entry: python3 -m tools.validators.check_file_hygiene
+        language: system
+        stages: [pre-commit]
+
       - id: static-guards
         name: test-audit static failure-pattern guards (TA001-TA005)
         entry: python3 tools/static_guards.py
         language: system
         types: [text]
-      - id: ruff-check
-        name: ruff lint (core, tools, tests, ml zygote)
-        entry: ruff check
+        stages: [pre-commit]
+
+      - id: ruff-core
+        name: ruff (core CLI, tools, tests, conformance, ml zygote)
+        entry: ruff check testaudit.py tools tests conformance ml/zygote_py.py ml/tests
         language: system
-        files: ^(testaudit\.py|(tools|tests|conformance)/.*\.py|ml/zygote_py\.py|ml/tests/.*\.py)$
+        pass_filenames: false
+        files: ^(?:testaudit\.py|(?:tools|tests|conformance)/.*\.py|ml/zygote_py\.py|ml/tests/.*\.py)$
         exclude: ^conformance/cases/
-      - id: cargo-clippy
-        name: cargo clippy (-D warnings)
-        entry: cargo clippy --offline --all-targets -- -D warnings
+        stages: [pre-commit]
+
+      - id: ruff-ml-correctness
+        name: ruff correctness gate (ml/)
+        entry: ruff check --config ruff-ml.toml ml
         language: system
-        files: (\.rs$|Cargo\.(toml|lock)$)
         pass_filenames: false
-      - id: conformance-sha256
-        name: conformance fixture integrity
-        entry: sha256sum -c conformance/SHA256SUMS
+        files: ^ml/.*\.py$|^ruff-ml\.toml$
+        stages: [pre-commit]
+
+      - id: python-invariants
+        name: Python static invariants and shrink-only ratchets
+        entry: python3 -m tools.validators.check_python_invariants
         language: system
-        files: ^conformance/
         pass_filenames: false
+        files: \.py$|^tools/validators/python_invariants_baseline\.json$
+        stages: [pre-commit]
+
+      - id: rust-invariants
+        name: Rust static invariants (UTF-8 slicing, O(1) rows, resolved bundle, cycle guard)
+        entry: python3 -m tools.validators.check_rust_invariants
+        language: system
+        pass_filenames: false
+        files: ^src/.*\.rs$|^tools/validators/check_rust_invariants\.py$
+        stages: [pre-commit]
+
+      - id: oss-hygiene-staged
+        name: OSS hygiene, /tmp defaults, and secret scan (staged)
+        entry: python3 -m tools.validators.check_oss_hygiene --staged
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: repo-contracts
+        name: repository contracts (conformance SHA256SUMS, model bundles, rule & manifest parity)
+        entry: python3 -m tools.validators.check_repo_contracts
+        language: system
+        pass_filenames: false
+        files: ^(?:conformance/|models/|src/(?:native_xgb|rules)\.rs|testaudit\.py|Cargo\.toml|pyproject\.toml|tools/validators/check_repo_contracts\.py)
+        stages: [pre-commit]
+
+      - id: workflow-gates
+        name: GitHub Actions workflow gate integrity
+        entry: python3 -m tools.validators.check_workflow_gates
+        language: system
+        pass_filenames: false
+        files: ^(?:\.github/workflows/|tools/validators/check_workflow_gates\.py)
+        stages: [pre-commit]
+
       - id: test-audit-staged
         name: test-audit static gate (--no-exec) on staged tests
-        entry: bash -c 'if [ -x target/release/test-audit ]; then ./target/release/test-audit gate --diff staged --no-exec --fail-on deterministic; else python3 testaudit.py --diff staged --check; fi'
+        entry: bash -c 'if [ -x target/release/test-audit ]; then ./target/release/test-audit gate --diff staged --no-exec --fail-on deterministic; elif [ -x target/debug/test-audit ]; then ./target/debug/test-audit gate --diff staged --no-exec --fail-on deterministic; elif command -v test-audit >/dev/null 2>&1; then test-audit gate --diff staged --no-exec --fail-on deterministic; else python3 testaudit.py --root . --json >/dev/null; fi'
         language: system
         files: (^tests/|^ml/tests/|test_.*\.py$|_test\.rs$|Tests\.cs$|\.test\.ts$)
         pass_filenames: false
+        stages: [pre-commit]
+
+      - id: oss-hygiene-full
+        name: OSS hygiene full-tree ratchet
+        entry: python3 -m tools.validators.check_oss_hygiene
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: assert-weakening
+        name: prevent weakened assertions and raised test timeouts
+        entry: python3 -m tools.validators.check_assert_weakening
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: fix-has-test
+        name: fix commits ship with a test (or Test-Exempt trailer)
+        entry: python3 -m tools.validators.check_fix_has_test
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: validator-tests
+        name: static validator self-tests
+        entry: pytest -q tools/validators/tests
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: python-unit-and-conformance
+        name: Python unit tests and CLI conformance suite
+        entry: bash -c 'set -o pipefail; pytest -q tests && python3 conformance/run.py -- python3 "$PWD/testaudit.py"'
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: cargo-clippy
+        name: cargo clippy (--all-targets -D warnings)
+        entry: cargo clippy --all-targets -- -D warnings
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: cargo-test-lib
+        name: cargo test --lib
+        entry: cargo test --lib
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

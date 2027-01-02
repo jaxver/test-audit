@@ -1,9 +1,9 @@
 [package]
 name = "test-audit"
-version = "0.1.0"
+version = "4.0.1"
 edition = "2021"
 license = "MIT"
-description = "Fast structural sanity checks for tests"
+description = "Fast structural and changelist-scoped test quality verification"
 
 [[bin]]
 name = "test-audit"

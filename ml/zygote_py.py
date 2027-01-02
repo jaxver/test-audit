@@ -158,7 +158,7 @@ def _fork_run(fn: Any, timeout_s: float) -> bool:
                 except OSError:
                     pass
             fn()
-        except BaseException:
+        except BaseException:  # swallow: exempt forked child exits via os._exit(0) without touching parent
             pass
         finally:
             os._exit(0)
@@ -748,7 +748,7 @@ def _make_trace_plugin(
                         ev |= mon.events.BRANCH | mon.events.JUMP
                     try:
                         mon.set_local_events(self.tool_id, code, ev)
-                    except Exception:
+                    except (ValueError, RuntimeError):
                         pass
                 elif kind == "test":
                     alines = assert_lines_cache.get(abs_fn)
@@ -758,7 +758,7 @@ def _make_trace_plugin(
                     if alines:
                         try:
                             mon.set_local_events(self.tool_id, code, mon.events.LINE)
-                        except Exception:
+                        except (ValueError, RuntimeError):
                             pass
             return sys.monitoring.DISABLE
 
@@ -784,7 +784,7 @@ def _make_trace_plugin(
                         if key not in self.assert_hits:
                             self.assert_hits.add(key)
                             self.assert_count += 1
-            except Exception:
+            except Exception:  # swallow: exempt PEP 669 callback must not raise into target test execution
                 pass
             return None
 
@@ -811,7 +811,7 @@ def _make_trace_plugin(
                 kind, abs_fn = self._file_kind(code.co_filename)
                 if kind == "prod" and abs_fn in contract_prod_files:
                     self.error_branches.add((abs_fn, int(code.co_firstlineno), int(offset)))
-            except Exception:
+            except Exception:  # swallow: exempt PEP 669 raise callback must not perturb target exceptions
                 pass
             return None
 
@@ -883,7 +883,7 @@ def _make_trace_plugin(
             outcome = yield
             try:
                 outcome.get_result()
-            except Exception:
+            except Exception:  # swallow: exempt pytest hookwrapper re-raises test failures from get_result()
                 pass
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             state = self.outcomes.get(item.nodeid, {})
@@ -1119,7 +1119,7 @@ def _make_site_probe_plugin(
             outcome = yield
             try:
                 outcome.get_result()
-            except Exception:
+            except Exception:  # swallow: exempt pytest hookwrapper re-raises probe failures from get_result()
                 pass
             cid = self._canonical_nodeid(item)
             elapsed_ms = int((time.monotonic() - self._cur_start) * 1000)
@@ -1217,7 +1217,7 @@ def _run_site_probes_task(
         plugin = _make_site_probe_plugin(pytest, root, site, batch, timeouts_by_id, deadline)
         try:
             pytest.main(args, plugins=[plugin])
-        except BaseException:
+        except BaseException:  # swallow: exempt pytest.main may raise SystemExit on shouldstop
             pass
         all_probes.extend(plugin.probes)
         if plugin.killed:
@@ -1330,7 +1330,7 @@ def _worker_main() -> int:
         pass
     try:
         import pytest  # noqa: F401 - prewarm before collection imports
-    except Exception:
+    except ImportError:
         pass
     try:
         proto.write(json.dumps({"ready": True}) + "\n")
@@ -1558,7 +1558,7 @@ def _spawn_site_probe_fork(
                 root, plan, site, ordered_node_ids, timeouts_by_id, remaining_budget_s
             )
             child_ipc.write_json(result)
-        except BaseException:
+        except BaseException:  # swallow: exempt forked probe child always exits via os._exit(0)
             pass
         finally:
             os._exit(0)
@@ -1787,7 +1787,7 @@ def _probe_sites_batch(
                 site_res = raw_obj if isinstance(raw_obj, dict) else None
                 try:
                     child_ipc.mm.close()
-                except Exception:
+                except (OSError, BufferError, ValueError):
                     pass
                 sid = int(site.get("site_id") or 0)
                 results[sid] = _finalize_site_result(
@@ -1807,7 +1807,7 @@ def _probe_sites_batch(
                 probe_ms_total += p_elapsed
                 try:
                     child_ipc.mm.close()
-                except Exception:
+                except (OSError, BufferError, ValueError):
                     pass
                 sid = int(site.get("site_id") or 0)
                 results[sid] = _finalize_site_result(

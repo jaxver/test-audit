@@ -29,12 +29,22 @@ jobs:
         run: pip install -e ".[test]" "ruff==0.17.8"
 
       - name: Run tests
-        run: pytest
+        run: pytest tests tools/validators/tests
 
       - name: Lint
         run: |
           ruff check testaudit.py tools tests conformance ml/zygote_py.py ml/tests
+          ruff check --config ruff-ml.toml ml
           python tools/static_guards.py
+
+      - name: Static validation suite
+        run: |
+          python -m tools.validators.check_file_hygiene
+          python -m tools.validators.check_python_invariants
+          python -m tools.validators.check_rust_invariants
+          python -m tools.validators.check_repo_contracts
+          python -m tools.validators.check_oss_hygiene
+          python -m tools.validators.check_workflow_gates
 
       - name: Conformance
         run: sha256sum -c conformance/SHA256SUMS && python conformance/run.py -- python "$PWD/testaudit.py"
@@ -48,6 +58,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -68,3 +80,6 @@ jobs:
 
       - name: Conformance
         run: sha256sum -c conformance/SHA256SUMS && python conformance/run.py -- "$PWD/target/release/test-audit"
+
+      - name: Dogfood static gate
+        run: "$PWD/target/release/test-audit" gate --root "$PWD" --diff HEAD~1 --no-exec --fail-on deterministic --format agent-compact
