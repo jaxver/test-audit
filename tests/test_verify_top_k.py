@@ -79,8 +79,11 @@ def test_python_verify_top_k_proves_smoke_and_passes_strong(tmp_path: Path) -> N
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}"
     data = json.loads(proc.stdout)
+    assert data["skipped"] == [], data["skipped"]
+    assert len(data["verified"]) == 2
     by_id = {v["test_id"]: v for v in data["verified"]}
     assert by_id["test_smoke"]["verdict"] == "verified_defect", by_id["test_smoke"]
+    assert by_id["test_smoke"]["verdict_reason"] == "VACUOUS_ZERO_KILL"
     assert by_id["test_smoke"]["sac_counts"]["A"] == 0
     assert by_id["test_smoke"]["sac_counts"]["S"] >= 2
     assert len(by_id["test_smoke"]["surviving_diffs"]) >= 2
@@ -200,7 +203,10 @@ def test_fail_fast_exits_on_first_assert_kill(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    item = json.loads(proc.stdout)["verified"][0]
+    payload = json.loads(proc.stdout)
+    assert payload["skipped"] == []
+    assert len(payload["verified"]) == 1
+    item = payload["verified"][0]
     assert item["verdict"] == "verified_ok", item
     assert item["verdict_reason"] == "FAST_ASSERT_KILL"
     assert item["mutants_run"] == 1
@@ -264,8 +270,12 @@ def test_defect_not_short_circuited(tmp_path: Path) -> None:
         input=json.dumps(rec) + "\n", capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    item = json.loads(proc.stdout)["verified"][0]
+    payload = json.loads(proc.stdout)
+    assert payload["skipped"] == []
+    assert len(payload["verified"]) == 1
+    item = payload["verified"][0]
     assert item["verdict"] == "verified_defect", item
+    assert item["verdict_reason"] == "VACUOUS_ZERO_KILL"
     assert item["early_exit"] is False
     assert item["sac_counts"]["A"] == 0
     assert item["mutants_run"] >= 2
@@ -403,6 +413,57 @@ def test_site_gbdt_loads_without_sklearn_or_numpy() -> None:
     ]
     for a, b in zip(scores_stdlib, scores_np):
         assert abs(a - b) < 1e-6, (a, b)
+
+
+def test_missing_coverage_skips_with_explicit_missing_tool_reason(tmp_path: Path) -> None:
+    """Clean env without coverage skips explicitly instead of silently failing baseline."""
+    import shlex
+
+    (tmp_path / "calc.py").write_text(
+        "def discount(price: int) -> int:\n"
+        "    return price - 10 if price > 100 else price\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_calc.py").write_text(
+        "from calc import discount\n\n"
+        "def test_strong():\n"
+        "    assert discount(120) == 110\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / ".venv" / "bin" / "python"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do case "$arg" in coverage|*"import coverage"*) exit 1;; esac; done\n'
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    rec = {
+        "language": "python",
+        "file_path": "test_calc.py",
+        "test_id": "test_strong",
+        "test_selector": "test_calc.py::test_strong",
+        "span": [3, 4],
+        "sut_file_path": "calc.py",
+        "sut_line_span": [1, 2],
+        "defect_probability": 0.9,
+        "tier": "audit",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT), "--root", str(tmp_path), "--top-k", "1", "--max-mutants", "5"],
+        input=json.dumps(rec) + "\n",
+        env={**os.environ, "TEST_AUDIT_SITE_BUNDLE": "none"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["verified"] == []
+    assert data["skipped"] == [
+        {"file_path": "test_calc.py", "test_id": "test_strong", "reason": "missing_tool:coverage"}
+    ]
 
 
 def test_copy_isolated_hardlink_write_does_not_mutate_live_root(tmp_path: Path) -> None:

@@ -1204,10 +1204,7 @@ fn rust_single_pattern_is_wildcard(alt: &str) -> bool {
         }
     }
     // Bare identifier variant (e.g. `None`, `MyEnum::Foo`) — treat as variant-only if no payload
-    if p == "None" || (p.contains("::") && !p.contains('(') && !p.contains('{')) {
-        return true;
-    }
-    false
+    p == "None" || (p.contains("::") && !p.contains('(') && !p.contains('{'))
 }
 
 fn rust_matches_is_wildcard_only(pat: &str) -> bool {

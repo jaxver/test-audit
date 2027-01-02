@@ -16,7 +16,7 @@ Repository = "https://github.com/jaxver/test-audit"
 Issues = "https://github.com/jaxver/test-audit/issues"
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "coverage>=7.5"]
 
 [tool.maturin]
 bindings = "bin"
