@@ -9,6 +9,7 @@ Rules:
   TA003  `sites.first()` in `src/runners/*.rs` instead of iterating all `plan.sites`.
   TA004  `starts_with("[FAIL] <TAG>")` in `src/gate_report.rs` without matching `"[WARN] <TAG>"`.
   TA005  `sys.meta_path` mutating hook without `spec_from_file_location` interception.
+  TA006  Invalid YAML syntax in `.yml`/`.yaml` files (when PyYAML is installed).
 """
 
 from __future__ import annotations
@@ -426,6 +427,35 @@ def _check_rust_guards(rel: str, src: str) -> list[Violation]:
     return violations
 
 
+YAML_QUOTED_TRAILING_RE = re.compile(
+    r'^\s*(?:-\s+)?[A-Za-z0-9_.-]+\s*:\s*"(?:[^"\\]|\\.)*"\s+[^#\s]'
+)
+
+
+def _check_ta006_yaml(rel: str, src: str) -> list[Violation]:
+    for lineno, line in enumerate(src.splitlines(), 1):
+        if YAML_QUOTED_TRAILING_RE.match(line):
+            return [
+                Violation(
+                    "TA006",
+                    rel,
+                    lineno,
+                    "invalid YAML scalar: double-quoted value has trailing unquoted tokens (drop leading quotes or use a `|` block scalar)",
+                )
+            ]
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return []
+    try:
+        yaml.safe_load(src)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        lineno = int(mark.line) + 1 if mark is not None else 1
+        return [Violation("TA006", rel, lineno, f"invalid YAML syntax: {exc}")]
+    return []
+
+
 def check_file(
     path: Path, cwd: Path, extra_hygiene: list[re.Pattern[str]]
 ) -> list[Violation]:
@@ -459,6 +489,8 @@ def check_file(
             violations.extend(_check_ta005_meta_path(rel, src, tree))
     elif ext == ".rs":
         violations.extend(_check_rust_guards(rel, src))
+    elif ext in {".yml", ".yaml"}:
+        violations.extend(_check_ta006_yaml(rel, src))
     return violations
 
 

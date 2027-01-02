@@ -82,4 +82,4 @@ jobs:
         run: sha256sum -c conformance/SHA256SUMS && python conformance/run.py -- "$PWD/target/release/test-audit"
 
       - name: Dogfood static gate
-        run: "$PWD/target/release/test-audit" gate --root "$PWD" --diff HEAD~1 --no-exec --fail-on deterministic --format agent-compact
+        run: ./target/release/test-audit gate --root "$PWD" --diff HEAD~1 --no-exec --fail-on deterministic --format agent-compact

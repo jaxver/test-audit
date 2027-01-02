@@ -197,3 +197,16 @@ def test_ta005_flags_meta_path_hook_without_spec_from_file_location(tmp_path: Pa
     )
     res_ok = _run_guard(tmp_path, [good])
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+
+
+def test_ta006_flags_invalid_yaml_workflow_scalar(tmp_path: Path) -> None:
+    bad = tmp_path / "ci.yml"
+    bad.write_text('steps:\n  - run: "$PWD/bin" gate --diff HEAD~1\n', encoding="utf-8")
+    res = _run_guard(tmp_path, [bad])
+    assert res.returncode == 1
+    assert "TA006" in res.stdout
+
+    good = tmp_path / "ci_ok.yml"
+    good.write_text('steps:\n  - run: ./bin gate --diff HEAD~1\n', encoding="utf-8")
+    res_ok = _run_guard(tmp_path, [good])
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
