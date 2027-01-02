@@ -225,8 +225,9 @@ class TestRepoContracts:
         untracked = repo / "conformance/cases/c1/untracked.py"
         untracked.write_text("x = 1\n", encoding="utf-8")
         u_digest = hashlib.sha256(b"x = 1\n").hexdigest()
+        c_digest = hashlib.sha256(b'{"x": 1}\n').hexdigest()
         (repo / "conformance/SHA256SUMS").write_text(
-            f"{hashlib.sha256(b'{\"x\": 1}\\n').hexdigest()}  conformance/cases/c1/case.json\n"
+            f"{c_digest}  conformance/cases/c1/case.json\n"
             f"{u_digest}  conformance/cases/c1/untracked.py\n",
             encoding="utf-8",
         )
